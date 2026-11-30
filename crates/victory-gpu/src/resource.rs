@@ -2823,11 +2823,12 @@ pub(crate) fn targets_room_kept(memory: Option<[u64; 4]>) -> u64 {
     let (last, since) = targets_seen(last, since, targets, now);
     GREW[0].store(last, Relaxed);
     GREW[1].store(since, Relaxed);
+    let still_ms = now.saturating_sub(since);
     static FLAT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *FLAT.get_or_init(|| std::env::var_os("VICTORY_CARD_ROOM_FOR_TARGETS_MB").is_some()) {
-        return targets_kept(most, targets, now.saturating_sub(since), settle);
+        return targets_kept(most, targets, still_ms, settle);
     }
-    targets_kept_from_peak(most, targets, peak)
+    targets_kept_from_peak_settled(most, targets, peak, still_ms, settle)
 }
 
 /// [`targets_room_kept`]'s record of the targets' bytes (`last`) and of
@@ -2887,6 +2888,16 @@ fn targets_kept_from_peak(most: u64, targets: u64, peak: u64) -> u64 {
     /// Room for targets to grow into while they are still being made.
     const LEAST: u64 = 256 << 20;
     peak.saturating_add(peak / 2).max(LEAST).min(most).saturating_sub(targets)
+}
+
+#[cfg(any(windows, test))]
+fn targets_kept_from_peak_settled(most: u64, targets: u64, peak: u64, still_ms: u64, settle: u64) -> u64 {
+    const LEAST: u64 = 256 << 20;
+    if settle > 0 && targets >= LEAST && still_ms >= settle {
+        0
+    } else {
+        targets_kept_from_peak(most, targets, peak)
+    }
 }
 
 /// What [`room`] weighs now, in MB, for the log: the card's budget, its
@@ -7957,6 +7968,11 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(targets_kept_from_peak(most, 0, 2900 * MIB), most);
         // Nothing made yet: at least 256 MiB.
         assert_eq!(targets_kept_from_peak(most, 0, 0), 256 * MIB);
+        // Once settled above the 256 MiB floor, peak reserve releases; settle=0 keeps it.
+        assert_eq!(targets_kept_from_peak_settled(most, 1712 * MIB, 1712 * MIB, 19_999, 20_000), 856 * MIB);
+        assert_eq!(targets_kept_from_peak_settled(most, 1712 * MIB, 1712 * MIB, 20_000, 20_000), 0);
+        assert_eq!(targets_kept_from_peak_settled(most, 1712 * MIB, 1712 * MIB, 60_000, 0), 856 * MIB);
+        assert_eq!(targets_kept_from_peak_settled(most, 128 * MIB, 128 * MIB, 60_000, 20_000), 128 * MIB);
     }
 
     /// A placed texture viewed from a later level has a host copy of that
