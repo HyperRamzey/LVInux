@@ -5703,6 +5703,9 @@ struct Flight {
     order: Vec<usize>,
     card: Option<CardPlan>,
     back: Vec<Declared>,
+    /// Union of this flight's declared writes and texture readbacks. Relay
+    /// retirements reuse it while newer flights are still in the line.
+    written: Vec<(usize, usize)>,
     /// The list of ours that ran ahead of them ([`card_steps`]).
     own: Option<card_steps::Taken>,
     texture_back_ranges: Vec<(usize, usize)>,
@@ -5779,6 +5782,12 @@ fn line() -> std::sync::MutexGuard<'static, Line> {
     LINE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn flight_written(back: &[Declared], textures: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut written = Vec::new();
+    join_ranges(&mut written, back.iter().flat_map(|(_, r)| r.iter().copied()).chain(textures.iter().copied()));
+    written
+}
+
 impl Line {
     /// What steps of a submission wait for (or are done on the card for):
     /// `written`, or with [`lazy::narrow`] its narrowed form.
@@ -5788,8 +5797,8 @@ impl Line {
 
     /// A flight's declared writes and texture read-backs join `written` (and
     /// `narrow`).
-    fn joined(&mut self, back: &[Declared], textures: &[(usize, usize)]) {
-        join_ranges(&mut self.written, back.iter().flat_map(|(_, r)| r.iter().copied()).chain(textures.iter().copied()));
+    fn joined(&mut self, written: &[(usize, usize)], back: &[Declared], textures: &[(usize, usize)]) {
+        join_ranges(&mut self.written, written.iter().copied());
         if lazy::narrow() {
             let mut more: Vec<(usize, usize)> = textures.to_vec();
             for (shadow, ranges) in back {
@@ -5870,6 +5879,10 @@ fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
 /// `ranges` with `more`, in order, joined where they overlap or touch.
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
+    compact_ranges(ranges);
+}
+
+fn compact_ranges(ranges: &mut Vec<(usize, usize)>) {
     ranges.sort_unstable();
     ranges.dedup_by(|next, previous| {
         if next.0 > previous.1 {
@@ -9411,13 +9424,11 @@ impl Host {
             written.clear();
             narrow.clear();
             *lists = 0;
-            let mut ranges = Vec::new();
             let mut narrowed = Vec::new();
             for item in items.iter() {
                 if let Late::Run(flight) = item {
                     *lists += flight.order.len().max(1);
-                    ranges.extend(flight.back.iter().flat_map(|(_, r)| r.iter().copied()));
-                    ranges.extend(flight.texture_back_ranges.iter().copied());
+                    written.extend_from_slice(&flight.written);
                     if lazy::narrow() {
                         narrowed.extend(flight.texture_back_ranges.iter().copied());
                         for (shadow, r) in &flight.back {
@@ -9432,7 +9443,7 @@ impl Host {
                     }
                 }
             }
-            join_ranges(written, ranges);
+            compact_ranges(written);
             join_ranges(narrow, narrowed);
             *settling = false;
             // The landed lists are reset, and what queues hold looked at,
@@ -9699,9 +9710,10 @@ impl Host {
         let after = std::time::Instant::now();
         let told = !sent.writes.is_empty();
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
+        let written = flight_written(&sent.back, &sent.texture_back_ranges);
         let most = {
             let mut line = line();
-            line.joined(&sent.back, &sent.texture_back_ranges);
+            line.joined(&written, &sent.back, &sent.texture_back_ranges);
             let Line { line: items, lists: flying, target, .. } = &mut *line;
             *flying += order.len();
             *target = *submitted;
@@ -9712,6 +9724,7 @@ impl Host {
                 order,
                 card: sent.card,
                 back: sent.back,
+                written,
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
             }));
@@ -9758,9 +9771,10 @@ impl Host {
             return 0;
         };
         let number = sent.number;
+        let written = flight_written(&sent.back, &sent.texture_back_ranges);
         {
             let mut line = line();
-            line.joined(&sent.back, &sent.texture_back_ranges);
+            line.joined(&written, &sent.back, &sent.texture_back_ranges);
             let Line { line: items, lists: flying, target, .. } = &mut *line;
             *flying += 1;
             *target = *submitted;
@@ -9771,6 +9785,7 @@ impl Host {
                 order: Vec::new(),
                 card: sent.card,
                 back: sent.back,
+                written,
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
             }));
@@ -13154,7 +13169,8 @@ static SEND_SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atom
 
 /// Since the last frame-rate line: flushes of refreshes, their refreshes,
 /// those known to copy nothing, and those done on several threads.
-static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+static FLUSHES: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
 
 /// Since the last frame-rate line, of the refreshes in front of submissions
 /// ([`refresh_front`]): nanoseconds sifting out those known to copy nothing
@@ -13272,7 +13288,7 @@ impl Split {
 /// and its time after each sending.
 fn submit_split_line(frames: f64) {
     let ms: [f64; 16] = std::array::from_fn(|i| SPLIT[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
-    let f: [f64; 4] = std::array::from_fn(|i| FLUSHES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    let f: [f64; 5] = std::array::from_fn(|i| FLUSHES[i].swap(0, Ordering::Relaxed) as f64 / frames);
     let after = AFTER_SEND.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
     let all: f64 = [0, 1, 2, 3, 4, 5, 11, 12, 13, 14, 15].iter().map(|&i| ms[i]).sum();
     if all + after <= 0.0 {
@@ -13281,7 +13297,7 @@ fn submit_split_line(frames: f64) {
     tracing::info!(
         "preparing per frame, the submitting thread: {all:.1} ms in its submissions: {:.1} asking the write watch ({:.1} of them \
          finding what to ask), {:.1} putting the title's bytes under flights' writes, {:.1} in the lists' steps (refreshes {:.1} \
-         in {:.0} flushes of {:.0}, {:.0} of them known to copy nothing, {:.0} on several threads, {:.1} one at a time in {:.0} \
+         in {:.0} flushes of {:.0}, {:.0} of them known to copy nothing ({:.0} by page selection), {:.0} on several threads, {:.1} one at a time in {:.0} \
          before shader writes; copies and fills {:.1}, the refreshes before copies among them), {:.1} snapshots, {:.1} for copies \
          in the card's memory, {:.1} sending the lists (VICTORY_LIGHT_REFRESH is {}); ahead of these {:.1} waiting for the \
          submission lock, {:.1} planning steps done on the card, {:.1} waiting for flights, {:.1} the heaps' records and what is \
@@ -13295,6 +13311,7 @@ fn submit_split_line(frames: f64) {
         f[0],
         f[1],
         f[2],
+        f[4],
         f[3],
         ms[9],
         ms[10] * 1e6,
@@ -14113,12 +14130,24 @@ impl Batch {
         let mut lap = std::time::Instant::now();
         // Very many are sifted on all threads with `VICTORY_FRONT_SIFT`.
         const FEW: usize = 256;
+        let select = Self::select_pages();
         let parallel_sift = front_sift() && !batch && self.front_spans.len() > FEW;
-        if !batch && !self.front_spans.is_empty() {
+        if !select && !batch && !self.front_spans.is_empty() {
             crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
         }
         let mut all = 0usize;
-        if !batch && !parallel_sift {
+        if select {
+            for (key, from, to) in self.front_spans.drain(..) {
+                let Some(&span_idx) = self.spans_at.get(&key) else { continue };
+                let Some((shadow, _, _)) = self.spans.get(span_idx) else { continue };
+                all += 1;
+                self.ahead.insert(key, (from, to));
+                if let Some((from, to)) = shadow.refresh_span(from, to) {
+                    self.front_dirty.push((span_idx, from, to));
+                }
+            }
+            Self::note_page_skips(all - self.front_dirty.len());
+        } else if !batch && !parallel_sift {
             // Fast path: resolve `(key, from, to)` -> `(span_idx, from, to)`,
             // record `self.ahead`, and filter lock-free in a single pass with
             // zero `Arc<Shadow>` clones and zero scratch `Vec` allocations.
@@ -14375,7 +14404,39 @@ impl Batch {
         FLUSHES[1].fetch_add(all as u64, Ordering::Relaxed);
     }
 
+    fn select_pages() -> bool {
+        crate::watch::light() && crate::toggled!("VICTORY_SUBMIT_DIRTY_PAGES")
+    }
+
+    fn note_page_skips(skipped: usize) {
+        if skipped != 0 {
+            FLUSHES[2].fetch_add(skipped as u64, Ordering::Relaxed);
+            FLUSHES[4].fetch_add(skipped as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// Select work at the read boundary. The next flush consults live page
+    /// coverage again, including after a title write or mapping change.
+    fn select_refreshes(spans: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>) {
+        let all = spans.len();
+        spans.retain_mut(|(shadow, from, to)| {
+            if let Some(span) = shadow.refresh_span(*from, *to) {
+                (*from, *to) = span;
+                true
+            } else {
+                false
+            }
+        });
+        Self::note_page_skips(all - spans.len());
+    }
+
     fn flush_all(&mut self) {
+        let select = Self::select_pages();
+        if select {
+            let started = std::time::Instant::now();
+            Self::select_refreshes(&mut self.refreshes);
+            PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
         // Most of a flush's copies are as they were: they are told so here,
         // from what the submission's asking found, before anything is asked
         // and any thread woken. (Thousands of them, the heap's buffer views
@@ -14386,7 +14447,7 @@ impl Batch {
         let batch = crate::shadow::new_batch();
         let kept = crate::watch::is_kept();
         let mut snapped = false;
-        if light && (self.refreshes.len() <= FEW || batch) {
+        if !select && light && (self.refreshes.len() <= FEW || batch) {
             let started = std::time::Instant::now();
             let all = self.refreshes.len();
             if batch {
@@ -14409,7 +14470,7 @@ impl Batch {
         let mut lap = std::time::Instant::now();
         // With an asking kept for the whole submission, the parallel update
         // does the no-op checks itself (PR 3762).
-        let sifted = many && !batch && flush_sift() && (!kept || !wide_refresh());
+        let sifted = !select && many && !batch && flush_sift() && (!kept || !wide_refresh());
         if sifted {
             let started = std::time::Instant::now();
             if !snapped {
@@ -14450,7 +14511,7 @@ impl Batch {
             AMONG[1].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
             lap = std::time::Instant::now();
         }
-        let check_noop = light && self.refreshes.len() > FEW && !sifted && !batch;
+        let check_noop = !select && light && self.refreshes.len() > FEW && !sifted && !batch;
         if wide_refresh() && self.refreshes.len() >= 4 {
             // Each copy on its own, several at a time: a copy's refresh
             // writes that copy and reads title memory, nothing of another's.
@@ -19526,7 +19587,7 @@ mod refresh_tests {
                     }
                 }
                 assert_eq!(known, expected, "view {view}: {what}");
-                let copied = copy.update(at, len);
+                let copied = copy.refresh_span(at, at + len).map_or(0, |(lo, hi)| copy.update(lo, hi - lo));
                 crate::watch::ask_once_end();
                 copied
             };
@@ -20305,7 +20366,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
             seed.list.SetComputeRootShaderResourceView(1, shadow_buf.GetGPUVirtualAddress());
             seed.list.SetComputeRootUnorderedAccessView(2, before_buf.GetGPUVirtualAddress());
             seed.list.SetComputeRootUnorderedAccessView(3, differs_buf.GetGPUVirtualAddress());
-            card_pass(&seed.list, &span, 128 * 1024, 0, 0);
+            card_pass(&seed.list, &span, 128 * 1024, 0, 0, [0; 3]);
         }
         seed.close();
 
@@ -20331,7 +20392,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
             check.list.SetComputeRootShaderResourceView(1, shadow_buf.GetGPUVirtualAddress());
             check.list.SetComputeRootUnorderedAccessView(2, before_buf.GetGPUVirtualAddress());
             check.list.SetComputeRootUnorderedAccessView(3, differs_buf.GetGPUVirtualAddress());
-            card_pass(&check.list, &span, 128 * 1024, 0, 1);
+            card_pass(&check.list, &span, 128 * 1024, 0, 1, [0; 3]);
         }
         check.close();
 

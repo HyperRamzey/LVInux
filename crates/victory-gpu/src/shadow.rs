@@ -7060,6 +7060,25 @@ impl Shadow {
         self.update_free(from, to)
     }
 
+    /// The bytes a flush should submit for this reference. With writes in
+    /// flight the regular update still resolves the gaps under the copy lock.
+    pub(crate) fn refresh_span(&self, from: usize, to: usize) -> Option<(usize, usize)> {
+        if self.place.is_some() {
+            return None;
+        }
+        let start = self.start as usize;
+        let (from, to) = (from.max(start), to.min((self.start + self.len) as usize));
+        if from >= to {
+            return None;
+        }
+        if self.writes_pending() || !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
+            return Some((from, to));
+        }
+        let base = start / PAGE;
+        let pages = &self.copied[from / PAGE - base..to.div_ceil(PAGE) - base];
+        crate::watch::refresh_span(from, to, pages, self.ranged_lockfree(from, to))
+    }
+
     /// Whether [`Shadow::update`] of `[address, address + len)` would copy
     /// nothing, and knows it without asking anything
     /// (`crate::watch::nothing_new`). `false` if it would have to ask.
@@ -7192,15 +7211,9 @@ impl Shadow {
         }
     }
 
-    /// The latest asking after which a range that holds `[from, to)` was
-    /// taken whole (0: none is known). The caller holds `copy_lock`.
-    fn ranged(&self, from: usize, to: usize) -> u64 {
-        let (slots, memo) = self.ranged_parts(from, to);
-        slots.max(memo)
-    }
-
-    /// [`Shadow::ranged`]: what the two slots say, and what the memo's slot
-    /// of `[from, to)` says (0 where it holds another range, or none).
+    /// The latest asking that took a range covering `[from, to)` whole, in
+    /// the two slots and in the memo respectively (0 if unknown).
+    /// The caller holds `copy_lock`.
     fn ranged_parts(&self, from: usize, to: usize) -> (u64, u64) {
         let held = |slot: &(AtomicUsize, AtomicUsize, AtomicU64)| {
             let a = slot.0.load(Ordering::Relaxed);
@@ -7404,6 +7417,37 @@ impl Shadow {
         } else {
             (0, 0)
         };
+        let first = from / PAGE;
+        let last = (to - 1) / PAGE;
+        if first == last {
+            let copied = &self.copied[first - base];
+            let cur = copied.load(Ordering::Relaxed);
+            let taken = cur.max(ranged);
+            let write = written.first().map_or(0, |&(_, write)| write);
+            let mut bytes = 0;
+            if taken == 0 || write > taken {
+                let page = first * PAGE;
+                let parts = if taken == 0 { u16::MAX } else { crate::watch::page_parts_written(first, taken) };
+                for (lo, hi) in crate::watch::part_runs(parts) {
+                    let a = from.max(page + lo * (PAGE / 16));
+                    let b = to.min(page + hi * (PAGE / 16));
+                    if a < b {
+                        self.take(a, b, taken != 0);
+                        bytes += b - a;
+                    }
+                }
+                if page.max(self.start as usize) >= from && (page + PAGE).min((self.start + self.len) as usize) <= to {
+                    copied.store(now, Ordering::Release);
+                }
+            } else if ranged > ranged_slots {
+                let without = cur.max(ranged_slots);
+                if without == 0 || write > without {
+                    MEMO_SAVED[2].fetch_add((to - from) as u64, Ordering::Relaxed);
+                }
+            }
+            self.stamp_range(from, to, now);
+            return bytes;
+        }
         // Bytes the memo keeps from being copied in this refresh: of pages
         // the two slots alone would have had copied ([`MEMO_SAVED`]).
         let mut memo_kept = 0usize;
@@ -7414,8 +7458,7 @@ impl Shadow {
         // lock-free `nothing_new_with` / `nothing_new_single` readers load `copied`
         // without `copy_lock`, so stamps must be published only after their bytes land.
         let mut stamp: Vec<usize> = Vec::new();
-        let last = (to - 1) / PAGE;
-        for page in from / PAGE..=last {
+        for page in first..=last {
             let write = match writes.peek() {
                 Some(&&(p, w)) if p == page => {
                     writes.next();
@@ -7472,6 +7515,16 @@ impl Shadow {
         for i in stamp {
             self.copied[i].store(now, Ordering::Release);
         }
+        self.stamp_range(from, to, now);
+        if memo_kept != 0 {
+            MEMO_SAVED[2].fetch_add(memo_kept as u64, Ordering::Relaxed);
+        }
+        bytes
+    }
+
+    /// Publish only after the corresponding bytes are in the host copy.
+    /// The caller holds `copy_lock` throughout the copy and the publication.
+    fn stamp_range(&self, from: usize, to: usize, now: u64) {
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
             let prev1_len = self.ranged[1].1.load(Ordering::Relaxed).saturating_sub(self.ranged[1].0.load(Ordering::Relaxed));
@@ -7497,10 +7550,6 @@ impl Shadow {
             }
             self.ranged_seq.store(seq + 2, Ordering::Release);
         }
-        if memo_kept != 0 {
-            MEMO_SAVED[2].fetch_add(memo_kept as u64, Ordering::Relaxed);
-        }
-        bytes
     }
 
     /// [`Shadow::take`] of `runs` (from, to, known), on several threads if
