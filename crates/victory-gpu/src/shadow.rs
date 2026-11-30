@@ -6570,6 +6570,31 @@ impl Shadow {
         // copies, every frame. A range that was taken whole, and not written
         // since, is as it was.
         let ranged = if crate::watch::light() { self.ranged(from, to) } else { 0 };
+        let first = from / PAGE;
+        let last = (to - 1) / PAGE;
+        if first == last {
+            let copied = &self.copied[first - base];
+            let taken = copied.load(Ordering::Relaxed).max(ranged);
+            let write = written.first().map_or(0, |&(_, write)| write);
+            let mut bytes = 0;
+            if taken == 0 || write > taken {
+                let page = first * PAGE;
+                let parts = if taken == 0 { u16::MAX } else { crate::watch::page_parts_written(first, taken) };
+                for (lo, hi) in crate::watch::part_runs(parts) {
+                    let a = from.max(page + lo * (PAGE / 16));
+                    let b = to.min(page + hi * (PAGE / 16));
+                    if a < b {
+                        self.take(a, b, taken != 0);
+                        bytes += b - a;
+                    }
+                }
+                if page.max(self.start as usize) >= from && (page + PAGE).min((self.start + self.len) as usize) <= to {
+                    copied.store(now, Ordering::Release);
+                }
+            }
+            self.stamp_range(from, to, now);
+            return bytes;
+        }
         let (mut runs, mut run) = (Vec::new(), None::<(usize, bool)>);
         // Pages taken before and written since: in the order of their runs.
         let mut again_at: Vec<(usize, u64)> = Vec::new();
@@ -6577,8 +6602,7 @@ impl Shadow {
         // lock-free `nothing_new_with` / `nothing_new_single` readers load `copied`
         // without `copy_lock`, so stamps must be published only after their bytes land.
         let mut stamp: Vec<usize> = Vec::new();
-        let last = (to - 1) / PAGE;
-        for page in from / PAGE..=last {
+        for page in first..=last {
             let write = match writes.peek() {
                 Some(&&(p, w)) if p == page => {
                     writes.next();
@@ -6629,6 +6653,13 @@ impl Shadow {
         for i in stamp {
             self.copied[i].store(now, Ordering::Release);
         }
+        self.stamp_range(from, to, now);
+        bytes
+    }
+
+    /// Publish only after the corresponding bytes are in the host copy.
+    /// The caller holds `copy_lock` throughout the copy and the publication.
+    fn stamp_range(&self, from: usize, to: usize, now: u64) {
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
             let prev1_len = self.ranged[1].1.load(Ordering::Relaxed).saturating_sub(self.ranged[1].0.load(Ordering::Relaxed));
@@ -6646,7 +6677,6 @@ impl Shadow {
             }
             self.ranged_seq.store(seq + 2, Ordering::Release);
         }
-        bytes
     }
 
     /// [`Shadow::take`] of `runs` (from, to, known), on several threads if

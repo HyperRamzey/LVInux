@@ -95,6 +95,10 @@ pub(crate) fn parts_written(pages: &[(usize, u64)]) -> Vec<u16> {
     pages.iter().map(|&(page, taken)| j.parts_since(page, taken)).collect()
 }
 
+pub(crate) fn page_parts_written(page: usize, taken: u64) -> u16 {
+    journal().parts_since(page, taken)
+}
+
 /// Consecutive written 4 KiB parts within one 64 KiB page, in address order.
 pub(crate) fn part_runs(parts: u16) -> impl Iterator<Item = (usize, usize)> {
     // Widen so clearing a run ending at bit 16 is an ordinary shift.
