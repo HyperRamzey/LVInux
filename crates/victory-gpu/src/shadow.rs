@@ -6280,6 +6280,25 @@ impl Shadow {
         self.update_free(from, to)
     }
 
+    /// The bytes a flush should submit for this reference. With writes in
+    /// flight the regular update still resolves the gaps under the copy lock.
+    pub(crate) fn refresh_span(&self, from: usize, to: usize) -> Option<(usize, usize)> {
+        if self.place.is_some() {
+            return None;
+        }
+        let start = self.start as usize;
+        let (from, to) = (from.max(start), to.min((self.start + self.len) as usize));
+        if from >= to {
+            return None;
+        }
+        if self.writes_pending() || !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
+            return Some((from, to));
+        }
+        let base = start / PAGE;
+        let pages = &self.copied[from / PAGE - base..to.div_ceil(PAGE) - base];
+        crate::watch::refresh_span(from, to, pages, self.ranged_lockfree(from, to))
+    }
+
     /// Whether [`Shadow::update`] of `[address, address + len)` would copy
     /// nothing, and knows it without asking anything
     /// (`crate::watch::nothing_new`). `false` if it would have to ask.

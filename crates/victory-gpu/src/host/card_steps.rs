@@ -2430,15 +2430,20 @@ mod tests {
         // Without an in-flight texture readback, the registered Shadow holds `[start + 256, start + 320)`.
         assert!(holder(&[], start + 256, start + 320).is_ok());
 
+        let back = vec![(shadow.clone(), vec![(start, start + 4096)])];
+        let textures = vec![(start + 256, start + 512), (start + 8192, start + 8256)];
+        let written = super::super::flight_written(&back, &textures);
+        assert_eq!(written, [(start, start + 4096), (start + 8192, start + 8256)]);
         let items = [Late::Run(Flight {
+            written,
             number: 1,
             fence: 1,
             lists: Vec::new(),
             order: Vec::new(),
             card: None,
-            back: vec![(shadow.clone(), vec![(start, start + 4096)])],
+            back,
             own: None,
-            texture_back_ranges: vec![(start + 256, start + 512)],
+            texture_back_ranges: textures,
         })];
         let active = writers(&items);
         assert!(

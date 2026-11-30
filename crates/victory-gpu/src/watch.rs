@@ -1527,6 +1527,39 @@ pub(crate) fn nothing_new_with(
     WRITTEN_EPOCHS.all_within(first, last, taken, ranged)
 }
 
+/// Cut a reference to the first and last pages its copy may still need.
+/// The live publication bits exclude writable aliases and are revoked on remap.
+pub(crate) fn refresh_span(from: usize, to: usize, taken: &[std::sync::atomic::AtomicU64], ranged: u64) -> Option<(usize, usize)> {
+    let first = from / PAGE;
+    let last = to.div_ceil(PAGE);
+    let guarded = published(from, to);
+    // Use the same coverage proof as nothing_new_single. Only published
+    // pages can narrow a dirty range. The other sources prove a whole
+    // reference clean or leave it to the normal update.
+    if !guarded && !owned(first, last) && !ahead_contains(&journal().ahead, first, last) {
+        return Some((from, to));
+    }
+    if WRITTEN_EPOCHS.all_within(first, last, taken, ranged) {
+        return None;
+    }
+    if !guarded || last == first + 1 || ranged == 0 {
+        return Some((from, to));
+    }
+    // The range stamp covers even partial end pages. Only pages written
+    // since that stamp could intersect this reference.
+    written_span(&journal().written, from, to, taken, ranged)
+}
+
+fn written_span(written: &BTreeMap<usize, u64>, from: usize, to: usize, taken: &[std::sync::atomic::AtomicU64], ranged: u64) -> Option<(usize, usize)> {
+    let first = from / PAGE;
+    let mut dirty = written.range(first..to.div_ceil(PAGE)).filter_map(|(&p, &w)| {
+        (w > ranged && w > taken[p - first].load(std::sync::atomic::Ordering::Acquire)).then_some(p)
+    });
+    let lo = dirty.next()?;
+    let hi = dirty.next_back().unwrap_or(lo);
+    Some((from.max(lo * PAGE), to.min(hi.saturating_add(1).saturating_mul(PAGE))))
+}
+
 /// Zero-allocation single-range lock-free [`nothing_new_with`]: skips [`JOURNAL`]
 /// entirely when `published(start, end)` is true, otherwise borrows `j.ahead`
 /// without cloning.
@@ -4453,6 +4486,17 @@ mod parts_tests {
             }
             assert_eq!(reconstructed, mask);
         }
+    }
+
+    #[test]
+    fn writes_intersect_the_reference_and_its_own_copy_stamps() {
+        let writes = BTreeMap::from([(0, 90), (1, 6), (2, 7), (3, 8), (4, 90)]);
+        let copied = [6, 0, 8].map(std::sync::atomic::AtomicU64::new);
+        let (from, to) = (PAGE + 12, 4 * PAGE - 20);
+        assert_eq!(written_span(&writes, from, to, &copied, 5), Some((2 * PAGE, 3 * PAGE)));
+        assert_eq!(written_span(&writes, from, to, &copied, 7), None);
+        let other = [0, 0, 0].map(std::sync::atomic::AtomicU64::new);
+        assert_eq!(written_span(&writes, from, to, &other, 5), Some((from, to)));
     }
 
     #[test]
