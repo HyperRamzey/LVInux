@@ -733,12 +733,7 @@ impl Module {
 
     /// Makes `b`'s edges to `from` go to `to`.
     fn redirect(&mut self, b: usize, from: usize, to: usize) {
-        let redirect = |t: usize| if t == from { to } else { t };
-        self.blocks[b].term = match self.blocks[b].term {
-            Some(Term::Br(t)) => Some(Term::Br(redirect(t))),
-            Some(Term::CondBr(c, t, f)) => Some(Term::CondBr(c, redirect(t), redirect(f))),
-            other => other,
-        };
+        retarget(&mut self.blocks[b].term, from, to);
     }
 
     pub fn md_str(&mut self, s: &str) -> Md {
@@ -758,12 +753,11 @@ impl Module {
         self.named.push((name.into(), nodes));
     }
 
-    /// The module as bitcode.
     /// Which instructions are written: every body instruction, the branch
     /// conditions, and whatever they read, transitively (a phi nothing reads
     /// is dropped). A worklist visits each instruction once, so a long chain
     /// of merges costs one pass, not one pass per merge.
-    fn live(&self) -> Vec<bool> {
+    fn live(&self, blocks: &[Block]) -> Vec<bool> {
         let mut live = vec![false; self.insts.len()];
         let mut work: Vec<u32> = Vec::new();
         let mark = |live: &mut [bool], work: &mut Vec<u32>, v: V| {
@@ -774,7 +768,7 @@ impl Module {
                 work.push(i);
             }
         };
-        for b in &self.blocks {
+        for b in blocks {
             for &i in &b.body {
                 mark(&mut live, &mut work, V::Inst(i));
             }
@@ -823,7 +817,121 @@ impl Module {
         }
     }
 
+    /// The module as bitcode.
+    ///
+    /// The block structure is normalised first for the shapes dxil-spirv's
+    /// structuriser mishandles (see [`Module::normalized_blocks`]).
     pub fn write(&self) -> Vec<u8> {
+        self.write_blocks(&self.normalized_blocks())
+    }
+
+    /// The blocks [`Module::write`] serialises: every return is split per
+    /// incoming edge, then all returns reconverge on one block.
+    ///
+    /// Order matters. [`Module::split_returns`] runs first so a shared empty
+    /// return is separated per edge; [`Module::unify_returns`] then redirects
+    /// every return block at one appended block. A shared empty return the
+    /// split has separated stays separated: the unify only rewrites
+    /// terminators and appends one block, never an edge back into an existing
+    /// one. Unify first would instead count the authored shared return once,
+    /// leave it alone, and any return blocks it did merge would be an empty
+    /// return with several predecessors for the split to separate again,
+    /// undoing it.
+    fn normalized_blocks(&self) -> Vec<Block> {
+        Self::unify_returns(&self.split_returns())
+    }
+
+    /// A copy of the blocks with every return moved away from a block a loop
+    /// can merge into.
+    ///
+    /// The structuriser (pin 8434b06) takes a loop's single exit as its merge
+    /// block and drops a `ret void` there, leaving a SPIR-V block that ends in
+    /// `OpFunctionEnd` with no `OpReturn`: spirv-val rejects it and NVIDIA's
+    /// compiler traps on it. A return one branch further on is not a merge
+    /// target, so each returning block gets a successor that returns. A shared
+    /// empty return block, one `ret void` that several sibling loops exit to,
+    /// is worse: the structuriser transposes only the innermost loop's exit to
+    /// a return and leaves the others' synthetic merge without a terminator.
+    /// Its predecessors each get a pure return of their own and the shared
+    /// block is left unreachable, dropped by the layout; a returning block with
+    /// body or phis keeps the plain split so its instructions stay. The entry
+    /// block is never dropped and keeps it too.
+    ///
+    /// [`Term::Ret`] carries no value (every function returns void) and has no
+    /// successors, so no phi input names a block whose edges changed.
+    fn split_returns(&self) -> Vec<Block> {
+        let mut blocks = self.blocks.clone();
+        for b in 0..self.blocks.len() {
+            if !matches!(blocks[b].term, Some(Term::Ret)) {
+                continue;
+            }
+            if b != 0 && blocks[b].body.is_empty() && blocks[b].phis.is_empty() {
+                // Raw terms are the graph: every `redirect` has already been
+                // written into a terminator.
+                let preds: Vec<usize> = (0..self.blocks.len())
+                    .filter(|&p| successors(self.blocks[p].term).contains(&b))
+                    .collect();
+                if preds.len() > 1 {
+                    // One pure return per incoming edge, in block order, so
+                    // the edges into the former merge block never meet again.
+                    for p in preds {
+                        let ret = blocks.len();
+                        blocks.push(Block {
+                            term: Some(Term::Ret),
+                            ..Block::default()
+                        });
+                        retarget(&mut blocks[p].term, b, ret);
+                    }
+                    continue;
+                }
+            }
+            let ret = blocks.len();
+            blocks.push(Block {
+                term: Some(Term::Ret),
+                ..Block::default()
+            });
+            blocks[b].term = Some(Term::Br(ret));
+        }
+        blocks
+    }
+
+    /// Every return reconverges on one new return block.
+    ///
+    /// dxil-spirv treats a return as the predecessor of its internal
+    /// function-exit sentinel. With several returns and interleaved
+    /// selection-merge scopes, `find_selection_merges` can promote an
+    /// interleaved breaking selection into a fake loop whose common
+    /// post-dominator is that sentinel, and `traverse` never emits EXIT: the
+    /// SPIR-V holds `OpLoopMerge %EXIT` twice over an empty block with no
+    /// terminator, which spirv-val rejects ("Block 'N[%EXIT]' is already a
+    /// merge block for another header") and NVIDIA's compiler then segfaults
+    /// on. One shared return block is a real block every path reaches, so the
+    /// merge candidate the structuriser picks is one it emits. Functions with
+    /// no return or one return are left unchanged.
+    ///
+    /// [`Term::Ret`] carries no value (every function returns void) and has no
+    /// successors, so no phi can name a block whose edges changed; only
+    /// terminators do.
+    fn unify_returns(blocks: &[Block]) -> Vec<Block> {
+        let rets: Vec<usize> = (0..blocks.len())
+            .filter(|&b| matches!(blocks[b].term, Some(Term::Ret)))
+            .collect();
+        if rets.len() <= 1 {
+            return blocks.to_vec();
+        }
+        let mut out = blocks.to_vec();
+        let r = out.len();
+        out.push(Block {
+            term: Some(Term::Ret),
+            ..Block::default()
+        });
+        for b in rets {
+            out[b].term = Some(Term::Br(r));
+        }
+        out
+    }
+
+    fn write_blocks(&self, blocks: &[Block]) -> Vec<u8> {
         let mut w = Writer::default();
         w.bytes(b"BC\xC0\xDE");
         w.enter(MODULE_BLOCK, 3);
@@ -957,13 +1065,13 @@ impl Module {
         w.exit();
 
         // Phis nothing reads are left out (one register per phi makes many).
-        let live = self.live();
+        let live = self.live(blocks);
 
         // Blocks are laid out in reverse postorder, so every block follows
         // its forward predecessors (drivers take a branch to an earlier
         // block for a loop's back edge).
-        let succs = |b: usize| successors(self.blocks[b].term);
-        let mut seen = vec![false; self.blocks.len()];
+        let succs = |b: usize| successors(blocks[b].term);
+        let mut seen = vec![false; blocks.len()];
         let mut post = Vec::new();
         let mut stack = vec![(0usize, 0usize)];
         seen[0] = true;
@@ -983,7 +1091,7 @@ impl Module {
             }
         }
         post.reverse();
-        let mut pos = vec![u64::MAX; self.blocks.len()];
+        let mut pos = vec![u64::MAX; blocks.len()];
         for (n, &b) in post.iter().enumerate() {
             pos[b] = n as u64;
         }
@@ -998,8 +1106,8 @@ impl Module {
             One(usize),
             Many,
         }
-        let mut preds = vec![Predecessors::None; self.blocks.len()];
-        let mut branches_back = vec![false; self.blocks.len()];
+        let mut preds = vec![Predecessors::None; blocks.len()];
+        let mut branches_back = vec![false; blocks.len()];
         for &b in &post {
             for &s in succs(b).iter() {
                 preds[s] = match preds[s] {
@@ -1009,9 +1117,9 @@ impl Module {
                 branches_back[b] |= pos[s] <= pos[b];
             }
         }
-        let mut fold = vec![None; self.blocks.len()];
+        let mut fold = vec![None; blocks.len()];
         for &b in &post {
-            let blk = &self.blocks[b];
+            let blk = &blocks[b];
             if let (Some(Term::Br(h)), Predecessors::One(p)) = (blk.term, preds[b])
                 && pos[h] < pos[b]
                 && blk.body.is_empty()
@@ -1037,7 +1145,7 @@ impl Module {
         let base = funcs + self.consts.len() as u32;
         let mut ids = vec![u32::MAX; self.insts.len()];
         let mut next = base;
-        for b in layout.iter().map(|&b| &self.blocks[b]) {
+        for b in layout.iter().map(|&b| &blocks[b]) {
             for &i in b.phis.iter().filter(|&&i| live[i as usize]).chain(&b.body) {
                 if !self.is_void(self.insts[i as usize].ty) {
                     ids[i as usize] = next;
@@ -1119,7 +1227,7 @@ impl Module {
         let mut inst_id = base;
         // The operands of variable-length records, reused across them.
         let mut r: Vec<u64> = Vec::new();
-        for b in layout.iter().map(|&b| &self.blocks[b]) {
+        for b in layout.iter().map(|&b| &blocks[b]) {
             for &i in b.phis.iter().filter(|&&i| live[i as usize]).chain(&b.body) {
                 let inst = &self.insts[i as usize];
                 let rel = |v: V| {
@@ -1238,6 +1346,16 @@ fn successors(term: Option<Term>) -> Succs {
         Some(Term::CondBr(_, t, f)) => Succs { to: [t, f], len: 2 },
         _ => Succs { to: [0, 0], len: 0 },
     }
+}
+
+/// Makes `term`'s edges to `from` go to `to`.
+fn retarget(term: &mut Option<Term>, from: usize, to: usize) {
+    let redirect = |t: usize| if t == from { to } else { t };
+    *term = match *term {
+        Some(Term::Br(t)) => Some(Term::Br(redirect(t))),
+        Some(Term::CondBr(c, t, f)) => Some(Term::CondBr(c, redirect(t), redirect(f))),
+        other => other,
+    };
 }
 
 fn chars(s: &str) -> Vec<u64> {
@@ -1455,7 +1573,7 @@ mod tests {
     fn worklist_liveness_matches_passes() {
         for (regs, stages, read) in [(1, 0, 1), (1, 1, 1), (4, 3, 1), (8, 17, 3), (16, 40, 16)] {
             let m = synthetic(regs, stages, read);
-            let live = m.live();
+            let live = m.live(&m.blocks);
             assert_eq!(live, live_by_passes(&m), "{regs} regs x {stages} stages");
         }
     }
@@ -1482,7 +1600,7 @@ mod tests {
             V::Inst(i) => i as usize,
             _ => unreachable!(),
         };
-        let live = m.live();
+        let live = m.live(&m.blocks);
         assert!(live[ids(read)] && live[ids(sum)]);
         assert!(!live[ids(unread)] && !live[ids(cyc_a)] && !live[ids(cyc_b)]);
         assert_eq!(live, live_by_passes(&m));
@@ -1525,6 +1643,656 @@ mod tests {
             m.write()
         };
         assert_eq!(build(false), build(true));
+    }
+
+    /// A loop exit that returns gets a return block of its own: dxil-spirv
+    /// would otherwise drop the return as the loop's merge block.
+    #[test]
+    fn a_loop_exit_that_returns_is_split() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let void = m.void();
+        let fty = m.func_ty(void, vec![i32t]);
+        let f = m.function("sink", fty, Some(Attr::NoUnwind), false);
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let [entry, head, body, latch, exit] = [(); 5].map(|()| m.new_block());
+        let (z, one, ten) = (m.i32(0), m.i32(1), m.i32(10));
+        m.terminate(entry, Term::Br(head));
+        let i = m.phi(head, i32t);
+        m.terminate(head, Term::Br(body));
+        let next = m.bin(body, Bin::Add, i, one);
+        let cond = m.cmp(body, pred::IULT, next, ten);
+        m.terminate(body, Term::CondBr(cond, latch, exit));
+        m.terminate(latch, Term::Br(head));
+        m.set_phi(i, vec![(z, entry), (next, latch)]);
+        let _ = m.call(exit, f, vec![next]);
+        m.terminate(exit, Term::Ret);
+
+        let blocks = m.split_returns();
+
+        let Some(Term::Br(ret)) = blocks[exit].term else {
+            panic!("the loop exit still returns: {:?}", blocks[exit].term);
+        };
+        assert_eq!(ret, m.blocks.len(), "the return block is appended");
+        assert!(matches!(blocks[ret].term, Some(Term::Ret)));
+        assert!(blocks[ret].phis.is_empty() && blocks[ret].body.is_empty());
+        let preds: Vec<usize> = (0..blocks.len())
+            .filter(|&b| successors(blocks[b].term).contains(&ret))
+            .collect();
+        assert_eq!(preds, [exit], "only the old return block reaches it");
+        // The split is per write: the module itself keeps its return.
+        assert!(matches!(m.blocks[exit].term, Some(Term::Ret)));
+        assert!(!m.write().is_empty());
+    }
+
+    /// Returns outside a loop are split too: a branch to a fresh return is
+    /// valid everywhere, and no block that held a return may keep it.
+    #[test]
+    fn every_return_block_is_split() {
+        let mut m = Module::default();
+        let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let [entry, left, right] = [(); 3].map(|()| m.new_block());
+        let (one, two) = (m.i32(1), m.i32(2));
+        let cond = m.cmp(entry, pred::EQ, one, two);
+        m.terminate(entry, Term::CondBr(cond, left, right));
+        m.terminate(left, Term::Ret);
+        m.terminate(right, Term::Ret);
+
+        let blocks = m.split_returns();
+
+        assert_eq!(
+            blocks.len(),
+            m.blocks.len() + 2,
+            "one return block per return"
+        );
+        for b in 0..m.blocks.len() {
+            assert!(
+                !matches!(blocks[b].term, Some(Term::Ret)),
+                "block {b} still returns"
+            );
+        }
+        for r in m.blocks.len()..blocks.len() {
+            assert!(matches!(blocks[r].term, Some(Term::Ret)));
+            let preds: Vec<usize> = (0..blocks.len())
+                .filter(|&b| successors(blocks[b].term).contains(&r))
+                .collect();
+            assert_eq!(preds.len(), 1, "block {r} has {preds:?}");
+        }
+        assert!(!m.write().is_empty());
+    }
+
+    /// An empty return block three edges meet in gets one pure return per
+    /// edge: the structuriser transposes one loop's exit and leaves the other
+    /// loops' synthetic merge without a terminator.
+    #[test]
+    fn a_shared_empty_return_gets_one_return_per_predecessor() {
+        let mut m = Module::default();
+        let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let [entry, a, b, mid, shared] = [(); 5].map(|()| m.new_block());
+        let (one, two) = (m.i32(1), m.i32(2));
+        let c = m.cmp(entry, pred::EQ, one, two);
+        m.terminate(entry, Term::CondBr(c, a, b));
+        m.terminate(a, Term::Br(shared));
+        let d = m.cmp(b, pred::NE, one, two);
+        // Two edges into the shared return from `b`: the direct arm and `mid`.
+        m.terminate(b, Term::CondBr(d, mid, shared));
+        m.terminate(mid, Term::Br(shared));
+        m.terminate(shared, Term::Ret);
+
+        let blocks = m.split_returns();
+
+        let base = m.blocks.len();
+        assert_eq!(blocks.len(), base + 3, "one return per incoming edge");
+        // The fresh returns come in predecessor (block) order.
+        let ret_a = match blocks[a].term {
+            Some(Term::Br(t)) => t,
+            other => panic!("a: {other:?}"),
+        };
+        let Some(Term::CondBr(_, keep, ret_b)) = blocks[b].term else {
+            panic!("b: {:?}", blocks[b].term);
+        };
+        let ret_mid = match blocks[mid].term {
+            Some(Term::Br(t)) => t,
+            other => panic!("mid: {other:?}"),
+        };
+        assert_eq!(keep, mid, "b's other arm is untouched");
+        assert_eq!((ret_a, ret_b, ret_mid), (base, base + 1, base + 2));
+        for r in [ret_a, ret_b, ret_mid] {
+            assert!(matches!(blocks[r].term, Some(Term::Ret)));
+            assert!(blocks[r].body.is_empty() && blocks[r].phis.is_empty());
+        }
+        let preds_of = |target: usize| -> Vec<usize> {
+            (0..blocks.len())
+                .filter(|&q| successors(blocks[q].term).contains(&target))
+                .collect()
+        };
+        // The old block keeps its return but nothing reaches it any more;
+        // layout starts at the entry, so it is dropped whole.
+        assert!(matches!(blocks[shared].term, Some(Term::Ret)));
+        assert!(
+            preds_of(shared).is_empty(),
+            "the shared return still has {:?}",
+            preds_of(shared)
+        );
+        let mut reached = vec![false; blocks.len()];
+        let mut stack = vec![entry];
+        reached[entry] = true;
+        while let Some(q) = stack.pop() {
+            for &s in successors(blocks[q].term).iter() {
+                if !reached[s] {
+                    reached[s] = true;
+                    stack.push(s);
+                }
+            }
+        }
+        assert!(!reached[shared], "the former shared return is still reachable");
+        // No returning block is a merge target for more than one edge.
+        for (q, blk) in blocks.iter().enumerate() {
+            if matches!(blk.term, Some(Term::Ret)) {
+                assert!(
+                    preds_of(q).len() <= 1,
+                    "returning block {q} has {} predecessors",
+                    preds_of(q).len()
+                );
+            }
+        }
+        for r in [ret_a, ret_b, ret_mid] {
+            assert!(reached[r], "fresh return {r} is orphaned");
+            assert_eq!(preds_of(r).len(), 1);
+        }
+        assert!(!m.write().is_empty());
+    }
+
+    /// A returning block that still holds instructions keeps the plain split:
+    /// its body and phis must stay in the block that is written.
+    #[test]
+    fn a_return_block_with_body_keeps_the_plain_split() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let void = m.void();
+        let sink_ty = m.func_ty(void, vec![]);
+        let sink = m.function("sink", sink_ty, Some(Attr::NoUnwind), false);
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let [entry, a, b, shared] = [(); 4].map(|()| m.new_block());
+        let (one, two) = (m.i32(1), m.i32(2));
+        let c = m.cmp(entry, pred::EQ, one, two);
+        m.terminate(entry, Term::CondBr(c, a, b));
+        m.terminate(a, Term::Br(shared));
+        m.terminate(b, Term::Br(shared));
+        let p = m.phi(shared, i32t);
+        m.set_phi(p, vec![(one, a), (two, b)]);
+        let _ = m.call(shared, sink, vec![]);
+        m.terminate(shared, Term::Ret);
+
+        let blocks = m.split_returns();
+
+        let fresh = match blocks[shared].term {
+            Some(Term::Br(t)) => t,
+            other => panic!("shared: {other:?}"),
+        };
+        assert_eq!(fresh, m.blocks.len(), "one fresh return, not one per edge");
+        assert!(matches!(blocks[fresh].term, Some(Term::Ret)));
+        assert_eq!(blocks[shared].body.len(), 1, "the call stays");
+        assert_eq!(blocks[shared].phis.len(), 1, "the phi stays");
+        assert_eq!(&*successors(blocks[a].term), &[shared]);
+        assert_eq!(&*successors(blocks[b].term), &[shared]);
+        assert!(successors(blocks[fresh].term).is_empty());
+        assert!(!m.write().is_empty());
+    }
+
+    /// A loop whose only exit is a bare return block keeps that exit, and the
+    /// single return is split off its block; with one return the unify has
+    /// nothing to merge.
+    #[test]
+    fn a_loop_that_exits_to_a_bare_return_keeps_its_exit() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let [entry, head, body, latch, exit, ret] = [(); 6].map(|()| m.new_block());
+        let (zero, one, ten) = (m.i32(0), m.i32(1), m.i32(10));
+        m.terminate(entry, Term::Br(head));
+        let i = m.phi(head, i32t);
+        m.terminate(head, Term::Br(body));
+        let next = m.bin(body, Bin::Add, i, one);
+        let cond = m.cmp(body, pred::IULT, next, ten);
+        m.terminate(body, Term::CondBr(cond, latch, exit));
+        m.terminate(latch, Term::Br(head));
+        m.set_phi(i, vec![(zero, entry), (next, latch)]);
+        m.terminate(exit, Term::Br(ret));
+        m.terminate(ret, Term::Ret);
+
+        let blocks = m.normalized_blocks();
+
+        // The split appends one return; the unify counts one return and
+        // leaves the blocks alone.
+        let base = m.blocks.len();
+        assert_eq!(blocks.len(), base + 1, "the split appends one return");
+        let Some(Term::CondBr(_, again, leave)) = blocks[body].term else {
+            panic!("body: {:?}", blocks[body].term);
+        };
+        assert_eq!(again, latch);
+        assert_eq!(leave, exit, "the loop still exits to its own block");
+        assert_eq!(
+            &*successors(blocks[exit].term),
+            &[ret],
+            "the exit branches to the return"
+        );
+        assert_eq!(
+            &*successors(blocks[ret].term),
+            &[base],
+            "the return is split into a bare return"
+        );
+        assert!(matches!(blocks[base].term, Some(Term::Ret)));
+        assert!(blocks[base].body.is_empty() && blocks[base].phis.is_empty());
+        for b in 0..base {
+            assert!(
+                !matches!(blocks[b].term, Some(Term::Ret)),
+                "block {b} still returns"
+            );
+        }
+        // The exit runs, and the block the function returns through is the
+        // one the split appended.
+        let mut reached = vec![false; blocks.len()];
+        reached[entry] = true;
+        let mut stack = vec![entry];
+        while let Some(q) = stack.pop() {
+            for &s in successors(blocks[q].term).iter() {
+                if !reached[s] {
+                    reached[s] = true;
+                    stack.push(s);
+                }
+            }
+        }
+        assert!(reached[exit] && reached[ret] && reached[base]);
+        assert!(!m.write().is_empty());
+    }
+
+    /// The same loop with real work at its exit keeps the work where it is:
+    /// the split moves only the return into a bare block of its own.
+    #[test]
+    fn a_loop_exit_into_real_work_moves_only_its_return() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let void = m.void();
+        let fty = m.func_ty(void, vec![i32t]);
+        let f = m.function("sink", fty, Some(Attr::NoUnwind), false);
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let [entry, head, body, latch, exit] = [(); 5].map(|()| m.new_block());
+        let (zero, one, ten) = (m.i32(0), m.i32(1), m.i32(10));
+        m.terminate(entry, Term::Br(head));
+        let i = m.phi(head, i32t);
+        m.terminate(head, Term::Br(body));
+        let next = m.bin(body, Bin::Add, i, one);
+        let cond = m.cmp(body, pred::IULT, next, ten);
+        m.terminate(body, Term::CondBr(cond, latch, exit));
+        m.terminate(latch, Term::Br(head));
+        m.set_phi(i, vec![(zero, entry), (next, latch)]);
+        let _ = m.call(exit, f, vec![next]);
+        m.terminate(exit, Term::Ret);
+
+        let blocks = m.normalized_blocks();
+
+        let base = m.blocks.len();
+        assert_eq!(blocks.len(), base + 1);
+        let Some(Term::CondBr(_, again, leave)) = blocks[body].term else {
+            panic!("body: {:?}", blocks[body].term);
+        };
+        assert_eq!(again, latch);
+        assert_eq!(leave, exit, "the loop still exits to its own block");
+        assert_eq!(blocks[exit].body.len(), 1, "the call stays");
+        let fresh = match blocks[exit].term {
+            Some(Term::Br(t)) => t,
+            other => panic!("exit: {other:?}"),
+        };
+        assert_eq!(fresh, base);
+        assert!(matches!(blocks[fresh].term, Some(Term::Ret)));
+        assert!(!m.write().is_empty());
+    }
+
+    /// Two sibling loops each exiting to a bare return: the split gives each
+    /// exit a return of its own, and the unify reconverges both on one block.
+    #[test]
+    fn two_loops_that_exit_to_returns_share_one_return() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let [entry, head_a, body_a, latch_a, exit_a, ret_a, head_b, body_b, latch_b, exit_b, ret_b] =
+            [(); 11].map(|()| m.new_block());
+        let (zero, one, ten) = (m.i32(0), m.i32(1), m.i32(10));
+        let c = m.cmp(entry, pred::EQ, zero, one);
+        m.terminate(entry, Term::CondBr(c, head_a, head_b));
+        let i = m.phi(head_a, i32t);
+        m.terminate(head_a, Term::Br(body_a));
+        let next = m.bin(body_a, Bin::Add, i, one);
+        let cond = m.cmp(body_a, pred::IULT, next, ten);
+        m.terminate(body_a, Term::CondBr(cond, latch_a, exit_a));
+        m.terminate(latch_a, Term::Br(head_a));
+        m.set_phi(i, vec![(zero, entry), (next, latch_a)]);
+        m.terminate(exit_a, Term::Br(ret_a));
+        m.terminate(ret_a, Term::Ret);
+        let j = m.phi(head_b, i32t);
+        m.terminate(head_b, Term::Br(body_b));
+        let next_b = m.bin(body_b, Bin::Add, j, one);
+        let cond_b = m.cmp(body_b, pred::IULT, next_b, ten);
+        m.terminate(body_b, Term::CondBr(cond_b, latch_b, exit_b));
+        m.terminate(latch_b, Term::Br(head_b));
+        m.set_phi(j, vec![(one, entry), (next_b, latch_b)]);
+        m.terminate(exit_b, Term::Br(ret_b));
+        m.terminate(ret_b, Term::Ret);
+
+        let blocks = m.normalized_blocks();
+
+        // The split gives each loop exit its own return block; the unify then
+        // appends the shared return.
+        let base = m.blocks.len();
+        assert_eq!(
+            blocks.len(),
+            base + 3,
+            "one return per loop exit, then one shared return"
+        );
+        for (body, exit) in [(body_a, exit_a), (body_b, exit_b)] {
+            let Some(Term::CondBr(_, _, leave)) = blocks[body].term else {
+                panic!("body: {:?}", blocks[body].term);
+            };
+            assert_eq!(leave, exit, "the loop still exits to its own block");
+        }
+        // Each exit still branches to the return the split gave it, and both
+        // of those reach one shared return.
+        let returns: Vec<usize> = (0..blocks.len())
+            .filter(|&b| matches!(blocks[b].term, Some(Term::Ret)))
+            .collect();
+        assert_eq!(returns, [blocks.len() - 1], "one shared return, appended");
+        for (_, exit) in [(body_a, exit_a), (body_b, exit_b)] {
+            let Some(Term::Br(old)) = blocks[exit].term else {
+                panic!("exit: {:?}", blocks[exit].term);
+            };
+            let Some(Term::Br(fresh)) = blocks[old].term else {
+                panic!("old return {old}: {:?}", blocks[old].term);
+            };
+            assert_eq!(&*successors(blocks[fresh].term), &returns, "exit {exit}");
+        }
+        assert!(!m.write().is_empty());
+    }
+
+    /// A phi at the exit stays in the exit block: the split only adds the
+    /// return block after it, and the unify has one return to work with.
+    #[test]
+    fn a_phi_at_the_exit_is_kept() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let [entry, head, body, latch, exit, ret] = [(); 6].map(|()| m.new_block());
+        let (zero, one, ten) = (m.i32(0), m.i32(1), m.i32(10));
+        m.terminate(entry, Term::Br(head));
+        let i = m.phi(head, i32t);
+        m.terminate(head, Term::Br(body));
+        let next = m.bin(body, Bin::Add, i, one);
+        let c = m.cmp(body, pred::IULT, next, ten);
+        m.terminate(body, Term::CondBr(c, latch, exit));
+        let d = m.cmp(latch, pred::IULT, next, ten);
+        m.terminate(latch, Term::CondBr(d, head, exit));
+        m.set_phi(i, vec![(zero, entry), (next, latch)]);
+        let p = m.phi(exit, i32t);
+        m.set_phi(p, vec![(next, body), (next, latch)]);
+        m.terminate(exit, Term::Br(ret));
+        m.terminate(ret, Term::Ret);
+
+        let blocks = m.normalized_blocks();
+
+        let base = m.blocks.len();
+        assert_eq!(blocks.len(), base + 1);
+        let Some(Term::CondBr(_, _, leave_body)) = blocks[body].term else {
+            panic!("body: {:?}", blocks[body].term);
+        };
+        assert_eq!(leave_body, exit, "the exit edge still goes to the phi block");
+        let Some(Term::CondBr(_, _, leave_latch)) = blocks[latch].term else {
+            panic!("latch: {:?}", blocks[latch].term);
+        };
+        assert_eq!(leave_latch, exit);
+        assert_eq!(blocks[exit].phis.len(), 1, "the phi stays");
+        assert!(blocks[exit].body.is_empty());
+        assert_eq!(&*successors(blocks[exit].term), &[ret]);
+        // Both loop edges reached the exit, so it and its return stay live.
+        let mut reached = vec![false; blocks.len()];
+        reached[entry] = true;
+        let mut stack = vec![entry];
+        while let Some(q) = stack.pop() {
+            for &s in successors(blocks[q].term).iter() {
+                if !reached[s] {
+                    reached[s] = true;
+                    stack.push(s);
+                }
+            }
+        }
+        assert!(reached[exit] && reached[ret]);
+        assert!(!m.write().is_empty());
+    }
+
+    /// The measured crash shape: a bare return block shared by the loop's
+    /// latch and a block outside the loop. The split gives each predecessor a
+    /// return of its own and the unify reconverges them on one block.
+    #[test]
+    fn a_shared_return_outside_the_loop_is_split_per_edge() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let [entry, head, body, latch, outside, shared] = [(); 6].map(|()| m.new_block());
+        let (zero, one, ten) = (m.i32(0), m.i32(1), m.i32(10));
+        let c = m.cmp(entry, pred::EQ, zero, one);
+        m.terminate(entry, Term::CondBr(c, head, outside));
+        let i = m.phi(head, i32t);
+        m.terminate(head, Term::Br(body));
+        let next = m.bin(body, Bin::Add, i, one);
+        m.terminate(body, Term::Br(latch));
+        let keep = m.cmp(latch, pred::IULT, next, ten);
+        m.terminate(latch, Term::CondBr(keep, head, shared));
+        m.set_phi(i, vec![(zero, entry), (next, latch)]);
+        m.terminate(outside, Term::Br(shared));
+        m.terminate(shared, Term::Ret);
+
+        let split = m.split_returns();
+        let blocks = m.normalized_blocks();
+
+        // The split gives each predecessor of `shared` a bare return of its
+        // own; the unify then makes one return for the whole function.
+        let latch_ret = match split[latch].term {
+            Some(Term::CondBr(_, keep_head, own)) => {
+                assert_eq!(keep_head, head);
+                own
+            }
+            other => panic!("latch: {other:?}"),
+        };
+        let outside_ret = match split[outside].term {
+            Some(Term::Br(t)) => t,
+            other => panic!("outside: {other:?}"),
+        };
+        assert_ne!(latch_ret, outside_ret, "one return per predecessor");
+        assert!(matches!(split[latch_ret].term, Some(Term::Ret)));
+        assert!(matches!(split[outside_ret].term, Some(Term::Ret)));
+
+        let ret = split.len();
+        assert_eq!(blocks.len(), ret + 1, "the unify appends one return");
+        for b in 0..ret {
+            assert!(
+                !matches!(blocks[b].term, Some(Term::Ret)),
+                "block {b} still returns"
+            );
+        }
+        assert!(matches!(blocks[ret].term, Some(Term::Ret)));
+        assert!(blocks[ret].body.is_empty() && blocks[ret].phis.is_empty());
+        let Some(Term::CondBr(_, keep_head, leave)) = blocks[latch].term else {
+            panic!("latch: {:?}", blocks[latch].term);
+        };
+        assert_eq!(keep_head, head);
+        assert_eq!(leave, latch_ret, "the latch exits to its own return");
+        assert_eq!(
+            &*successors(blocks[latch_ret].term),
+            &[ret],
+            "both returns merge"
+        );
+        assert_eq!(&*successors(blocks[outside_ret].term), &[ret]);
+        assert!(!m.write().is_empty());
+    }
+
+    /// Several returns on different paths become branches to one new return
+    /// block: dxil-spirv promotes a breaking selection into a fake loop whose
+    /// merge resolves to EXIT, a node it never emits.
+    #[test]
+    fn returns_reconverge_on_one_block() {
+        let mut m = Module::default();
+        let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let [entry, left, right, x, y] = [(); 5].map(|()| m.new_block());
+        let (one, two) = (m.i32(1), m.i32(2));
+        let c = m.cmp(entry, pred::EQ, one, two);
+        m.terminate(entry, Term::CondBr(c, left, right));
+        let d = m.cmp(left, pred::NE, one, two);
+        m.terminate(left, Term::CondBr(d, x, y));
+        m.terminate(x, Term::Ret);
+        m.terminate(y, Term::Ret);
+        m.terminate(right, Term::Ret);
+
+        let blocks = Module::unify_returns(&m.blocks);
+
+        let r = m.blocks.len();
+        assert_eq!(blocks.len(), r + 1, "one block is appended");
+        assert!(matches!(blocks[r].term, Some(Term::Ret)));
+        assert!(blocks[r].body.is_empty() && blocks[r].phis.is_empty());
+        for b in 0..r {
+            assert!(
+                !matches!(blocks[b].term, Some(Term::Ret)),
+                "block {b} still returns"
+            );
+        }
+        for old in [x, y, right] {
+            assert_eq!(&*successors(blocks[old].term), &[r], "block {old}");
+        }
+        assert_eq!(&*successors(blocks[entry].term), &[left, right]);
+    }
+
+    /// A single return block is the shape dxil-spirv already handles, so the
+    /// unify leaves every terminator exactly as it was.
+    #[test]
+    fn one_return_is_left_alone() {
+        let mut m = Module::default();
+        let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let [entry, left, right, shared] = [(); 4].map(|()| m.new_block());
+        let (one, two) = (m.i32(1), m.i32(2));
+        let c = m.cmp(entry, pred::EQ, one, two);
+        m.terminate(entry, Term::CondBr(c, left, right));
+        m.terminate(left, Term::Br(shared));
+        m.terminate(right, Term::Br(shared));
+        m.terminate(shared, Term::Ret);
+
+        let blocks = Module::unify_returns(&m.blocks);
+
+        assert_eq!(blocks.len(), m.blocks.len(), "no block is appended");
+        assert!(matches!(blocks[shared].term, Some(Term::Ret)));
+        assert!(matches!(blocks[left].term, Some(Term::Br(t)) if t == shared));
+        assert!(matches!(blocks[right].term, Some(Term::Br(t)) if t == shared));
+        assert!(
+            matches!(blocks[entry].term, Some(Term::CondBr(_, t, f)) if t == left && f == right)
+        );
+    }
+
+    /// The blocks `write` serialises for a two-return function hold exactly
+    /// one return-terminated block: the shared one the unify appends last.
+    #[test]
+    fn written_blocks_have_one_return() {
+        let mut m = Module::default();
+        let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let [entry, left, right] = [(); 3].map(|()| m.new_block());
+        let (one, two) = (m.i32(1), m.i32(2));
+        let c = m.cmp(entry, pred::EQ, one, two);
+        m.terminate(entry, Term::CondBr(c, left, right));
+        m.terminate(left, Term::Ret);
+        m.terminate(right, Term::Ret);
+
+        // The split gives each return its own block; the unify then merges
+        // both into one appended block.
+        let split = m.split_returns();
+        let fresh: Vec<usize> = [left, right]
+            .iter()
+            .map(|&b| match split[b].term {
+                Some(Term::Br(t)) => t,
+                other => panic!("block {b}: {other:?}"),
+            })
+            .collect();
+        let blocks = m.normalized_blocks();
+
+        let returns: Vec<usize> = (0..blocks.len())
+            .filter(|&b| matches!(blocks[b].term, Some(Term::Ret)))
+            .collect();
+        assert_eq!(returns, [blocks.len() - 1], "one return, appended last");
+        for &f in &fresh {
+            assert_eq!(&*successors(blocks[f].term), &returns, "block {f}");
+        }
+        assert!(!m.write().is_empty());
+    }
+
+    /// The measured crash shape: a DAG whose two selection joins return on
+    /// separate paths. dxil-spirv promotes one of the selections into a fake
+    /// loop whose merge is EXIT; after the unify every return reaches one
+    /// block that is emitted.
+    #[test]
+    fn a_dag_with_two_joins_gets_one_return() {
+        let mut m = Module::default();
+        let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let [entry, left, right, l1, l2, r1, r2] = [(); 7].map(|()| m.new_block());
+        let (one, two) = (m.i32(1), m.i32(2));
+        let c = m.cmp(entry, pred::EQ, one, two);
+        m.terminate(entry, Term::CondBr(c, left, right));
+        let d = m.cmp(left, pred::NE, one, two);
+        m.terminate(left, Term::CondBr(d, l1, l2));
+        let e = m.cmp(right, pred::ULT, one, two);
+        m.terminate(right, Term::CondBr(e, r1, r2));
+        for j in [l1, l2, r1, r2] {
+            m.terminate(j, Term::Ret);
+        }
+
+        let split = m.split_returns();
+        let returns_in_split = split
+            .iter()
+            .filter(|b| matches!(b.term, Some(Term::Ret)))
+            .count();
+        assert_eq!(returns_in_split, 4, "the split returns one block per ret");
+
+        let blocks = m.normalized_blocks();
+
+        let returns: Vec<usize> = (0..blocks.len())
+            .filter(|&b| matches!(blocks[b].term, Some(Term::Ret)))
+            .collect();
+        assert_eq!(returns, [blocks.len() - 1], "one shared return, appended");
+        assert_eq!(&*successors(blocks[entry].term), &[left, right]);
+        for j in [l1, l2, r1, r2] {
+            let Some(Term::Br(t)) = blocks[j].term else {
+                panic!("block {j}: {:?}", blocks[j].term);
+            };
+            assert_eq!(&*successors(blocks[t].term), &returns, "block {j}");
+        }
+        assert!(!m.write().is_empty());
     }
 
     /// A loop header with two back edges gets one, through a new block that
@@ -1670,12 +2438,13 @@ mod tests {
     }
 
     /// The written bytes are pinned to what the writer produced before the
-    /// worklist and the reused record buffers.
+    /// worklist and the reused record buffers. They moved once for the return
+    /// split (a branch and a return record per returning block), not since.
     #[test]
     fn written_bytes_unchanged() {
         for ((regs, stages, read), len, hash) in [
-            ((64, 64, 64), 38_916, 0x9586_730c_f953_4a45),
-            ((128, 256, 32), 295_952, 0x89e5_de2d_64f0_8785),
+            ((64, 64, 64), 38_920, 0x1070_8655_fc5d_cdb8),
+            ((128, 256, 32), 295_956, 0x1ba4_b33a_f9ec_1364),
         ] {
             let bytes = synthetic(regs, stages, read).write();
             assert_eq!((bytes.len(), fnv(&bytes)), (len, hash), "{regs}x{stages}");

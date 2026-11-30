@@ -178,7 +178,7 @@ impl Module {
     pub(crate) fn census(&self) -> Census {
         let k = |s: &str| KINDS.iter().position(|k| *k == s).expect("kind");
         let call_kind: Vec<usize> = self.funcs.iter().map(|f| kind(&f.name)).collect();
-        let live = self.live();
+        let live = self.live(&self.blocks);
         // The blocks `write` lays out: those reached from the entry.
         let mut seen = vec![false; self.blocks.len()];
         let mut stack = vec![0usize];
@@ -294,7 +294,7 @@ impl Module {
                 stack.push((s, 0));
             }
         }
-        let live = self.live();
+        let live = self.live(&self.blocks);
         let mut found = Vec::new();
         for (b, blk) in self.blocks.iter().enumerate() {
             for &i in blk.phis.iter().filter(|&&i| seen[b] && live[i as usize]) {
