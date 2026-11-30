@@ -4098,7 +4098,14 @@ impl<'a> Lower<'a> {
                     .s
                     .op(at, "waveActiveBallot", Attr::NoUnwind, four, 116, &[bit]);
                 self.s.flags |= flags::WAVE_OPS;
-                let mut xy = (self.s.m.extract(at, r, 0), self.s.m.extract(at, r, 1));
+                let lo_bits = self.s.m.extract(at, r, 0);
+                let mut xy = if self.exchange.is_some() {
+                    (lo_bits, lo_bits)
+                } else if self.s.wave_size == Some(32) {
+                    (lo_bits, self.s.m.i32(0))
+                } else {
+                    (lo_bits, self.s.m.extract(at, r, 1))
+                };
                 if self.exchange.is_some() {
                     // a host wave's ballot is its half's 32 bits: the halves exchange them
                     let b = self.def_block.get(&lo).copied();
@@ -5543,6 +5550,21 @@ impl<'a> Lower<'a> {
         let Some(Operand::Vector { reg, .. }) = v.dst else {
             return Err("a float result outside a VGPR");
         };
+        if let Some(g) = guard
+            && Self::sdwa_dst(inst).is_none()
+            && let Some(new) = inst.write(Reg::V(reg))
+            && let Some(old_f) = match inst.read(Reg::V(reg)) {
+                Some(o) => self.floats.get(&o).copied(),
+                None => Some(self.s.m.f32(0)),
+            }
+        {
+            let sel_f = self.s.m.select(self.cur, g, f, old_f);
+            self.s.m.tag(sel_f, Tag::Guard);
+            let x = self.as_int(sel_f);
+            self.vals.insert(new, Val::I32(x));
+            self.floats.insert(new, sel_f);
+            return Ok(());
+        }
         let x = self.as_int(f);
         self.write(inst, Reg::V(reg), x, guard);
         if guard.is_none()
@@ -5882,8 +5904,13 @@ impl<'a> Lower<'a> {
         let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
         let yes = self.s.m.bool(true);
         let ballot = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[yes]);
-        let (lo, hi) = (self.s.m.extract(c, ballot, 0), self.s.m.extract(c, ballot, 1));
-        let ok = self.lane_bit_of(c, src, lo, hi);
+        let ok = if self.s.wave_size == Some(32) {
+            let lo = self.s.m.extract(c, ballot, 0);
+            self.lane_bit_of_32(c, src, lo, true)
+        } else {
+            let (lo, hi) = (self.s.m.extract(c, ballot, 0), self.s.m.extract(c, ballot, 1));
+            self.lane_bit_of(c, src, lo, hi)
+        };
         self.s.m.select(c, ok, r, x)
     }
 
@@ -5923,21 +5950,45 @@ impl<'a> Lower<'a> {
         };
         let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
         let r = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[g]);
-        let (lo, hi) = (self.s.m.extract(c, r, 0), self.s.m.extract(c, r, 1));
-        let (z, k32) = (self.s.m.i32(0), self.s.m.i32(32));
+        let lo = self.s.m.extract(c, r, 0);
+        let z = self.s.m.i32(0);
         // FirstbitLo (dx.op 32): the lowest set bit
         let flo = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[lo]);
-        let fhi = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[hi]);
-        let fhi = self.s.m.bin(c, Bin::Add, fhi, k32);
         let in_lo = self.s.m.cmp(c, pred::NE, lo, z);
-        let in_hi = self.s.m.cmp(c, pred::NE, hi, z);
-        let any = self.s.m.bin(c, Bin::Or, in_lo, in_hi);
-        let lane = self.s.m.select(c, in_lo, flo, fhi);
+        let (any, lane) = if self.s.wave_size == Some(32) {
+            (in_lo, flo)
+        } else {
+            let hi = self.s.m.extract(c, r, 1);
+            let k32 = self.s.m.i32(32);
+            let fhi = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[hi]);
+            let fhi = self.s.m.bin(c, Bin::Add, fhi, k32);
+            let in_hi = self.s.m.cmp(c, pred::NE, hi, z);
+            let any = self.s.m.bin(c, Bin::Or, in_lo, in_hi);
+            let lane = self.s.m.select(c, in_lo, flo, fhi);
+            (any, lane)
+        };
         // no lane in EXEC: read this lane (one that is here); the read is not used
         let me = self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
         let lane = self.s.m.select(c, any, lane, me);
         let at = self.read_lane(x, lane);
         (self.s.m.select(c, any, at, first), any)
+    }
+
+    /// Bit `lane` (host wave lane index 0..31) of a wave32 host ballot `lo`.
+    fn lane_bit_of_32(&mut self, at: usize, lane: V, lo: V, under_32: bool) -> V {
+        let (one, z) = (self.s.m.i32(1), self.s.m.i32(0));
+        if under_32 {
+            let t = self.s.m.bin(at, Bin::LShr, lo, lane);
+            let t = self.s.m.bin(at, Bin::And, t, one);
+            return self.s.m.cmp(at, pred::NE, t, z);
+        }
+        let (k31, k32) = (self.s.m.i32(31), self.s.m.i32(32));
+        let low = self.s.m.cmp(at, pred::IULT, lane, k32);
+        let sh = self.s.m.bin(at, Bin::And, lane, k31);
+        let t = self.s.m.bin(at, Bin::LShr, lo, sh);
+        let t = self.s.m.bin(at, Bin::And, t, one);
+        let hit = self.s.m.cmp(at, pred::NE, t, z);
+        self.s.m.bin(at, Bin::And, low, hit)
     }
 
     /// Bit `lane` (host wave lane index 0..63) of the host ballot `lo`, `hi`.
@@ -5987,10 +6038,6 @@ impl<'a> Lower<'a> {
             .s
             .op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[bit]);
         self.s.flags |= flags::WAVE_OPS;
-        let (lo, hi) = (
-            self.s.m.extract(c, ballot, 0),
-            self.s.m.extract(c, ballot, 1),
-        );
         let ballot_lane = if mesh_quad {
             let host_lane = self
                 .s
@@ -6002,7 +6049,16 @@ impl<'a> Lower<'a> {
         } else {
             src
         };
-        Some(self.lane_bit_of(c, ballot_lane, lo, hi))
+        if self.s.wave_size == Some(32) {
+            let lo = self.s.m.extract(c, ballot, 0);
+            Some(self.lane_bit_of_32(c, ballot_lane, lo, mesh_quad))
+        } else {
+            let (lo, hi) = (
+                self.s.m.extract(c, ballot, 0),
+                self.s.m.extract(c, ballot, 1),
+            );
+            Some(self.lane_bit_of(c, ballot_lane, lo, hi))
+        }
     }
 
     fn read_lane(&mut self, x: V, lane: V) -> V {
@@ -10330,14 +10386,19 @@ impl<'a> Lower<'a> {
                     let mask = self.s.op(
                         c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[enabled],
                     );
-                    let lo = self.s.m.extract(c, mask, 0);
-                    let hi = self.s.m.extract(c, mask, 1);
-                    let lower = self.s.m.cmp(c, pred::IULT, src, k32);
-                    let word = self.s.m.select(c, lower, lo, hi);
-                    let bit = self.s.m.bin(c, Bin::And, src, k31);
-                    let bit = self.s.m.bin(c, Bin::LShr, word, bit);
-                    let bit = self.s.m.bin(c, Bin::And, bit, one);
-                    let active = self.s.m.cmp(c, pred::NE, bit, zero);
+                    let active = if self.s.wave_size == Some(32) {
+                        let lo = self.s.m.extract(c, mask, 0);
+                        self.lane_bit_of_32(c, src, lo, true)
+                    } else {
+                        let lo = self.s.m.extract(c, mask, 0);
+                        let hi = self.s.m.extract(c, mask, 1);
+                        let lower = self.s.m.cmp(c, pred::IULT, src, k32);
+                        let word = self.s.m.select(c, lower, lo, hi);
+                        let bit = self.s.m.bin(c, Bin::And, src, k31);
+                        let bit = self.s.m.bin(c, Bin::LShr, word, bit);
+                        let bit = self.s.m.bin(c, Bin::And, bit, one);
+                        self.s.m.cmp(c, pred::NE, bit, zero)
+                    };
                     let safe = self.s.m.select(c, active, src, lane);
                     let read = self.read_lane(x, safe);
                     let fallback = if v.opsel & 2 != 0 {
