@@ -7,7 +7,6 @@
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::core::{PCSTR, s};
 
 use crate::host::Host;
 
@@ -57,7 +56,6 @@ impl Placement {
 const CONSTANTS: u32 = 18;
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=18, b0, visibility=SHADER_VISIBILITY_PIXEL), DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
 Texture2D<float4> scene : register(t0);
 Texture2D<float4> over : register(t1);
 SamplerState smooth_ : register(s0);
@@ -67,7 +65,6 @@ cbuffer Planes : register(b0) {
     uint has_over; float shadow_lift;
 };
 struct V { float4 at : SV_Position; float2 uv : TEXCOORD0; };
-[RootSignature(RS)]
 V vs(uint id : SV_VertexID) {
     V v;
     v.uv = float2((id << 1) & 2, id & 2);
@@ -90,7 +87,6 @@ float4 plane(Texture2D<float4> t, float4 source, float4 place, float2 uv) {
     }
     return t.SampleLevel(smooth_, sample_uv, 0);
 }
-[RootSignature(RS)]
 // Bit-level NaN/Inf-safe saturate (from aki-gta6/aki-runtime 33c21b9 via ProjectLeonida/mandy a8d2f48):
 // plain saturate(NaN) evaluates to 0.0 (black specks / black sun).
 float clean1(float x) {
@@ -114,7 +110,6 @@ float4 ps(V v) : SV_Target {
 }
 // One plane alone, unclamped: what a copy into a swap chain of its family
 // would show (a float swap chain keeps values above one).
-[RootSignature(RS)]
 float4 ps_single(V v) : SV_Target {
     return float4(scene.SampleLevel(smooth_, v.uv, 0).rgb, 1);
 }
@@ -139,12 +134,155 @@ unsafe impl Send for Composer {}
 // SAFETY: as above.
 unsafe impl Sync for Composer {}
 
-fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob> {
+fn compile(entry: &str, target: &str) -> windows::core::Result<Vec<u8>> {
     let source = format!("#define CLEAN {}\n{SOURCE}", u8::from(clean()));
-    // The system's compiler, then DXC (`crate::hlsl::compile_for`).
-    // SAFETY: both are NUL-terminated literals of our own.
-    let (entry, target) = unsafe { (entry.to_string().unwrap_or_default(), target.to_string().unwrap_or_default()) };
-    crate::hlsl::blob(&crate::hlsl::compile_for("compose", &source, &entry, &target)?)
+    // The system's compiler, then DXC (`crate::hlsl::compile_for`). The root
+    // signature is made below, not declared in the source: Wine's compiler
+    // accepts a `[RootSignature]` and leaves it out of the code, and DXC is
+    // not there to compile it instead.
+    crate::hlsl::compile_for("compose", &source, entry, target)
+}
+
+/// Logs a failed step of making the composer, with its HRESULT, and passes
+/// the error on (the caller logs it again as "not made").
+fn step<T>(what: &str, r: windows::core::Result<T>) -> windows::core::Result<T> {
+    if let Err(e) = &r {
+        tracing::warn!(step = what, hresult = format_args!("{:#010x}", e.code().0), error = %e, "composer step failed");
+    }
+    r
+}
+
+/// The composer's root signature, as the source's `RS` string once said it:
+/// both planes as one descriptor table at `t0` for the pixel stage, the 18
+/// plane constants at `b0` for the pixel stage, and one linear clamping
+/// sampler at `s0`. Made here and not taken from the shader: Wine's compiler
+/// leaves a `[RootSignature]` out of the code. `ps_single` reads the first
+/// view alone and ignores the rest, so one signature serves both pipelines.
+fn with_signature_description<T>(f: impl FnOnce(&D3D12_VERSIONED_ROOT_SIGNATURE_DESC) -> T) -> T {
+    let range = root_range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0, 2, 0);
+    let params = [
+        root_table(&range, D3D12_SHADER_VISIBILITY_PIXEL),
+        D3D12_ROOT_PARAMETER1 {
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+            ..root_constants(0, CONSTANTS)
+        },
+    ];
+    let samplers = [D3D12_STATIC_SAMPLER_DESC {
+        Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+        MipLODBias: 0.0,
+        MaxAnisotropy: 16,
+        ComparisonFunc: D3D12_COMPARISON_FUNC_LESS_EQUAL,
+        BorderColor: D3D12_STATIC_BORDER_COLOR_OPAQUE_WHITE,
+        MinLOD: 0.0,
+        MaxLOD: f32::MAX,
+        ShaderRegister: 0,
+        RegisterSpace: 0,
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    }];
+    let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+        Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+        Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+            Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                NumParameters: params.len() as u32,
+                pParameters: params.as_ptr(),
+                NumStaticSamplers: samplers.len() as u32,
+                pStaticSamplers: samplers.as_ptr(),
+                Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+            },
+        },
+    };
+    f(&desc)
+}
+
+/// [`with_signature_description`], serialized and made on `device`. Its
+/// static samplers go through the list first
+/// ([`crate::pipeline::samplers::know_own`]), so they take their places like
+/// the title's in every run.
+fn root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSignature> {
+    with_signature_description(|desc| {
+        let mut blob: Option<ID3DBlob> = None;
+        let mut error: Option<ID3DBlob> = None;
+        // SAFETY: the description points at the live range, parameters and
+        // sampler; the blobs are read in full before they are released.
+        unsafe {
+            if let Err(e) = D3D12SerializeVersionedRootSignature(desc, &mut blob, Some(&mut error)) {
+                if let Some(error) = error {
+                    let text = std::slice::from_raw_parts(
+                        error.GetBufferPointer().cast::<u8>(),
+                        error.GetBufferSize(),
+                    );
+                    tracing::warn!("composer root signature: {}", String::from_utf8_lossy(text).trim_end_matches('\0'));
+                }
+                return Err(e);
+            }
+            let blob = blob.ok_or_else(windows::core::Error::empty)?;
+            let bytes =
+                std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+            crate::pipeline::samplers::know_own(device, bytes);
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
+            Ok(root)
+        }
+    })
+}
+
+/// A range of `count` descriptors of `kind` from `register` in `space`, with
+/// what a version-1.1 root signature string's range gets by default: an
+/// SRV's data static while set at execute, its descriptors volatile.
+fn root_range(
+    kind: D3D12_DESCRIPTOR_RANGE_TYPE,
+    register: u32,
+    count: u32,
+    space: u32,
+) -> D3D12_DESCRIPTOR_RANGE1 {
+    let data = if kind == D3D12_DESCRIPTOR_RANGE_TYPE_UAV {
+        D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
+    } else {
+        D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+    };
+    D3D12_DESCRIPTOR_RANGE1 {
+        RangeType: kind,
+        NumDescriptors: count,
+        BaseShaderRegister: register,
+        RegisterSpace: space,
+        Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | data,
+        OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
+    }
+}
+
+/// A root descriptor table of the one `range`, seen by `visibility`. The
+/// parameter points at `range`, which must outlive the serialization.
+fn root_table(
+    range: &D3D12_DESCRIPTOR_RANGE1,
+    visibility: D3D12_SHADER_VISIBILITY,
+) -> D3D12_ROOT_PARAMETER1 {
+    D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                NumDescriptorRanges: 1,
+                pDescriptorRanges: range,
+            },
+        },
+        ShaderVisibility: visibility,
+    }
+}
+
+/// A root parameter of `count` 32-bit constants at `b<register>`.
+fn root_constants(register: u32, count: u32) -> D3D12_ROOT_PARAMETER1 {
+    D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            Constants: D3D12_ROOT_CONSTANTS {
+                ShaderRegister: register,
+                RegisterSpace: 0,
+                Num32BitValues: count,
+            },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    }
 }
 
 impl Composer {
@@ -156,7 +294,7 @@ impl Composer {
     /// plane no swap chain can be copied from (the packed float formats).
     /// [`Composer::record`] is given that plane twice; the second is unread.
     pub(crate) fn single(host: &Host, format: DXGI_FORMAT) -> windows::core::Result<Self> {
-        Self::with_entry(&host.device, format, s!("ps_single"))
+        Self::with_entry(&host.device, format, "ps_single")
     }
 
     /// The back buffer format its pipeline draws into.
@@ -168,28 +306,22 @@ impl Composer {
         device: &ID3D12Device,
         format: DXGI_FORMAT,
     ) -> windows::core::Result<Self> {
-        Self::with_entry(device, format, s!("ps"))
+        Self::with_entry(device, format, "ps")
     }
 
     fn with_entry(
         device: &ID3D12Device,
         format: DXGI_FORMAT,
-        entry: PCSTR,
+        entry: &str,
     ) -> windows::core::Result<Self> {
-        let (vs, ps) = (
-            compile(s!("vs"), s!("vs_5_1"))?,
-            compile(entry, s!("ps_5_1"))?,
-        );
-        // SAFETY: the blobs' own bytes, alive through the calls.
+        let vs = step("compile vs", compile("vs", "vs_5_1"))?;
+        let ps = step("compile ps", compile(entry, "ps_5_1"))?;
+        let root = step("root signature", root_signature(device))?;
+        // SAFETY: the code bytes live through the call.
         unsafe {
-            let bytes = |b: &ID3DBlob| {
-                std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())
-            };
-            crate::pipeline::samplers::know_own(device, bytes(&vs));
-            let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes(&vs))?;
-            let code = |b: &ID3DBlob| D3D12_SHADER_BYTECODE {
-                pShaderBytecode: b.GetBufferPointer(),
-                BytecodeLength: b.GetBufferSize(),
+            let code = |b: &[u8]| D3D12_SHADER_BYTECODE {
+                pShaderBytecode: b.as_ptr().cast(),
+                BytecodeLength: b.len(),
             };
             let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
@@ -212,7 +344,7 @@ impl Composer {
             desc.RTVFormats[0] = format;
             desc.BlendState.RenderTarget[0].RenderTargetWriteMask =
                 D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
-            let pso = device.CreateGraphicsPipelineState(&desc)?;
+            let pso = step("pipeline state", device.CreateGraphicsPipelineState(&desc))?;
             Ok(Composer {
                 root,
                 pso,
@@ -295,8 +427,8 @@ impl Composer {
             list.SetDescriptorHeaps(&[Some(views.clone())]);
             list.SetGraphicsRootSignature(&self.root);
             list.SetPipelineState(&self.pso);
-            list.SetGraphicsRoot32BitConstants(0, CONSTANTS, constants.as_ptr().cast(), 0);
-            list.SetGraphicsRootDescriptorTable(1, gpu);
+            list.SetGraphicsRootDescriptorTable(0, gpu);
+            list.SetGraphicsRoot32BitConstants(1, CONSTANTS, constants.as_ptr().cast(), 0);
             list.IASetPrimitiveTopology(
                 windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
             );
@@ -485,8 +617,8 @@ mod tests {
                 }
                 constants[16] = 1;
                 constants[17] = lift.to_bits();
-                l.SetGraphicsRoot32BitConstants(0, CONSTANTS, constants.as_ptr().cast(), 0);
-                l.SetGraphicsRootDescriptorTable(1, views.GetGPUDescriptorHandleForHeapStart());
+                l.SetGraphicsRootDescriptorTable(0, views.GetGPUDescriptorHandleForHeapStart());
+                l.SetGraphicsRoot32BitConstants(1, CONSTANTS, constants.as_ptr().cast(), 0);
                 l.IASetPrimitiveTopology(
                     windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
                 );
@@ -814,5 +946,69 @@ mod placement_tests {
         assert_eq!(&uv[4..], &[0.0, 0.0, 1.0, 1.0]);
         let placed = Placement { source: None, dest: Some([0.25, 0.0, 0.75, 1.0]) };
         assert_eq!(placed.uv(8, 8), [0.0, 0.0, 1.0, 1.0, 0.25, 0.0, 0.75, 1.0]);
+    }
+}
+
+#[cfg(test)]
+mod signature_tests {
+    use super::*;
+
+    /// The signature made in code is the one the source's `RS` string once
+    /// described: param 0 the two plane views as one SRV table for the pixel
+    /// stage, param 1 the 18 plane constants at b0 for the pixel stage, and
+    /// one linear clamping sampler at s0. A wrong constant count binds the
+    /// planes' placements as garbage (the #605 bug), and a wrong visibility
+    /// is refused where the pipeline is made.
+    #[test]
+    fn the_root_signature_matches_the_sources_rs() {
+        with_signature_description(|desc| {
+            assert_eq!(desc.Version, D3D_ROOT_SIGNATURE_VERSION_1_1);
+            // SAFETY: the description's 1.1 arm is filled above, and points
+            // at the parameters and sampler that live through this call.
+            let (params, samplers) = unsafe {
+                let d = &desc.Anonymous.Desc_1_1;
+                assert_eq!(d.Flags, D3D12_ROOT_SIGNATURE_FLAG_NONE);
+                assert_eq!(d.NumParameters, 2);
+                assert_eq!(d.NumStaticSamplers, 1);
+                (
+                    std::slice::from_raw_parts(d.pParameters, 2),
+                    std::slice::from_raw_parts(d.pStaticSamplers, 1),
+                )
+            };
+            // Param 0: both planes as one SRV table, pixel stage.
+            assert_eq!(params[0].ParameterType, D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE);
+            assert_eq!(params[0].ShaderVisibility, D3D12_SHADER_VISIBILITY_PIXEL);
+            // SAFETY: param 0 is the descriptor table asserted above.
+            let table = unsafe { &params[0].Anonymous.DescriptorTable };
+            assert_eq!(table.NumDescriptorRanges, 1);
+            // SAFETY: the table's one range is the live `range` above.
+            let range = unsafe { &*table.pDescriptorRanges };
+            assert_eq!(range.RangeType, D3D12_DESCRIPTOR_RANGE_TYPE_SRV);
+            assert_eq!(range.BaseShaderRegister, 0);
+            assert_eq!(range.NumDescriptors, 2);
+            assert_eq!(range.RegisterSpace, 0);
+            assert_eq!(range.OffsetInDescriptorsFromTableStart, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND);
+            assert_eq!(
+                range.Flags,
+                D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+                    | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+            );
+            // Param 1: the 18 plane constants at b0, pixel stage.
+            assert_eq!(params[1].ParameterType, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS);
+            assert_eq!(params[1].ShaderVisibility, D3D12_SHADER_VISIBILITY_PIXEL);
+            // SAFETY: param 1 is 32-bit constants, asserted above.
+            let constants = unsafe { &params[1].Anonymous.Constants };
+            assert_eq!(constants.ShaderRegister, 0);
+            assert_eq!(constants.RegisterSpace, 0);
+            assert_eq!(constants.Num32BitValues, 18);
+            // Static sampler s0: linear, clamp, for every stage.
+            let sampler = &samplers[0];
+            assert_eq!(sampler.Filter, D3D12_FILTER_MIN_MAG_MIP_LINEAR);
+            assert_eq!(sampler.AddressU, D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
+            assert_eq!(sampler.AddressV, D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
+            assert_eq!(sampler.ShaderRegister, 0);
+            assert_eq!(sampler.RegisterSpace, 0);
+            assert_eq!(sampler.ShaderVisibility, D3D12_SHADER_VISIBILITY_ALL);
+        });
     }
 }

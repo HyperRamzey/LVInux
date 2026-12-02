@@ -1463,7 +1463,7 @@ fn remap_lookup(entries: &[[u64; 2]], key: u64) -> Remap {
 /// probing hash table. Missing/zero BLASes get `InstanceMask = 0` and VA = 0
 /// so hardware traversal cleanly skips them without page faulting.
 const REMAP_HLSL: &str = r#"
-#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=5, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), UAV(u2)"
 
 cbuffer Params : register(b0) {
     uint num_instances;
@@ -1471,6 +1471,9 @@ cbuffer Params : register(b0) {
     uint src_bias;
     // This build's mark (never 0) in `g_used`, a word per table slot.
     uint stamp;
+    // 0 on most builds: the `g_stats` counts only matter on the frames whose
+    // line is logged (`STATS[2] <= 5` or every 600th, `execute_build`).
+    uint record_stats;
 };
 ByteAddressBuffer g_src : register(t0);
 ByteAddressBuffer g_table : register(t1);
@@ -1488,17 +1491,12 @@ uint hash_u64(uint lo, uint hi) {
     return h;
 }
 
-groupshared uint gs_matched;
-
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
-void remap(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex) {
-    if (gtid == 0) {
-        gs_matched = 0;
-    }
-    GroupMemoryBarrierWithGroupSync();
-
+void remap(uint3 tid : SV_DispatchThreadID) {
     uint idx = tid.x;
+    // Outside the bound lanes too: `WaveActiveCountBits` below counts them.
+    bool found = false;
     if (idx < num_instances) {
         uint src_off = src_bias + idx * 64;
         uint dst_off = idx * 64;
@@ -1512,7 +1510,6 @@ void remap(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex) {
         uint c_hi = d3.w;
         uint h_lo = 0;
         uint h_hi = 0;
-        bool found = false;
         bool not_ready = false;
 
         if ((c_lo | c_hi) != 0) {
@@ -1543,8 +1540,6 @@ void remap(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex) {
         if (found) {
             d3.z = h_lo;
             d3.w = h_hi;
-            uint dummy;
-            InterlockedAdd(gs_matched, 1, dummy);
         } else {
             // Mask off InstanceMask (high 8 bits of dword 12 = d3.x) and clear VA.
             d3.x &= 0x00FFFFFFu;
@@ -1553,7 +1548,7 @@ void remap(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex) {
             if (not_ready) {
                 uint seen;
                 g_stats.InterlockedAdd(16, 1, seen);
-            } else if ((c_lo | c_hi) != 0) {
+            } else if (record_stats != 0u && (c_lo | c_hi) != 0) {
                 uint prev;
                 g_stats.InterlockedAdd(4, 1, prev);
                 if (prev == 0) {
@@ -1568,10 +1563,13 @@ void remap(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex) {
         g_dst.Store4(dst_off + 48, d3);
     }
 
-    GroupMemoryBarrierWithGroupSync();
-    if (gtid == 0 && gs_matched != 0) {
-        uint dummy;
-        g_stats.InterlockedAdd(0, gs_matched, dummy);
+    if (record_stats != 0u) {
+        // One atomic per wave rather than one per instance (SM6).
+        uint wave_matched = WaveActiveCountBits(found);
+        if (WaveIsFirstLane() && wave_matched != 0u) {
+            uint dummy;
+            g_stats.InterlockedAdd(0, wave_matched, dummy);
+        }
     }
 }
 "#;
@@ -1662,6 +1660,7 @@ struct PreparedBlas<'a> {
 }
 
 struct ReadyBlas<'a> {
+    dest_va: u64,
     was_update_req: bool,
     is_refit: bool,
     flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS,
@@ -1671,6 +1670,12 @@ struct ReadyBlas<'a> {
     source_gpu_va: u64,
     scratch_off: u64,
     postbuild: &'a [(u64, u32)],
+}
+
+impl HostAs {
+    fn shown(&self) -> Shown {
+        Shown { gpu_va: self.gpu_va, buffer: self.buffer.clone(), memory: self.memory.clone() }
+    }
 }
 
 struct HostAs {
@@ -1748,6 +1753,19 @@ impl Drop for DecodedIb {
     }
 }
 
+/// A bottom structure as the instances of a top level may name it ([`HwRtManager::shown`]).
+#[derive(Clone)]
+struct Shown {
+    gpu_va: u64,
+    buffer: ID3D12Resource,
+    memory: Option<Arc<BlasMemory>>,
+}
+
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for Shown {}
+// SAFETY: as above.
+unsafe impl Sync for Shown {}
+
 struct HwRtManager {
     device: ID3D12Device,
     device5: ID3D12Device5,
@@ -1767,6 +1785,13 @@ struct HwRtManager {
     /// mapping is inserted, replaced with a new GPU VA, copied, or evicted.
     as_map_version: AtomicU64,
     blas_table: Mutex<CachedBlasTable>,
+    /// Per console address, the bottom structure whose build or copy lies in lists submitted so
+    /// far: what a top level's instances are given. `as_map` is written as lists are recorded,
+    /// up to a frame ahead of the submitting thread, and a top level's table is filled as its
+    /// list is submitted: filled from `as_map` it named structures the card had not built yet,
+    /// whose memory rays then walked (a lost card with no list of ours stopped; RTX 4080, 30 Nov 2026).
+    /// Lock order: after `as_map`.
+    shown: RwLock<HashMap<u64, Shown>>,
     /// Cache of decoded title meshlet index buffers (`(ib_va, icount, vcount, flip)` -> UPLOAD buffer).
     /// Skinned dynamic BLAS updates reuse the same immutable meshlet IB every frame.
     decoded_ibs: RwLock<HashMap<(u64, u32, u32, bool), Arc<DecodedIb>>>,
@@ -2000,7 +2025,9 @@ fn create_default_buffer(
 impl HwRtManager {
     fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
         let device5: ID3D12Device5 = device.cast()?;
-        let code = crate::host::compile(REMAP_HLSL, s!("remap"), s!("cs_5_1"))?;
+        // CS 6.0 for `WaveActiveCountBits`/`WaveIsFirstLane`: one `g_stats`
+        // atomic per wave instead of a groupshared counter and two barriers.
+        let code = crate::host::compile(REMAP_HLSL, s!("remap"), s!("cs_6_0"))?;
         // SAFETY: compiled shader carries its own root signature.
         let (remap_root, remap_pso) = unsafe {
             let root: ID3D12RootSignature = device.CreateRootSignature(0, &code)?;
@@ -2071,9 +2098,11 @@ impl HwRtManager {
         // Build one valid 0-instance empty TLAS so unbound/missing TLAS slots
         // cleanly miss every ray without page faulting.
         let empty_tlas = Self::build_empty_tlas(device, &device5)?;
+        // One 16-byte slot per postbuild answer in a batch: a full BLAS wave
+        // (at most 4096 entries) pays one barrier pair, not one per structure.
         let postbuild = create_default_buffer(
             device,
-            4096,
+            65536,
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         )?;
@@ -2141,6 +2170,7 @@ impl HwRtManager {
             empty_tlas,
             as_map: RwLock::new(HashMap::new()),
             as_map_version: AtomicU64::new(1),
+            shown: RwLock::new(HashMap::new()),
             blas_table: Mutex::new(CachedBlasTable::default()),
             decoded_ibs: RwLock::new(HashMap::new()),
             validated_ibs: RwLock::new(HashMap::new()),
@@ -2339,8 +2369,10 @@ impl HwRtManager {
         }
         let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
         let mut gone = Vec::new();
+        let mut victim_keys = Vec::new();
         for i in victims {
             let b = &live[i];
+            victim_keys.extend(b.keys.iter().copied());
             let mut bytes = 0;
             for &key in &b.keys {
                 if let Some(entry) = map.get(&key)
@@ -2358,6 +2390,8 @@ impl HwRtManager {
             LRU[1].fetch_add(bytes, Ordering::Relaxed);
         }
         drop(map);
+        let keys: std::collections::HashSet<u64> = victim_keys.into_iter().collect();
+        self.hide(|k| keys.contains(&k));
         drop(lru);
         self.as_map_version.fetch_add(1, Ordering::Release);
         // (Dropped out of the locks: each structure retires past the fences.)
@@ -2484,7 +2518,9 @@ impl HwRtManager {
         // Round TLAS capacity up to a power of two so per-frame instance count
         // fluctuations reuse the same VRAM buffer and host GPU VA in place.
         let alloc_size = if kind == AsKind::Tlas {
-            need.next_power_of_two().max(4096)
+            // (4 MB, some 20,000 instances: one that grows takes a new buffer, and lists in flight
+            // may read the slot that names it by then, before it is built.)
+            need.next_power_of_two().max(4 << 20)
         } else {
             need
         };
@@ -2543,11 +2579,11 @@ impl HwRtManager {
             let mut waiting: std::collections::HashSet<u64> = queue.waiting.keys().collect();
             waiting.extend(self.lru.lock().unwrap_or_else(|e| e.into_inner()).evicted.keys().copied());
             drop(queue);
-            let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
+            let map = self.shown.read().unwrap_or_else(|e| e.into_inner());
             let mut live = Vec::new();
             let mut entries_of = Vec::new();
             for (&c_va, entry) in map.iter() {
-                if entry.kind == AsKind::Blas && c_va != 0 {
+                if c_va != 0 {
                     live.push((c_va, entry.gpu_va));
                     entries_of.push(entry);
                 }
@@ -2578,6 +2614,65 @@ impl HwRtManager {
             std::ptr::copy_nonoverlapping(cached.entries.as_ptr(), dst_ptr, cap as usize);
         }
         cached.refs.clone().unwrap_or_default()
+    }
+
+    /// What top levels submitted from `list` on may name at these console addresses: from when
+    /// `list` is submitted, behind what is recorded in it so far.
+    fn show(&self, list: &HostList, items: Vec<(u64, Shown)>) {
+        if items.is_empty() {
+            return;
+        }
+        list.at_submit(move || {
+            let Some(mgr) = manager() else { return };
+            let mut old = Vec::new();
+            let mut changed = false;
+            {
+                let mut shown = mgr.shown.write().unwrap_or_else(|e| e.into_inner());
+                for (va, new) in &items {
+                    if shown.get(va).is_some_and(|s| s.gpu_va == new.gpu_va) {
+                        continue;
+                    }
+                    changed = true;
+                    old.extend(shown.insert(*va, new.clone()));
+                }
+            }
+            if changed {
+                mgr.as_map_version.fetch_add(1, Ordering::Release);
+            }
+            if !old.is_empty() {
+                retire(old);
+            }
+        });
+    }
+
+    /// From when `list` is submitted, top levels are given for `dest` what they are for `src`
+    /// then.
+    fn show_copy(&self, list: &HostList, dest: u64, src: u64) {
+        list.at_submit(move || {
+            let Some(mgr) = manager() else { return };
+            let mut shown = mgr.shown.write().unwrap_or_else(|e| e.into_inner());
+            let Some(new) = shown.get(&src).cloned() else { return };
+            if shown.get(&dest).is_some_and(|s| s.gpu_va == new.gpu_va) {
+                return;
+            }
+            let old = shown.insert(dest, new);
+            drop(shown);
+            mgr.as_map_version.fetch_add(1, Ordering::Release);
+            if let Some(old) = old {
+                retire(old);
+            }
+        });
+    }
+
+    /// No top level names these addresses any more.
+    fn hide(&self, gone: impl Fn(u64) -> bool) {
+        let mut shown = self.shown.write().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<u64> = shown.keys().copied().filter(|&k| gone(k)).collect();
+        let old: Vec<Shown> = keys.iter().filter_map(|k| shown.remove(k)).collect();
+        drop(shown);
+        if !old.is_empty() {
+            retire(old);
+        }
     }
 
     /// Looks up or decodes a title meshlet index buffer (`IndexFormat == 53`)
@@ -2704,12 +2799,15 @@ impl HwRtManager {
         unsafe { list4.ResourceBarrier(&[uav_barrier]) };
         STATS[11].fetch_add(1, Ordering::Relaxed);
 
+        self.show(list, wave.iter().map(|r| (r.dest_va, r.dest_as.shown())).collect());
         let mut builds = 0u64;
         let mut refits = 0u64;
         let mut fallbacks = 0u64;
+        let mut pb_items: Vec<(u64, u64, &[(u64, u32)])> = Vec::new();
         for r in wave.drain(..) {
             if !r.postbuild.is_empty() {
-                self.emit_postbuild(list, list4, r.dest_as.gpu_va, r.dest_as.size, r.postbuild);
+                // One barrier pair for the whole wave, not one per structure.
+                pb_items.push((r.dest_as.gpu_va, r.dest_as.size, r.postbuild));
             }
             if r.is_refit {
                 refits += 1;
@@ -2718,6 +2816,9 @@ impl HwRtManager {
             } else {
                 builds += 1;
             }
+        }
+        if !pb_items.is_empty() {
+            self.emit_postbuild_batch(list, list4, &pb_items);
         }
         if builds > 0 {
             STATS[0].fetch_add(builds, Ordering::Relaxed);
@@ -2991,6 +3092,7 @@ impl HwRtManager {
             let scratch_off = wave_scratch;
             wave_scratch += need_aligned;
             wave.push(ReadyBlas {
+                dest_va: pb.dest_va,
                 was_update_req: pb.was_update_req,
                 is_refit,
                 flags: ready_flags,
@@ -3725,7 +3827,10 @@ impl HwRtManager {
                 };
 
                 // Run GPU instance-VA remapping compute shader right before TLAS build.
-                let params: [u32; 4] = [n, cap - 1, src_bias, stamp];
+                // Only record `g_stats` atomics on periodic log frames (1 of 600).
+                let next_tlas = STATS[2].load(Ordering::Relaxed) + 1;
+                let record_stats = u32::from(next_tlas <= 5 || next_tlas.is_multiple_of(600));
+                let params: [u32; 5] = [n, cap - 1, src_bias, stamp, record_stats];
                 #[cfg(feature = "diagnostics")]
                 list.note_op(|| format!("hardware RT: instance remap, {n} instances (table {cap})"));
                 let inst_to_read = D3D12_RESOURCE_BARRIER {
@@ -3745,7 +3850,7 @@ impl HwRtManager {
                     list4.ResourceBarrier(std::slice::from_ref(&uav_barrier));
                     list4.SetComputeRootSignature(&self.remap_root);
                     list4.SetPipelineState(&self.remap_pso);
-                    list4.SetComputeRoot32BitConstants(0, 4, params.as_ptr().cast(), 0);
+                    list4.SetComputeRoot32BitConstants(0, 5, params.as_ptr().cast(), 0);
                     list4.SetComputeRootShaderResourceView(1, src_aligned);
                     list4.SetComputeRootShaderResourceView(2, table_buf.GetGPUVirtualAddress());
                     list4.SetComputeRootUnorderedAccessView(3, dst_inst_buf.GetGPUVirtualAddress());
@@ -3833,7 +3938,11 @@ impl HwRtManager {
                     list4.ResourceBarrier(&[uav_barrier]);
                 }
             }
-            self.emit_postbuild(list, &list4, dest_as.gpu_va, info.ResultDataMaxSizeInBytes, &b.postbuild);
+            self.emit_postbuild_batch(
+                list,
+                &list4,
+                &[(dest_as.gpu_va, info.ResultDataMaxSizeInBytes, b.postbuild.as_slice())],
+            );
             STATS[13].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             let tlas_n = STATS[2].fetch_add(1, Ordering::Relaxed) + 1;
             // The card's counts are copied back at every TLAS build (32
@@ -3922,15 +4031,64 @@ impl HwRtManager {
         }
     }
 
-    fn emit_postbuild(
+    /// Batches postbuild info queries across one or more acceleration structures
+    /// at disjoint 16-byte offsets inside `pool.postbuild` so an entire BLAS
+    /// wave pays only one `UAV -> COPY_SOURCE` and one `COPY_SOURCE -> UAV`
+    /// barrier instead of `2N` barriers.
+    ///
+    /// Items are `(structure, size told at prebuild, (destination, info type) pairs)`.
+    fn emit_postbuild_batch(
         &self,
         list: &HostList,
         list4: &ID3D12GraphicsCommandList4,
-        as_gpu_va: u64,
-        told: u64,
-        descs: &[(u64, u32)],
+        items: &[(u64, u64, &[(u64, u32)])],
     ) {
-        if descs.is_empty() {
+        struct Entry {
+            as_gpu_va: u64,
+            pc_type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_TYPE,
+            bytes: u64,
+            dest_va: u64,
+            sh: Arc<crate::shadow::Shadow>,
+        }
+        let mut entries: Vec<Entry> = Vec::new();
+        for &(as_gpu_va, told, descs) in items {
+            for &(dest_va, info_type) in descs {
+                if dest_va == 0 {
+                    continue;
+                }
+                let (pc_type, bytes) = match postbuild_answer(info_type, told) {
+                    PostbuildAnswer::Skip => continue,
+                    PostbuildAnswer::Size(size) => {
+                        let Some(sh) = crate::shadow::find(dest_va, 8) else {
+                            continue;
+                        };
+                        sh.refresh(list, dest_va, 8);
+                        sh.gpu_writes(list, dest_va, 8);
+                        list.keep(&sh.buffer);
+                        // SAFETY: live buffer.
+                        let at = unsafe { sh.buffer.GetGPUVirtualAddress() } + sh.offset(dest_va);
+                        let words = [(0u64, size as u32), (4, (size >> 32) as u32)].map(|(k, v)| {
+                            D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: at + k, Value: v }
+                        });
+                        // SAFETY: open list; the shadow buffer is written by
+                        // copies here as below (common state, promoted).
+                        unsafe { list4.WriteBufferImmediate(2, words.as_ptr(), None) };
+                        #[cfg(feature = "diagnostics")]
+                        crate::dxr::note_answer("hardware", if info_type == 0 { "compacted" } else { "current" }, None, [size, 0, 0]);
+                        continue;
+                    }
+                    PostbuildAnswer::Host(t, bytes) => (t, bytes),
+                };
+                let Some(sh) = crate::shadow::find(dest_va, bytes) else {
+                    continue;
+                };
+                sh.refresh(list, dest_va, bytes);
+                sh.gpu_writes(list, dest_va, bytes);
+                list.keep(&sh.buffer);
+                entries.push(Entry { as_gpu_va, pc_type, bytes, dest_va, sh });
+            }
+        }
+        if entries.is_empty() {
             return;
         }
         let pb_buf = {
@@ -3938,79 +4096,64 @@ impl HwRtManager {
             list.keep(&pool.postbuild);
             pool.postbuild.clone()
         };
-        for &(dest_va, info_type) in descs {
-            if dest_va == 0 {
-                continue;
-            }
-            let (pc_type, bytes) = match postbuild_answer(info_type, told) {
-                PostbuildAnswer::Skip => continue,
-                PostbuildAnswer::Size(size) => {
-                    let Some(sh) = crate::shadow::find(dest_va, 8) else {
-                        continue;
-                    };
-                    sh.refresh(list, dest_va, 8);
-                    sh.gpu_writes(list, dest_va, 8);
-                    list.keep(&sh.buffer);
-                    // SAFETY: live buffer.
-                    let at = unsafe { sh.buffer.GetGPUVirtualAddress() } + sh.offset(dest_va);
-                    let words = [(0u64, size as u32), (4, (size >> 32) as u32)].map(|(k, v)| {
-                        D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: at + k, Value: v }
-                    });
-                    // SAFETY: open list; the shadow buffer is written by
-                    // copies here as below (common state, promoted).
-                    unsafe { list4.WriteBufferImmediate(2, words.as_ptr(), None) };
-                    #[cfg(feature = "diagnostics")]
-                    crate::dxr::note_answer("hardware", if info_type == 0 { "compacted" } else { "current" }, None, [size, 0, 0]);
-                    continue;
-                }
-                PostbuildAnswer::Host(t, bytes) => (t, bytes),
-            };
-            let Some(sh) = crate::shadow::find(dest_va, bytes) else {
-                continue;
-            };
-            sh.refresh(list, dest_va, bytes);
-            sh.gpu_writes(list, dest_va, bytes);
-            list.keep(&sh.buffer);
-            let pb_desc = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
-                // SAFETY: live resource.
-                DestBuffer: unsafe { pb_buf.GetGPUVirtualAddress() },
-                InfoType: pc_type,
-            };
-            let to_src = D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                        pResource: unsafe { std::mem::transmute_copy(&pb_buf) },
-                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                        StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                        StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
-                    }),
-                },
-            };
-            let to_uav = D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                        pResource: unsafe { std::mem::transmute_copy(&pb_buf) },
-                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                        StateBefore: D3D12_RESOURCE_STATE_COPY_SOURCE,
-                        StateAfter: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    }),
-                },
-            };
-            // SAFETY: open list, live buffers kept on list.
+        // SAFETY: live resource kept on `list`.
+        let pb_base = unsafe { pb_buf.GetGPUVirtualAddress() };
+        const SLOTS: usize = 65536 / 16;
+        let to_src = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    // SAFETY: non-owning borrow inside `ManuallyDrop`; `pb_buf` outlives the barrier call.
+                    pResource: unsafe { std::mem::transmute_copy(&pb_buf) },
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                }),
+            },
+        };
+        let to_uav = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    // SAFETY: non-owning borrow inside `ManuallyDrop`; `pb_buf` outlives the barrier call.
+                    pResource: unsafe { std::mem::transmute_copy(&pb_buf) },
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    StateAfter: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                }),
+            },
+        };
+        for chunk in entries.chunks(SLOTS) {
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| format!("hardware RT: postbuild info, {} entries", chunk.len()));
+            // SAFETY: open list, live buffers kept on list; disjoint 16-byte
+            // slots inside `pb_buf`.
             unsafe {
-                list4.EmitRaytracingAccelerationStructurePostbuildInfo(&pb_desc, &[as_gpu_va]);
-                list4.ResourceBarrier(&[to_src]);
-                list4.CopyBufferRegion(&sh.buffer, sh.offset(dest_va), &pb_buf, 0, bytes);
-                list4.ResourceBarrier(&[to_uav]);
+                for (slot, e) in chunk.iter().enumerate() {
+                    let pb_desc = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                        DestBuffer: pb_base + (slot as u64) * 16,
+                        InfoType: e.pc_type,
+                    };
+                    list4.EmitRaytracingAccelerationStructurePostbuildInfo(&pb_desc, &[e.as_gpu_va]);
+                }
+                list4.ResourceBarrier(std::slice::from_ref(&to_src));
+                for (slot, e) in chunk.iter().enumerate() {
+                    list4.CopyBufferRegion(
+                        &e.sh.buffer,
+                        e.sh.offset(e.dest_va),
+                        &pb_buf,
+                        (slot as u64) * 16,
+                        e.bytes,
+                    );
+                }
+                list4.ResourceBarrier(std::slice::from_ref(&to_uav));
             }
         }
     }
 
-    fn execute_copy(&self, dest: u64, src: u64, _mode: u32) {
+    fn execute_copy(&self, list: &HostList, dest: u64, src: u64, _mode: u32) {
         if dest == 0 || src == 0 || dest == src {
             return;
         }
@@ -4022,6 +4165,9 @@ impl HwRtManager {
                 // Zero-overhead Arc copy; `alloc_or_reuse_as` checks `Arc::strong_count`
                 // so a future build/update at `src` allocates a fresh buffer without
                 // mutating `dest`!
+                if is_blas {
+                    self.show_copy(list, dest, src);
+                }
                 map.insert(dest, existing);
                 STATS[4].fetch_add(1, Ordering::Relaxed);
             }
@@ -4374,7 +4520,7 @@ pub(crate) fn execute_op(list: &HostList, op: HwRtOp) -> bool {
         }
         HwRtOp::Copy { dest, src, mode } => {
             mgr.copy_waiting(list, &mut bound, dest, src);
-            mgr.execute_copy(dest, src, mode);
+            mgr.execute_copy(list, dest, src, mode);
         }
     }
     bound
@@ -4429,6 +4575,7 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
     map.retain(|&va, _| !(lo <= va && va < hi));
     let mut removed = before - map.len();
     drop(map);
+    mgr.hide(|va| lo <= va && va < hi);
     // Requests waiting for a structure there go with it.
     removed += mgr.queue.lock().unwrap_or_else(|e| e.into_inner()).waiting.retain(|va| !(lo <= va && va < hi));
     // Nor are those evicted built again.
@@ -4568,7 +4715,11 @@ mod tests {
     fn the_remap_masks_and_counts_a_blas_not_built_yet_and_compiles() {
         assert!(super::REMAP_HLSL.contains("not_ready = !found;"));
         assert!(super::REMAP_HLSL.contains("g_stats.InterlockedAdd(16, 1, seen)"));
-        let code = crate::host::compile(super::REMAP_HLSL, windows::core::s!("remap"), windows::core::s!("cs_5_1"));
+        assert!(super::REMAP_HLSL.contains("uint record_stats;"));
+        assert!(super::REMAP_HLSL.contains("WaveActiveCountBits(found)"));
+        assert!(!super::REMAP_HLSL.contains("gs_matched"));
+        assert!(!super::REMAP_HLSL.contains("GroupMemoryBarrierWithGroupSync"));
+        let code = crate::host::compile(super::REMAP_HLSL, windows::core::s!("remap"), windows::core::s!("cs_6_0"));
         assert!(code.is_ok_and(|c| !c.is_empty()), "REMAP_HLSL compiles");
     }
 

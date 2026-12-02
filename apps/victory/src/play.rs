@@ -149,9 +149,6 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_QUIET_WAITS", "1"),
     ("VICTORY_COMPILE_MEMORY", "0"),
     ("VICTORY_TEXTURE_SOFT_MB", "3000"),
-    ("VICTORY_LAZY_COMPARE_MB", "64"),
-    ("VICTORY_LAZY_NARROW", "1"),
-    ("VICTORY_TABLE_SAME", "1"),
     ("VICTORY_CARD_CPU_FILE", "1"),
     // Shader writes copied back only in these memory classes (#3838): copy-back
     // 12.9 -> 10 ms, +1 fps here, confirmed on a 5070 Ti, 5090 and 4080 SUPER.

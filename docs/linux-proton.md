@@ -45,6 +45,17 @@ env GAMEID=umu-default \
 Logs are in the prefix, under
 `drive_c/users/steamuser/AppData/Local/victory/logs`.
 
+Stop the game by closing its window; the title suspends and ends
+(`window closed: suspending the title`, then `title suspended; ending the
+title`). **Never kill the process while it runs**: on NVIDIA's Linux driver
+620.73.04 the exit from a signal can hit `btreeUnlink` NULL-deref in
+`nvidia_close`'s resource-tree cleanup and wedge the driver and the desktop
+(journal trace and the memory-pressure preconditions in
+[troubleshooting.md](troubleshooting.md), "Stopping the game"). Keep about
+two gigabytes of the card free for the desktop, e.g. `--set
+VICTORY_VRAM_BUDGET_MB=9500` on a 12 GB card, and stop at a menu before the
+card fills.
+
 ### Recording memory during a systemd user service
 
 While the service is active, run the sampler from a separate terminal outside
@@ -157,6 +168,12 @@ off: the depth planes' pass, keeping the card awake, the scatter, the upload
 check, the tiles' look. A DXC fallback for them is in a pull request of its
 own. Don't install `d3dcompiler_47` with winetricks either: it is too old for
 these shaders.
+
+A black in-game picture, with the title still running and presenting, is what
+these missing helpers look like from the outside (2026-12-01, this rig): the
+build needs the DXC fallback (#3417) and the composer's in-code root signature
+(#2449, ours) to draw; without them the process stays alive and the screen
+stays black.
 
 ## DLSS Super Resolution (checked without the title)
 

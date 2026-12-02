@@ -4,7 +4,7 @@
 use super::*;
 use crate::native::{ComputeIo, ResourceType, RootParam, StageIo, UsedResource};
 
-fn tile(shared_light: bool) -> NativeProgram {
+pub(super) fn tile(shared_light: bool) -> NativeProgram {
     let mut words = vec![
         0xBE81_0380u32, // s_mov_b32 s1, 0
         0xF40C_0200,

@@ -481,6 +481,36 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
     None
 }
 
+/// An unbuffered line per pipeline build, when `VICTORY_PIPELINE_TRACE` names
+/// a file. The tracing writer holds its text in memory, so the lines nearest
+/// a crash never reach the log (2026-12-01: runs 3 and 5 died in the host's
+/// shader compiler with no record of which pipeline was being created). Each
+/// line here is a single `write` to the file, so the last one survives the
+/// process dying right after it. Windows paths are open to the caller: value
+/// is passed to [`std::fs::OpenOptions`] as written.
+fn trace(line: impl std::fmt::Display) {
+    use std::io::Write as _;
+    static FILE: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> =
+        std::sync::OnceLock::new();
+    let file = FILE.get_or_init(|| {
+        let path = std::env::var("VICTORY_PIPELINE_TRACE").ok()?;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .ok()
+            .map(std::sync::Mutex::new)
+    });
+    if let Some(file) = file {
+        let mut file = file.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = writeln!(
+            file,
+            "[{}] {line}",
+            std::thread::current().name().unwrap_or("?")
+        );
+    }
+}
+
 impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader.
@@ -498,6 +528,17 @@ impl HostPipeline {
         // For the report when the host device is removed: what this thread
         // has in the library from here on.
         super::library::label(format!("{shaders:?}"));
+        // What this thread is building: the host's shader compiler runs in
+        // `vkCreate*Pipelines` on this thread and can take the process down
+        // with it (2026-12-01: SIGSEGV inside libnvidia-gpucomp while the
+        // intro's first mesh pipelines were made), and a log line is then
+        // the only record of which pipeline it was. Once per pipeline, at
+        // the same level as the success line. The tracing writer's buffer is
+        // lost with the process, so a file trace (`VICTORY_PIPELINE_TRACE`)
+        // carries the same fact somewhere a crash leaves it behind.
+        let started = std::time::Instant::now();
+        tracing::info!(?shaders, "building a host pipeline");
+        trace(format_args!("build {shaders:?}"));
         let find = |stage| shaders.iter().find(|s| s.stage == stage);
         let compute = match shaders {
             [cs] if cs.stage == "compute" => Some(cs),
@@ -709,7 +750,12 @@ impl HostPipeline {
                 // SAFETY: the description points at live data.
                 |library, name| unsafe { library.LoadComputePipeline(name, &desc) },
                 // SAFETY: as above.
-                || unsafe { host.device.CreateComputePipelineState(&desc) },
+                || {
+                    trace(format_args!("create compute {shaders:?}"));
+                    let made = unsafe { host.device.CreateComputePipelineState(&desc) };
+                    trace(format_args!("created compute ok={} {shaders:?}", made.is_ok()));
+                    made
+                },
             );
             let pso = match made {
                 Ok(pso) => pso,
@@ -724,6 +770,7 @@ impl HostPipeline {
                 }
             };
             tracing::info!(?shaders, "host pipeline");
+            trace(format_args!("done compute {:?} {shaders:?}", started.elapsed()));
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
                 compute: true,
@@ -894,7 +941,12 @@ impl HostPipeline {
                 // SAFETY: the description points at live data.
                 |library, name| unsafe { library.LoadGraphicsPipeline(name, desc) },
                 // SAFETY: as above.
-                || unsafe { host.device.CreateGraphicsPipelineState(desc) },
+                || {
+                    trace(format_args!("create graphics {shaders:?}"));
+                    let made = unsafe { host.device.CreateGraphicsPipelineState(desc) };
+                    trace(format_args!("created graphics ok={} {shaders:?}", made.is_ok()));
+                    made
+                },
             )
         };
         let mut made = make(&desc, &name(rect_gs.as_ref()));
@@ -926,6 +978,7 @@ impl HostPipeline {
             }
         };
         tracing::info!(?shaders, "host pipeline");
+        trace(format_args!("done graphics {:?} {shaders:?}", started.elapsed()));
         crate::host::name(&pso, || format!("{shaders:?}"));
         tracing::debug!(
             ?shaders,

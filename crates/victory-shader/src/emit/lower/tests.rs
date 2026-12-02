@@ -1361,3 +1361,115 @@ fn scrub_nan_uses_bitwise_iuge_and_clamp_hdr_replaces_nan_with_zero() {
         "clamp_hdr must replace NaN with 0.0, not +65024.0"
     );
 }
+
+/// The two corrected scrubs: `VICTORY_NAN_SCRUB_INF=1` holds an infinity at
+/// +/-65504 instead of 0, and `VICTORY_NAN_SCRUB_BITS=1` scrubs only the five
+/// bit patterns a GPU's arithmetic makes (0x7FFFFFFF, 0x7FC00000 of either
+/// sign, the two infinities), so an integer that merely reads as NaN keeps its
+/// bits.
+#[test]
+fn scrub_nan_holds_an_infinity_and_keeps_unknown_bits() {
+    use super::{Lower, TEST_NAN_SCRUB, TEST_NAN_SCRUB_BITS, TEST_NAN_SCRUB_INF};
+    use crate::emit::bitcode::pred;
+
+    let words = [0x7E02_0281, S_ENDPGM];
+    let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let native = NativeProgram {
+        stage: HwStage::Ps,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Ps {
+            inputs: vec![],
+            input_addr: 0,
+            db_shader_control: 0,
+            patches: vec![],
+        },
+        code,
+    };
+    let p = ir::build(&native.code, false, 8).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let parts = Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![],
+        prims: vec![],
+        mesh_stride: 0,
+    };
+    let bad = std::collections::HashMap::new();
+    let mut l = Lower::new(&parts, &bad);
+
+    let sample = l.s.m.f32(1.5f32.to_bits());
+    let zero = l.s.m.f32(0);
+    let was = (
+        TEST_NAN_SCRUB.replace(Some(true)),
+        TEST_NAN_SCRUB_BITS.replace(Some(true)),
+        TEST_NAN_SCRUB_INF.replace(Some(true)),
+    );
+
+    // With the infinity held: NaN by IUGT, infinity by EQ, and the top select
+    // still makes a NaN 0 while the infinity is replaced, not passed through.
+    let preds_before = l.s.m.cmp_preds().len();
+    let held = l.scrub_nan_value(sample);
+    let preds = &l.s.m.cmp_preds()[preds_before..];
+    assert!(preds.contains(&pred::IUGT), "an infinity is told by integer IUGT");
+    assert!(preds.contains(&pred::EQ), "and by integer EQ, not an FP compare");
+    let (_, then, otherwise) = l.s.m.select_operands(held).expect("a select");
+    assert_eq!(then, zero, "a NaN is still made 0");
+    assert_ne!(otherwise, sample, "an infinity is held, not passed through");
+    let (_, held_inf, fallback) = l.s.m.select_operands(otherwise).expect("the infinity select");
+    assert_eq!(fallback, sample);
+    assert_ne!(held_inf, sample);
+
+    // Without it, the old broad scrub: one IUGE that zeroes NaN, infinity and
+    // every payload.
+    TEST_NAN_SCRUB_INF.set(Some(false));
+    let preds_before = l.s.m.cmp_preds().len();
+    let scrubbed = l.scrub_nan_value(sample);
+    let preds = &l.s.m.cmp_preds()[preds_before..];
+    assert!(preds.contains(&pred::IUGE), "the old scrub is the broad IUGE");
+    assert!(!preds.contains(&pred::EQ), "and names no bit pattern");
+    assert_ne!(scrubbed, sample);
+
+    // The bits scrub with the switch on: three equality tests (infinity, the
+    // quiet NaN of either sign, all-ones) and no broad IUGE.
+    TEST_NAN_SCRUB_INF.set(Some(true));
+    let preds_before = l.s.m.cmp_preds().len();
+    let kept = l.scrub_nan_bits(sample);
+    let preds = &l.s.m.cmp_preds()[preds_before..];
+    assert_eq!(
+        preds.iter().filter(|&&p| p == pred::EQ).count(),
+        3,
+        "the five patterns, by equality"
+    );
+    assert!(!preds.contains(&pred::IUGE), "not every value that reads as NaN");
+    let (_, then, otherwise) = l.s.m.select_operands(kept).expect("a select");
+    assert_eq!(then, zero);
+    assert_ne!(otherwise, sample, "an infinity is held here too");
+
+    // Both switches off: the bits scrub falls back to `scrub_nan`, as before.
+    TEST_NAN_SCRUB_BITS.set(Some(false));
+    TEST_NAN_SCRUB_INF.set(Some(false));
+    let preds_before = l.s.m.cmp_preds().len();
+    let fallback = l.scrub_nan_bits(sample);
+    let preds = &l.s.m.cmp_preds()[preds_before..];
+    assert!(preds.contains(&pred::IUGE), "without the bits switch, the old scrub");
+    assert!(!preds.contains(&pred::EQ));
+    assert_ne!(fallback, sample);
+
+    // Scrub off: the value is passed through untouched.
+    TEST_NAN_SCRUB.set(Some(false));
+    assert_eq!(l.scrub_nan_bits(sample), sample);
+    assert_eq!(l.scrub_nan(sample), sample);
+
+    TEST_NAN_SCRUB.set(was.0);
+    TEST_NAN_SCRUB_BITS.set(was.1);
+    TEST_NAN_SCRUB_INF.set(was.2);
+}

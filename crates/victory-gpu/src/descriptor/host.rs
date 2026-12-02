@@ -215,6 +215,12 @@ pub(crate) struct HostHeap {
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
+    /// Lock-free mirror of each slot's raw `ID3D12Resource` pointer (`0` = empty),
+    /// updated under `kept[i]` so `slots_showing` and `shows` need no per-slot lock.
+    kept_raw: Box<[std::sync::atomic::AtomicUsize]>,
+    /// 64-slot occupancy bitmask for `kept_raw`, updated under `kept[i]`, so
+    /// `slots_showing` skips empty 64-slot blocks without scanning ~1M slots.
+    kept_non_empty: Box<[std::sync::atomic::AtomicU64]>,
     /// Two-level 64-bit bitmap allocator for dynamic slots (taken by lists
     /// not yet reset), with its next-fit cursor and `too_long` watermark.
     next: Mutex<DynamicSlots>,
@@ -455,7 +461,7 @@ fn note_before(index: u32, was: u64, by: &'static str) {
     }
 }
 
-/// The kinds of texture a gray stand-in is made for, in the place of one
+/// The kinds of texture a neutral stand-in is made for, in the place of one
 /// that is not there yet ([`neutral_of`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Neutral {
@@ -481,14 +487,27 @@ pub(crate) fn neutral_all_kinds() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_NEUTRAL_ALL_KINDS").is_none_or(|v| v != "0"))
 }
 
-/// The gray (0x80 in every channel) stand-in texture of `kind`, made once.
+/// The neutral (RGB 0x80) stand-in texture of `kind`, made once.
 fn neutral_of(kind: Neutral) -> Option<&'static ID3D12Resource> {
     static TEXTURES: [std::sync::OnceLock<Option<ID3D12Resource>>; 4] = [const { std::sync::OnceLock::new() }; 4];
     TEXTURES[kind as usize].get_or_init(|| make_neutral(kind)).as_ref()
 }
 
-/// Makes the gray stand-in of `kind` ([`neutral_of`]): one level of
-/// R8G8B8A8 0x80, every face of a cube filled.
+/// The dword [`make_neutral`] fills a stand-in's 256 bytes with: R8G8B8A8, RGB
+/// 0x80 and alpha 1 (`opaque`: `VICTORY_NEUTRAL_OPAQUE`, on unless `=0`),
+/// else alpha 0x80. The 0.5 alpha flips alpha-tested foliage, which made
+/// distant trees flicker.
+fn neutral_fill(opaque: bool) -> u32 {
+    if opaque {
+        0xFF80_8080
+    } else {
+        0x8080_8080
+    }
+}
+
+/// Makes the neutral stand-in of `kind` ([`neutral_of`]): one level of
+/// R8G8B8A8, RGB 0x80 with alpha 1 (`VICTORY_NEUTRAL_OPAQUE`, on unless `=0`:
+/// alpha 0x80, as before), every face of a cube filled.
 fn make_neutral(kind: Neutral) -> Option<ID3D12Resource> {
     let (dimension, depth_or_array) = match kind {
         Neutral::Flat => (D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1u16),
@@ -499,10 +518,15 @@ fn make_neutral(kind: Neutral) -> Option<ID3D12Resource> {
     let host = host()?;
     let device = &host.device;
     let (from, data) = host.upload_buffer(256)?;
+    // RGB 0x80 with alpha 1 (`VICTORY_NEUTRAL_OPAQUE`), or alpha 0x80: one dword
+    // at a time (64 of them), as the upload footprint copies 256 bytes.
+    let fill = neutral_fill(crate::toggled!("VICTORY_NEUTRAL_OPAQUE"));
     // SAFETY: the buffer's mapping; plain creation and recording,
     // waited for before what it names goes.
     unsafe {
-        std::ptr::write_bytes(data, 0x80, 256);
+        for i in 0..64 {
+            std::ptr::write_unaligned(data.cast::<u32>().add(i), fill);
+        }
         let mut made: Option<ID3D12Resource> = None;
         device
             .CreateCommittedResource(
@@ -3444,6 +3468,8 @@ impl HostHeap {
             away: Mutex::default(),
             gone_slots: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
+            kept_raw: (0..count + extra).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect(),
+            kept_non_empty: (0..(count + extra).div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
             next: Mutex::new(DynamicSlots::new(extra)),
             free: std::sync::atomic::AtomicU32::new(extra),
             strides,
@@ -4627,25 +4653,24 @@ impl HostHeap {
         frame: u64,
         cutoff: u64,
     ) -> Vec<(u32, usize, bool, bool, bool)> {
-        self.kept
-            .iter()
-            .enumerate()
-            .filter_map(|(i, slot)| {
-                // (A lock to a slot: see `kept`.)
-                let raw = {
-                    let r = slot.lock().unwrap_or_else(|e| e.into_inner());
-                    windows::core::Interface::as_raw(r.as_ref()?) as usize
-                };
-                raws.contains(&raw).then(|| {
-                    let i = i as u32;
+        use std::sync::atomic::Ordering::Acquire;
+        let mut out = Vec::new();
+        for (w, word_atom) in self.kept_non_empty.iter().enumerate() {
+            let mut bits = word_atom.load(Acquire);
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let idx = (w << 6) + tz;
+                let raw = self.kept_raw[idx].load(Acquire);
+                if raw != 0 && raws.contains(&raw) {
+                    let i = idx as u32;
                     let title = i < self.count && !self.sampler;
                     let ok = title && tabled_out() && self.tabled_stamp(i) != 0;
-                    // The fifth: a title slot shaders pick by index (no
-                    // table showed it lately).
-                    (i, raw, ok, seen_since(self.tabled_stamp(i), cutoff, frame), title && !ok)
-                })
-            })
-            .collect()
+                    out.push((i, raw, ok, seen_since(self.tabled_stamp(i), cutoff, frame), title && !ok));
+                }
+            }
+        }
+        out
     }
 
     /// Title slot `index`, picked by index, was put back to null by slot
@@ -5331,11 +5356,15 @@ impl HostHeap {
     /// `retired`, before another allocation can publish a new one in them.
     fn take_kept(&self, slots: &DynamicSlots, at: u32, n: u32, retired: &mut Vec<ID3D12Resource>) {
         for slot in at..at.saturating_add(n).min(self.dynamic) {
+            let idx = (self.count + slot) as usize;
             if slots.is_taken(slot) == Some(true)
-                && let Some(kept) = self.kept.get((self.count + slot) as usize)
-                && let Some(resource) = kept.lock().unwrap_or_else(|e| e.into_inner()).take()
+                && let Some(kept) = self.kept.get(idx)
             {
-                retired.push(resource);
+                let mut guard = kept.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(resource) = guard.take() {
+                    self.record_kept(idx, 0);
+                    retired.push(resource);
+                }
             }
         }
     }
@@ -5503,18 +5532,33 @@ impl HostHeap {
         }
     }
 
+    /// Updates the lock-free mirror for slot `idx`. Caller must hold `self.kept[idx]`.
+    fn record_kept(&self, idx: usize, raw: usize) {
+        use std::sync::atomic::Ordering::Release;
+        self.kept_raw[idx].store(raw, Release);
+        let bit = 1u64 << (idx & 63);
+        if raw != 0 {
+            self.kept_non_empty[idx >> 6].fetch_or(bit, Release);
+        } else {
+            self.kept_non_empty[idx >> 6].fetch_and(!bit, Release);
+        }
+    }
+
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
-        let Some(slot) = self.kept.get(index as usize) else {
+        let idx = index as usize;
+        let Some(slot) = self.kept.get(idx) else {
             return;
         };
         let old = {
             use windows::core::Interface;
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+            let new_raw = resource.as_ref().map_or(0, |r| r.as_raw() as usize);
             // The same again: nothing to retire.
-            if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
+            if slot.as_ref().map_or(0, |r| r.as_raw() as usize) == new_raw {
                 return;
             }
+            self.record_kept(idx, new_raw);
             std::mem::replace(&mut *slot, resource)
         };
         // A running submission may still read the old resource through
@@ -5527,16 +5571,19 @@ impl HostHeap {
     /// As [`HostHeap::keep`], borrowing `resource` so a slot that already
     /// holds the same COM object returns without cloning (`AddRef`/`Release`).
     fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
-        let Some(slot) = self.kept.get(index as usize) else {
+        let idx = index as usize;
+        let Some(slot) = self.kept.get(idx) else {
             return;
         };
         let old = {
             use windows::core::Interface;
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+            let new_raw = resource.map_or(0, |r| r.as_raw() as usize);
             // The same again: nothing to clone or retire.
-            if slot.as_ref().map(Interface::as_raw) == resource.map(Interface::as_raw) {
+            if slot.as_ref().map_or(0, |r| r.as_raw() as usize) == new_raw {
                 return;
             }
+            self.record_kept(idx, new_raw);
             std::mem::replace(&mut *slot, resource.cloned())
         };
         // A running submission may still read the old resource through
@@ -6177,9 +6224,10 @@ impl HostHeap {
     /// brought up to date for it: with growing windows the pass over the
     /// heap makes it again when it does not).
     pub(crate) fn shows(&self, index: u32, buffer: &ID3D12Resource) -> Option<bool> {
+        use std::sync::atomic::Ordering::Acquire;
         use windows::core::Interface;
-        let kept = self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner());
-        Some(kept.as_ref()?.as_raw() == buffer.as_raw())
+        let raw = self.kept_raw.get(index as usize)?.load(Acquire);
+        (raw != 0).then_some(raw == buffer.as_raw() as usize)
     }
 
     /// What slot `index` views (diagnostics).
@@ -8222,6 +8270,18 @@ mod tests {
             assert!(neutral_for(&view(6), at).is_none());
             assert!(host.device.GetDeviceRemovedReason().is_ok());
         }
+    }
+
+    /// The neutral stand-in is RGB 0x80 with alpha 1 (`VICTORY_NEUTRAL_OPAQUE`,
+    /// on unless `=0`), not the 0.5 alpha that flips alpha-tested foliage and
+    /// makes distant trees flicker.
+    #[test]
+    fn the_neutral_stand_in_is_opaque() {
+        assert_eq!(neutral_fill(true), 0xFF80_8080);
+        assert_eq!(neutral_fill(true).to_le_bytes(), [0x80, 0x80, 0x80, 0xFF]);
+        // `VICTORY_NEUTRAL_OPAQUE=0`: the old fill, alpha 0.5.
+        assert_eq!(neutral_fill(false), 0x8080_8080);
+        assert_eq!(neutral_fill(false).to_le_bytes(), [0x80, 0x80, 0x80, 0x80]);
     }
 
     /// Memory past the levels a slot's view shows is not its texture's.

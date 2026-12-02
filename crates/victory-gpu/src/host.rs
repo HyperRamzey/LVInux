@@ -972,6 +972,89 @@ fn memory_now(video: Option<[u64; 4]>) {
         shared >> 20,
         breakdown
     );
+    // Every 10 s: the card's memory by what holds it, to find what grows
+    // (2026-11-30: 10.1 -> 11.9 GB in 10 minutes with the texture copies and
+    // the buffer copies flat).
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = now_ms();
+    if now >= NEXT.load(Ordering::Relaxed) {
+        NEXT.store(now + 10_000, Ordering::Relaxed);
+        card_memory_line(used, shared);
+    }
+}
+
+/// The card's memory the layer itself holds now, in bytes: host textures
+/// (the title's, the targets, the twins), the heaps of aliased targets and
+/// of textures made level by level, the card sides of copies of title
+/// memory, and the free part of the texture blocks.
+fn own_card_bytes() -> u64 {
+    crate::resource::HOST_TEXTURES[1].load(Ordering::Relaxed)
+        + crate::alias_rt::allocated_bytes()
+        + crate::tiles::STATS[3].load(Ordering::Relaxed)
+        + crate::shadow::live_span_bytes()
+        + crate::pool::texture_room()
+}
+
+/// The card's memory in use by holder, ours and not ours ([`own_card_bytes`]
+/// by part), and the queue of objects retired behind running submissions.
+fn card_memory_line(used: u64, shared: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mb = |b: u64| b >> 20;
+    let textures = crate::resource::HOST_TEXTURES.each_ref().map(|a| a.load(Relaxed));
+    let fills = crate::resource::KINDS[1].load(Relaxed);
+    let aliased = crate::alias_rt::allocated_bytes();
+    let tiles = crate::tiles::STATS[3].load(Relaxed);
+    let [copies, before, windows, arenas, mapped] = crate::shadow::live_span_parts();
+    let free = crate::pool::texture_room();
+    let [large, small, staging, uploads] = crate::pool::blocks_mb();
+    let ours = own_card_bytes();
+    let retired: usize = RETIRED.iter().map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).len()).sum();
+    // Host copies of title memory in the PC's memory, and the windows among them by what keeps
+    // them (a window goes only when nothing but its table holds it: `shadow::let_go_idle`).
+    let [live, live_bytes] = crate::shadow::live_copies();
+    let w = crate::shadow::window_use();
+    tracing::info!(
+        "host copies of title memory: {live} ({} MB); windows outside buffers: {} MB copied, held by a slot or list \
+         {} ({} MB), by another holder of the copy {} ({} MB), asked for without a length {} ({} MB), window total {} MB",
+        mb(live_bytes),
+        mb(w[0]),
+        w[1],
+        mb(w[2]),
+        w[3],
+        mb(w[4]),
+        w[5],
+        mb(w[6]),
+        mb(w[7])
+    );
+    tracing::info!(
+        "the card's memory by holder: {} MB in use; ours {} MB: host textures {} ({} MB; of them copies the title fills {} MB, \
+         targets and the rest {} MB), aliased targets {} MB, textures by tiles {} MB, copies of title memory {} MB (their \
+         'before' twins {} MB), windows {} MB, ray-tracing arenas {} MB, windows the CPU maps {} MB, free in texture blocks {} MB; \
+         not ours (driver, DLSS and frame generation, pipelines, swap chain, what is counted nowhere) {} MB; \
+         pool blocks: large textures {} MB, small {} MB, staging {} MB, uploads {} MB; the PC's shared with the card {} MB; \
+         objects retired behind submissions {}",
+        mb(used),
+        mb(ours),
+        textures[0],
+        mb(textures[1]),
+        mb(fills),
+        mb(textures[1].saturating_sub(fills)),
+        mb(aliased),
+        mb(tiles),
+        mb(copies),
+        mb(before),
+        mb(windows),
+        mb(arenas),
+        mb(mapped),
+        mb(free),
+        mb(used.saturating_sub(ours)),
+        large,
+        small,
+        staging,
+        uploads,
+        mb(shared),
+        retired
+    );
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -1684,6 +1767,33 @@ fn create() -> anyhow::Result<Host> {
                 tracing::warn!("crash tracing asked for and not there: no device-removed data settings");
             }
         }
+        // `VICTORY_PIX=1`: PIX's GPU capturer loaded before the device is
+        // made, so that PIX can attach to the running process and take a GPU
+        // capture (occupancy, registers per shader). From the newest folder
+        // under "C:\Program Files\Microsoft PIX", or `VICTORY_PIX=<dll path>`.
+        if let Some(v) = std::env::var_os("VICTORY_PIX").filter(|v| !v.is_empty() && v != "0") {
+            let path = if v == "1" {
+                std::fs::read_dir(r"C:\Program Files\Microsoft PIX")
+                    .ok()
+                    .and_then(|d| d.flatten().map(|e| e.path()).filter(|p| p.join("WinPixGpuCapturer.dll").is_file()).max())
+                    .map(|p| p.join("WinPixGpuCapturer.dll"))
+            } else {
+                Some(std::path::PathBuf::from(v))
+            };
+            match path {
+                Some(p) => {
+                    use std::os::windows::ffi::OsStrExt;
+                    let wide: Vec<u16> = p.as_os_str().encode_wide().chain(Some(0)).collect();
+                    // SAFETY: a nul-ended path; the library stays loaded.
+                    let h = windows::Win32::System::LibraryLoader::LoadLibraryW(windows::core::PCWSTR(wide.as_ptr()));
+                    match h {
+                        Ok(_) => tracing::info!(path = %p.display(), "PIX GPU capturer loaded (VICTORY_PIX): attach PIX to take a capture"),
+                        Err(e) => tracing::warn!(path = %p.display(), error = %e, "PIX GPU capturer not loaded"),
+                    }
+                }
+                None => tracing::warn!("VICTORY_PIX: no WinPixGpuCapturer.dll under C:\\Program Files\\Microsoft PIX"),
+            }
+        }
         let mut device: Option<ID3D12Device> = None;
         // Diagnostics: the software adapter, on which a shader's wild access
         // is an access violation in this process (a crash report with the
@@ -2370,6 +2480,8 @@ pub(crate) struct HostList {
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
     stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
+    /// The card's time by kind of command (`VICTORY_CARD_TIME=1`, release too).
+    card_time: Mutex<crate::card_time::Stamps>,
 }
 
 /// A list's prelude: an allocator and a closed list.
@@ -4645,6 +4757,14 @@ impl Deferred {
         self.uploads.push(buffer);
     }
 
+    /// Keeps `snapshot` (a frame generation input) until the list is reset:
+    /// its pool texture cannot be reused while the list's commands may still
+    /// write it.
+    fn keep_fg_snapshot(&mut self, snapshot: std::sync::Arc<crate::streamline::FgSnapshot>) {
+        crate::streamline::fg_snapshot_kept();
+        self.fg_snapshots.push(snapshot);
+    }
+
     /// The steps recorded last write title memory: what was brought up to
     /// date before them is not any more.
     fn title_written(&mut self) {
@@ -4683,6 +4803,12 @@ impl Deferred {
         self.budget_zeroed = false;
         self.indirect_readable = 0;
         self.framegen_camera = Default::default();
+        // The list's submissions have finished: its frame generation
+        // snapshots go back to their pool. Left here, `fg_snapshot` used all
+        // eight up and then refused every later one ("all input snapshots
+        // are in flight"), so DLSS Frame Generation never came on.
+        crate::streamline::fg_snapshots_released(self.fg_snapshots.len());
+        self.fg_snapshots.clear();
         self.detiles.clear();
         self.placed_written.clear();
         self.placed_cbv = None;
@@ -4692,6 +4818,8 @@ impl Deferred {
 
 impl Drop for Deferred {
     fn drop(&mut self) {
+        // A list dropped without a reset still gives its snapshots back.
+        crate::streamline::fg_snapshots_released(self.fg_snapshots.len());
         give_chunks(std::mem::take(&mut self.plane_uploads));
         give_uploads(std::mem::take(&mut self.pooled));
         let mut uavs = std::mem::take(&mut self.retired_uavs);
@@ -4700,6 +4828,17 @@ impl Drop for Deferred {
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
     }
+}
+
+/// Test bridge for the WARP test in `streamline`: a list keeps `snapshot`
+/// and is reset; the answer is how many snapshots it still holds (none, once
+/// the reset gives them back to the pool).
+#[cfg(test)]
+pub(crate) fn snapshots_after_a_reset(snapshot: std::sync::Arc<crate::streamline::FgSnapshot>) -> usize {
+    let mut deferred = Deferred::default();
+    deferred.keep_fg_snapshot(snapshot);
+    deferred.clear();
+    deferred.fg_snapshots.len()
 }
 
 /// Whether a queue's submissions go to the card without a wait for each
@@ -4806,27 +4945,34 @@ fn late_exact() -> bool {
 /// What is left out with it: the look whether the presented frame is black
 /// (diagnostics; it reads the frame back at once). A frame that is saved
 /// or listed is presented the old way. Once every second and a half a
-/// submission settles the flights all the same, for the sweep that lets
-/// idle host objects go (it needs nothing in the air).
+/// submission would settle the flights all the same, for the sweep that
+/// lets idle host objects go (it needs nothing in the air); [`sweep_ahead`]
+/// has it sweep without the settle, which is the default.
 pub(crate) fn late_free_present() -> bool {
     late_stage() > 2
 }
 
-/// The sweep of [`late_free_present`] goes on with flights in the air
-/// (`VICTORY_SWEEP_AHEAD=1`; off by default): no settle every second and a
-/// half to make a moment with nothing in the air for it.
+/// The sweep of [`late_free_present`] goes on with flights in the air (on
+/// by default; `VICTORY_SWEEP_AHEAD=0` asks for the settle every second
+/// and a half, a moment with nothing in the air for it).
 ///
 /// That settle stood the submitting thread until the card had run all it
-/// was given.
+/// was given. In the title's heavy scene (2026-12-01, RT at native
+/// 2560x1440) it was 589.4 of a 629.5 ms preparing and 507.2 ms of the
+/// after-sending, and put 1.2-5.9 s frames between 206 ms ones; with the
+/// sweep ahead the same scene kept "the heaps' records and what is swept"
+/// under 5.4 ms (max 62.5) and "waiting for flights" at a p99 of 0.5 ms.
+/// Without the switch the frame/card ratio was 1.17 against 1.16 with it
+/// on the light shots: no cost, the shots merely differed.
 ///
 /// Why it holds: each part of the sweep lets go only of what no list holds
 /// (a list in the air keeps what it names until it is settled and reset)
 /// and drops it by [`retire`], which waits for the submissions running.
-/// With `VICTORY_UPCOPY_CHECK=1` the settle stays: its look needs the card
-/// at rest.
+/// With `VICTORY_UPCOPY_CHECK=1` the settle stays (the sweep-ahead branch
+/// is skipped): its look needs the card at rest.
 fn sweep_ahead() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP_AHEAD").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_SWEEP_AHEAD").is_some_and(|v| v == "0"))
 }
 
 /// The relay's first stage (`VICTORY_RELAY=1`; the relay is on by default, at its second stage, [`relay_exact`]; it turns
@@ -5084,7 +5230,7 @@ mod relay_tests {
             seed ^= seed << 13;
             seed ^= seed >> 17;
             seed ^= seed << 5;
-            if seed % 3 == 0 && !held.is_empty() {
+            if seed.is_multiple_of(3) && !held.is_empty() {
                 ring.give_back(held.pop_front().unwrap());
                 continue;
             }
@@ -7959,6 +8105,7 @@ impl Host {
                 notes,
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
+                card_time: Mutex::new(crate::card_time::Stamps::default()),
             })
         }
     }
@@ -11212,6 +11359,9 @@ impl HostList {
                 self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
             }
         }
+        if crate::card_time::on() {
+            self.card_time.lock().unwrap_or_else(|e| e.into_inner()).close(&self.list);
+        }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
             fail(format_args!(
@@ -11413,6 +11563,9 @@ impl HostList {
         // the card from there. (Letting a list's own go after 128 recordings
         // without use still had the card 1.5 GB over its budget for a minute
         // where every list was busy in turn.)
+        if crate::card_time::on() {
+            self.card_time.lock().unwrap_or_else(|e| e.into_inner()).reset(host().map(|h| &h.queue));
+        }
         {
             let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
             args.1 = 0;
@@ -12076,6 +12229,23 @@ impl HostList {
     #[cfg(feature = "diagnostics")]
     pub(crate) fn note_op(&self, what: impl FnOnce() -> String) {
         self.note(what, None);
+    }
+
+    /// A timestamp in front of a command of `kind` (`crate::card_time`), in
+    /// a timed frame with `VICTORY_CARD_TIME=1`; nothing otherwise.
+    pub(crate) fn card_stamp(&self, kind: u8) {
+        self.card_stamp_for(kind, 0);
+    }
+
+    /// [`HostList::card_stamp`] for a command of title pipeline `pipeline`
+    /// (the line by pipeline names the slowest).
+    pub(crate) fn card_stamp_for(&self, kind: u8, pipeline: usize) {
+        if !crate::card_time::on() {
+            return;
+        }
+        if let Some(host) = host() {
+            self.card_time.lock().unwrap_or_else(|e| e.into_inner()).stamp(&host.device, &self.list, kind, pipeline);
+        }
     }
 
     /// As [`HostList::note_op`], for a copy that reads the host GPU range
@@ -12786,7 +12956,7 @@ impl HostList {
     }
 
     pub(crate) fn keep_fg_snapshot(&self, snapshot: std::sync::Arc<crate::streamline::FgSnapshot>) {
-        self.deferred().fg_snapshots.push(snapshot);
+        self.deferred().keep_fg_snapshot(snapshot);
     }
 
     /// Whether this is the first time since the reset that the list asks
@@ -12923,6 +13093,12 @@ impl HostList {
         deferred.plane_uploads.push((chunk, size));
         deferred.copies.push(Step::Plane(read, Box::new(move || fill(destination))));
         Some(source)
+    }
+
+    /// `work` runs as the list is submitted, at this place among its submission-time steps (in
+    /// the order of the lists, on the submitting thread).
+    pub(crate) fn at_submit(&self, work: impl Fn() + Send + 'static) {
+        self.deferred().copies.push(Step::Plane((0, 0), Box::new(work)));
     }
 
     /// Runs the list's submission-time steps; refreshes go into `batch`

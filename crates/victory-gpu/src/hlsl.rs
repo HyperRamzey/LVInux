@@ -82,17 +82,6 @@ pub(crate) fn compile_for(name: &str, source: &str, entry: &str, target: &str) -
     }
 }
 
-/// A blob holding `bytes`, for code that hands compiled shaders around as
-/// blobs.
-pub(crate) fn blob(bytes: &[u8]) -> windows::core::Result<ID3DBlob> {
-    // SAFETY: a blob of `bytes.len()` bytes, filled before it is handed out.
-    unsafe {
-        let blob = windows::Win32::Graphics::Direct3D::Fxc::D3DCreateBlob(bytes.len())?;
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), blob.GetBufferPointer().cast::<u8>(), bytes.len());
-        Ok(blob)
-    }
-}
-
 /// Compiles `source` with the system's `D3DCompile` as `cs_5_1`; on failure
 /// the error and the compiler's messages.
 pub(crate) fn system_compile(
@@ -276,7 +265,12 @@ pub(crate) fn dxc_compile_for(name: &str, source: &str, entry: &str, target: &st
             Encoding: DXC_CP_UTF8.0,
         };
         let (target, entry) = (windows::core::HSTRING::from(target), windows::core::HSTRING::from(entry));
-        let arguments = [w!("-T"), PCWSTR(target.as_ptr()), w!("-E"), PCWSTR(entry.as_ptr()), w!("-O3")];
+        // HLSL 2018: our helpers are written for the system compiler's rules, where
+        // `||` and `?:` work per component on vectors. DXC's default (2021) refuses
+        // them, and the ambient estimate's `raise` never built under Proton (#2769:
+        // "operands for short-circuiting logical binary operator must be scalar").
+        let arguments =
+            [w!("-T"), PCWSTR(target.as_ptr()), w!("-E"), PCWSTR(entry.as_ptr()), w!("-O3"), w!("-HV"), w!("2018")];
         let result: IDxcResult = compiler.Compile(&buffer, Some(&arguments), None)?;
         if let Err(e) = result.GetStatus()?.ok() {
             if let Ok(errors) = result.GetErrorBuffer() {

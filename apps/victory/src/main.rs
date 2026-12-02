@@ -156,6 +156,43 @@ pub(crate) fn on_wine() -> bool {
     }
 }
 
+/// The one extension vkd3d-proton offers the card that the title's shaders
+/// fault on: with it, NVIDIA and vkd3d-proton wrap a 32-bit buffer offset and
+/// read 4 GiB past a buffer, the GPU faults (Xid 13/109 at VA `0x1c813b60`
+/// here) and the device is removed — 9 of 9 runs in Marvisak/VIctory#542, and
+/// this fork's f39 crash. Off under Wine unless `VICTORY_RAW_CHAINS=1`; a
+/// `VKD3D_DISABLE_EXTENSIONS` that already names it is left as it is, and
+/// native Windows (Microsoft's Direct3D 12) never sees the variable.
+#[cfg(windows)]
+pub(crate) fn quiet_raw_chains() {
+    if !on_wine() || std::env::var_os("VICTORY_RAW_CHAINS").is_some_and(|v| v == "1") {
+        return;
+    }
+    let list = std::env::var("VKD3D_DISABLE_EXTENSIONS").unwrap_or_default();
+    let quiet = without_raw_chains(&list);
+    if quiet == list {
+        return;
+    }
+    // SAFETY: the first thing `run` does: no thread of ours or of the title
+    // runs yet, as when `play::prepare` sets its own variables.
+    unsafe { std::env::set_var("VKD3D_DISABLE_EXTENSIONS", &quiet) };
+    println!("Wine: VK_NV_raw_access_chains left off (VKD3D_DISABLE_EXTENSIONS={quiet}); VICTORY_RAW_CHAINS=1 keeps it.");
+}
+
+/// `list` with `VK_NV_raw_access_chains` added unless it is already there (in
+/// any case, as vkd3d-proton reads the names); `list` itself when it is.
+#[cfg(any(windows, test))]
+fn without_raw_chains(list: &str) -> String {
+    if list.split(',').any(|e| e.trim().eq_ignore_ascii_case("VK_NV_raw_access_chains")) {
+        return list.to_owned();
+    }
+    if list.is_empty() {
+        "VK_NV_raw_access_chains".to_owned()
+    } else {
+        format!("{list},VK_NV_raw_access_chains")
+    }
+}
+
 /// Asks Windows for the Agility SDK version of the `D3D12\D3D12Core.dll`
 /// beside this program, or for its own runtime where there is none. First
 /// thing in `main`, and again after `victory play` fetched the file: Windows
@@ -1077,4 +1114,17 @@ mod tests {
         assert!(super::Cli::try_parse_from(["victory", "preload", "--used", "--all"]).is_err());
     }
 
+    /// The extension is named once, in any case vkd3d-proton may write it;
+    /// an empty list gets it alone, and a list that already has it is kept as
+    /// it is (so `quiet_raw_chains` sets nothing and says nothing).
+    #[test]
+    fn the_raw_chains_extension_is_named_once() {
+        assert_eq!(super::without_raw_chains(""), "VK_NV_raw_access_chains");
+        assert_eq!(super::without_raw_chains("VK_KHR_x"), "VK_KHR_x,VK_NV_raw_access_chains");
+        assert_eq!(super::without_raw_chains("VK_NV_raw_access_chains"), "VK_NV_raw_access_chains");
+        assert_eq!(
+            super::without_raw_chains("a, vk_nv_raw_access_chains ,b"),
+            "a, vk_nv_raw_access_chains ,b"
+        );
+    }
 }

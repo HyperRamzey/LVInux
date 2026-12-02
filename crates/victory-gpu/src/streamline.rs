@@ -1645,6 +1645,27 @@ static FG_SNAPSHOT_FENCE: OnceLock<ID3D12Fence> = OnceLock::new();
 static FG_SNAPSHOT_NEXT_PRESENT: AtomicU64 = AtomicU64::new(0);
 static FG_SNAPSHOT_SIGNALLED: AtomicU64 = AtomicU64::new(0);
 
+/// Frame generation snapshots kept by host lists ([`crate::host::Deferred`]):
+/// a pool texture stays out of `fg_snapshot` until the list that recorded it
+/// is reset, so a count that keeps rising is the "all input snapshots are in
+/// flight" refusal in the making. Printed with the state line every 120
+/// presents.
+static FG_SNAPSHOTS_HELD: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn fg_snapshot_kept() {
+    FG_SNAPSHOTS_HELD.fetch_add(1, Relaxed);
+}
+
+pub(crate) fn fg_snapshots_released(count: usize) {
+    if count > 0 {
+        FG_SNAPSHOTS_HELD.fetch_sub(count as u64, Relaxed);
+    }
+}
+
+pub(crate) fn fg_snapshots_held() -> u64 {
+    FG_SNAPSHOTS_HELD.load(Relaxed)
+}
+
 fn snapshot_presented(snapshot: Option<&FgSnapshot>) {
     // The presenter serializes these calls. One successful signal covers
     // every earlier read on the same queue, including after a failed signal.
@@ -2990,6 +3011,7 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
                     generate_max = state.num_frames_to_generate_max,
                     min_size = state.min_width_or_height,
                     vram_mb = state.estimated_vram_usage_in_bytes >> 20,
+                    held = fg_snapshots_held(),
                     "DLSS Frame Generation: slDLSSGGetState after the present"
                 );
             }
@@ -3567,6 +3589,10 @@ mod tests {
         let depth = texture(&device, [64, 64], DXGI_FORMAT_R32G8X24_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, SHADER_READ).unwrap();
         let motion = texture(&device, [64, 64], DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE, SHADER_READ).unwrap();
         let first = fg_snapshot(&device, [&depth, &motion]).unwrap();
+        // A list that keeps it and resets gives it back: the reset holds none,
+        // and the count the state line prints is back to nothing.
+        assert_eq!(crate::host::snapshots_after_a_reset(first.clone()), 0);
+        assert_eq!(fg_snapshots_held(), 0);
         let submitted = Source::Snapshot(first.clone(), 0);
         let original_copy = first.textures[0].as_raw();
         assert_ne!(original_copy, depth.as_raw());

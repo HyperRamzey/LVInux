@@ -27,6 +27,8 @@ mod mirror;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(windows)]
+mod card_time;
+#[cfg(windows)]
 mod cardmeter;
 #[cfg(windows)]
 pub mod screenshot;
@@ -260,6 +262,12 @@ pub fn switched(switch: &str) -> Option<bool> {
 #[cfg(all(windows, feature = "diagnostics"))]
 pub fn frame_phase() -> u32 {
     copystat::phase()
+}
+
+/// Release builds keep no phases: the profiler (`VICTORY_PROFILE`) labels every sample 0.
+#[cfg(all(windows, not(feature = "diagnostics")))]
+pub fn frame_phase() -> u32 {
+    0
 }
 
 /// For a run of the title, not for the tools: the process on the cores with the larger

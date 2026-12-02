@@ -323,6 +323,67 @@ fn current_program() -> String {
     PROGRAM.with_borrow(String::clone)
 }
 
+/// The program being translated on this thread ([`with_program`]), for what the translator
+/// says of it (`VICTORY_WAVE_WHY`); `-` when none is named.
+pub(in crate::emit) fn program_name() -> String {
+    PROGRAM.with_borrow(|p| if p.is_empty() { "-".to_owned() } else { p.clone() })
+}
+
+/// Whether the program being translated ([`with_program`]) is one of
+/// `VICTORY_PAIRED_FOR=<hash prefix>,...`: a console wave64 compute program on a host of 32-lane
+/// waves named there is tried in the paired form before any other form. Unset or empty: none,
+/// and every translation is as before. A name is the start of the 16 hex digits run logs give a
+/// shader by (`hash=`), from 8 digits on; anything else is left out with a warning (a stray `1`
+/// would otherwise name a sixteenth of the title's programs).
+pub(in crate::emit) fn paired_named() -> bool {
+    #[cfg(test)]
+    if let Some(list) = TEST_PAIRED_FOR.get() {
+        return PROGRAM.with_borrow(|p| names_program(list, p));
+    }
+    static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        let (names, left_out) = parse_paired_for(std::env::var("VICTORY_PAIRED_FOR").ok().as_deref());
+        for name in left_out {
+            eprintln!("VICTORY_PAIRED_FOR: {name:?} is no shader hash (8 to 16 hex digits): left out");
+        }
+        names
+    });
+    !list.is_empty() && PROGRAM.with_borrow(|p| names_program(list, p))
+}
+
+/// `VICTORY_PAIRED_FOR`'s value: the hash prefixes it names (lower case), and what it holds that
+/// is none. Pure, for testing.
+pub(in crate::emit) fn parse_paired_for(value: Option<&str>) -> (Vec<String>, Vec<String>) {
+    let mut names = Vec::new();
+    let mut left_out = Vec::new();
+    for h in value
+        .unwrap_or("")
+        .split([',', '+'])
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+    {
+        if (8..=16).contains(&h.len()) && h.bytes().all(|c| c.is_ascii_hexdigit()) {
+            names.push(h.to_ascii_lowercase());
+        } else {
+            left_out.push(h.to_owned());
+        }
+    }
+    (names, left_out)
+}
+
+/// Whether one of `list` (hash prefixes) is the start of `program` (a container's 16 hex
+/// digits; empty when no program is named on this thread).
+pub(in crate::emit) fn names_program<S: AsRef<str>>(list: &[S], program: &str) -> bool {
+    !program.is_empty() && list.iter().any(|h| program.starts_with(h.as_ref()))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's `VICTORY_PAIRED_FOR`, for its thread only.
+    pub(in crate::emit) static TEST_PAIRED_FOR:
+        std::cell::Cell<Option<&'static [&'static str]>> = const { std::cell::Cell::new(None) };
+}
+
 /// The reflections' programs (`sr_tracing:CS_RayPrePass_Opaque_SSR`, `sr_denoising:CS_TemporalResolve*`):
 /// in the wave-wide form they wrote garbage colour into every glossy surface (green floors, glitter in
 /// windows, 2026-11-28); left without it, as before that form, reflections are right.

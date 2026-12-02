@@ -538,6 +538,19 @@ fn carded(shadow: &Arc<Shadow>) {
 /// bytes; the waits for the card the fetches added and their microseconds.
 pub(crate) static CARD_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
+/// [`live_span_bytes`] by part: copies' card sides, their "before" twins
+/// (not in the sum), windows' card sides, ray-tracing arenas, windows the CPU
+/// maps.
+pub(crate) fn live_span_parts() -> [u64; 5] {
+    [
+        CARD_BYTES[0].load(Ordering::Relaxed),
+        CARD_BYTES[1].load(Ordering::Relaxed),
+        WINDOW_CARD_BYTES.load(Ordering::Relaxed),
+        ARENA_CARD_BYTES.load(Ordering::Relaxed),
+        WINDOW_MAPPED_BYTES.load(Ordering::Relaxed),
+    ]
+}
+
 pub(crate) fn live_span_bytes() -> u64 {
     CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
@@ -5560,7 +5573,6 @@ pub(crate) fn windows() -> [u64; 3] {
 /// list or a pass over the heap holds and their bytes; the windows asked
 /// for without a length (root views, which keep the 4 MiB grid) and their
 /// bytes; and the window grid in bytes ([`window`]).
-#[cfg(feature = "diagnostics")]
 pub(crate) fn window_use() -> [u64; 8] {
     let mut out = [0u64; 8];
     let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
@@ -5603,28 +5615,43 @@ pub(crate) fn let_go_idle() {
     trim_exact_pool(crate::residency::pressured());
     let_go_taken_over();
     let gone: Vec<Arc<Shadow>> = {
-        // Held from the look to the removal: `loose` hands a copy out
-        // under the same lock, so none is handed out in between.
-        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-        if map.is_empty() {
-            return;
-        }
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
         let card_ms = card_windows_idle_ms();
-        let idle: Vec<(u64, u64)> = map
-            .iter()
-            .filter(|(_, s)| {
-                let ms = if card_ms > 0 && s.card.is_some() { idle_ms.min(card_ms) } else { idle_ms };
-                Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
-                    // Slots made before a window went to the card late
-                    // show its CPU's side ([`card_late_windows`]).
-                    && s.card.as_ref().is_none_or(|c| c.staging.shared().is_none_or(|b| crate::host::references(b) == 1))
-            })
-            .map(|(key, _)| *key)
-            .collect();
-        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
+        let is_idle = |s: &Arc<Shadow>| {
+            let ms = if card_ms > 0 && s.card.is_some() { idle_ms.min(card_ms) } else { idle_ms };
+            Arc::strong_count(s) == 1
+                && crate::host::long_ago(s.used.load(Ordering::Relaxed), ms, IDLE_FRAMES)
+                && crate::host::references(&s.buffer) == 1
+                // Slots made before a window went to the card late
+                // show its CPU's side ([`card_late_windows`]).
+                && s.card.as_ref().is_none_or(|c| c.staging.shared().is_none_or(|b| crate::host::references(b) == 1))
+        };
+        // Scan under a read lock first so COM `references()` checks do not stall
+        // concurrent recording threads when nothing is idle.
+        let candidates: Vec<(u64, u64)> = {
+            let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+            if map.is_empty() {
+                return;
+            }
+            map.iter().filter(|(_, s)| is_idle(s)).map(|(&key, _)| key).collect()
+        };
+        if candidates.is_empty() {
+            Vec::new()
+        } else {
+            // Re-check under the write lock: `loose` hands a copy out under
+            // the same lock, so none can be handed out between check and removal.
+            let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+            candidates
+                .into_iter()
+                .filter_map(|key| {
+                    if map.get(&key).is_some_and(is_idle) {
+                        map.remove(&key)
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        }
     };
     card_late_windows();
     if !gone.is_empty() {

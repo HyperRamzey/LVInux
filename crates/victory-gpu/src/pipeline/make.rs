@@ -636,7 +636,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         // (A compile put off for memory is not waited for: nothing makes it
         // until its pause is over.)
         if !p.retry_waits() {
-            if p.graphics.is_none() && compute_waits() && compute_room(frame) {
+            if big_aside(p) {
+                dropped(p, frame);
+            } else if p.graphics.is_none() && compute_waits() && compute_room(frame) {
                 // Made here, or waited for while a worker makes it.
                 let began = Instant::now();
                 p.make();
@@ -657,6 +659,25 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         screen_drawn(p);
     }
     p.made.get()?.as_ref()
+}
+
+/// `VICTORY_RT_BIG_ASIDE=<bytes>` (off unless given), with hardware ray tracing: dispatches of
+/// compute programs at least that big are dropped until their pipeline is made, the frames go on.
+/// The title's programs that shade what rays hit (`CS_RaytracingResolve`, some 58-79 KB each) took
+/// the driver 2-5 s apiece, and a frame that met one stood as long: 8-11 times in runs of one to
+/// two minutes, none in three later ones with 40000 (RTX 4080, Ryzen 7 9800X3D, 30 Nov 2026; their
+/// caches were also warmer). Programs below the size are waited for as before, which a first
+/// start still shows. A dispatch made only once is lost if
+/// its program is that big: not for the first scene's and the passes over the screen.
+fn big_aside(p: &Pending) -> bool {
+    static FROM: OnceLock<usize> = OnceLock::new();
+    let from = *FROM.get_or_init(|| std::env::var("VICTORY_RT_BIG_ASIDE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+    from > 0
+        && p.graphics.is_none()
+        && !p.screen
+        && !p.scene_input
+        && crate::hwrt::requested()
+        && p.shaders.iter().any(|s| s.container.len() >= from)
 }
 
 /// The host pipeline if it is made; otherwise queues it (on first use) and
@@ -1671,6 +1692,31 @@ fn worker_count_for(asked: Option<usize>, processors: usize, limited_ram: bool) 
     }
 }
 
+/// The stack every pipeline worker gets (`VICTORY_PIPELINE_STACK_MB`, 2 to
+/// 256; 32 otherwise). The host's shader compiler runs on the worker's own
+/// stack when it creates a pipeline (`vkCreateComputePipelines` calls
+/// NVIDIA's `libnvidia-gpucomp`), so the worker was first given more than
+/// the 2 MiB a Rust thread gets by default on the theory that the
+/// compiler's recursion over this title's largest shaders ran off it:
+/// runs on 2026-12-01 died in `victory-pipelines-*` threads with RIP in
+/// `libnvidia-gpucomp.so` and `libc.so.6` and a wild fault address
+/// (`CR2 0xd8010ad00`, then `0x4d280000`; cores of pids 893162 and
+/// 949959). Raising it to 32 MiB did not change the crash and the fault
+/// RSP is shallow, near the TEB (`0xd8010acb0`, `0xd8010e988`), so the
+/// stack was not the cause and the 32 MiB is headroom, not a fix.
+/// Reserved address space only; pages commit as the compiler touches
+/// them.
+fn worker_stack() -> usize {
+    static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("VICTORY_PIPELINE_STACK_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(32, |mb| mb.clamp(2, 256) as usize)
+            << 20
+    })
+}
+
 /// Starts the workers ([`worker_count`]) on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
@@ -1697,6 +1743,7 @@ fn workers() -> bool {
             let asked_only = i >= workers + screens;
             let spawned = std::thread::Builder::new()
                 .name(format!("victory-pipelines-{i}"))
+                .stack_size(worker_stack())
                 .spawn(move || {
                     use windows_sys::Win32::System::Threading::{
                         GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_NORMAL,

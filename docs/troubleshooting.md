@@ -116,8 +116,48 @@ controller doesn't work, open an issue with the play log.
 
 ### Stuck at the account picker
 
-Press **Enter** on the keyboard (or **A** on an Xbox controller). It picks the
-offline local user, and the game carries on.
+Press **A** on an Xbox controller. On the Proton/Linux path the picker is
+gamepad-only: `Return` and clicks do nothing there, and the keyboard stand-in
+maps **held Space** to **A** (a tap can fall between the 8 ms polls — keep it
+down for about a second). It picks the offline local user, and the game
+carries on.
+
+## Stopping the game
+
+Close the game's window. The title suspends and ends cleanly — the log shows
+`window closed: suspending the title`, then `title suspended; ending the
+title` — and its GPU objects are destroyed in order.
+
+**Do not kill the process** (`kill`, `pkill`, "end task") while it is
+running. On NVIDIA's Linux driver 620.73.04 a killed client can take the
+whole machine down. The process exits from the signal, the driver's
+`nvidia_close` frees the dead client's resource tree, and `btreeUnlink`
+NULL-derefs on an inter-mapped DMA range. Seen here 2026-12-01 16:53:14:
+
+```
+BUG: kernel NULL pointer dereference, address: 0000000000000018
+Oops: 0002 [#1] SMP NOPTI
+CPU: 0 PID: 1367619 Comm: vkd3d-disk$ ...
+RIP: 0010:btreeUnlink+0x410/0x570 [nvidia]
+ intermapDelDmaMapping -> virtmemUnmapFrom_IMPL -> rmclientInterUnmap_IMPL
+ -> serverInterUnmap -> _unmapInterMapping -> clientFreeResource_IMPL
+ -> serverFreeResourceTree -> serverFreeDisabledClients
+ -> rm_cleanup_file_private -> nvidia_close -> do_exit
+```
+
+The oops wedges the driver and the desktop; only a reboot clears it. Running
+out of video memory makes it more likely: in the minutes before that crash the
+kernel log had 17554 `Failed to allocate NVKMS memory for GEM object` lines
+(the compositor could not get scanout memory) and
+`NV_ERR_NO_MEMORY ... ctxBufPoolReserve`. So, in addition:
+
+- leave the desktop headroom: launch with
+  `--set VICTORY_VRAM_BUDGET_MB=<free MB on the card - about 2000>`
+  (e.g. `9500` on a 12 GB card) and keep an eye on `nvidia-smi` while the
+  game runs;
+- stop at a menu before the card is full;
+- if the window does not close, wait: the title's watchdog ends it. Killing
+  is a last resort and carries the risk above.
 
 ## DLSS and frame generation
 

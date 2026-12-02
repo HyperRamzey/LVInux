@@ -381,6 +381,31 @@ fn staging_next() -> bool {
     })
 }
 
+/// The console-style BCPack cap: half the pool, at least two.
+fn half_pool(workers: usize) -> usize {
+    (workers / 2).max(2)
+}
+
+/// `VICTORY_DSTORAGE_BCPACK_CAP`: unset, empty, `0` or a value that does not
+/// parse: no cap, as before; `half`: half the worker pool, at least two;
+/// `<n>`: that many BCPack decodes at once. Read once.
+fn bcpack_cap(workers: usize) -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let cap = match std::env::var("VICTORY_DSTORAGE_BCPACK_CAP").as_deref().map(str::trim) {
+            Ok("half") => half_pool(workers),
+            Ok(n) => n.parse().ok().filter(|n| *n > 0).unwrap_or(usize::MAX),
+            Err(_) => usize::MAX,
+        };
+        if cap == usize::MAX {
+            tracing::info!(workers, "dstorage: BCPack concurrency cap off (VICTORY_DSTORAGE_BCPACK_CAP=half|<n>)");
+        } else {
+            tracing::info!(workers, cap, "dstorage: BCPack concurrency cap");
+        }
+        cap
+    })
+}
+
 fn text(name: *const c_char) -> String {
     if name.is_null() {
         return String::new();
@@ -955,6 +980,41 @@ const COST: [u64; 3] = [100, 10, 1];
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
 
+/// The slow-request histogram since the last summary: the slowest request
+/// (milliseconds, destination bytes, options), and requests over 250 ms and
+/// over 1 s, plain then BCPack.
+#[derive(Default)]
+struct Slow {
+    slowest: (u64, u32, u64),
+    counts: [u64; 4],
+}
+
+impl Slow {
+    /// Counts one finished request of `ms` for `bytes` with `options`.
+    fn count(&mut self, ms: u64, bytes: u32, options: u64) {
+        if ms > self.slowest.0 {
+            self.slowest = (ms, bytes, options);
+        }
+        for (count, arm) in self.counts.iter_mut().zip(slow_arms(ms, options & BCPACK != 0)) {
+            *count += arm;
+        }
+    }
+}
+
+/// The arms one finished request at `ms` falls in, as increments to
+/// [`Slow::counts`]: over 250 ms and over 1 s, plain then BCPack.
+fn slow_arms(ms: u64, bcpack: bool) -> [u64; 4] {
+    let mut arms = [0; 4];
+    let kind = usize::from(bcpack) * 2;
+    if ms >= 250 {
+        arms[kind] = 1;
+    }
+    if ms >= 1000 {
+        arms[kind + 1] = 1;
+    }
+    arms
+}
+
 struct Lanes {
     lanes: HashMap<u64, Lane>,
     next_id: u64,
@@ -979,6 +1039,12 @@ struct Lanes {
     refused: u64,
     /// BCPack bytes written and time spent on them.
     bcpack: (u64, std::time::Duration),
+    /// Started BCPack decodes in flight, and the cap on them (`usize::MAX`:
+    /// none).
+    bcpack_in_flight: usize,
+    bcpack_limit: usize,
+    /// The slow-request histogram since the last summary.
+    slow: Slow,
     since: Option<std::time::Instant>,
     /// For [`stuck`]: when each running read started.
     running_since: HashMap<(u64, u64), stuck::Started>,
@@ -1047,6 +1113,9 @@ fn scheduler() -> Option<&'static Scheduler> {
             done: Default::default(),
             refused: 0,
             bcpack: Default::default(),
+            bcpack_in_flight: 0,
+            bcpack_limit: usize::MAX,
+            slow: Slow::default(),
             since: None,
             running_since: HashMap::new(),
         }),
@@ -1070,6 +1139,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             _ => victory_gpu::off_the_frames_cores(),
         };
         let priority = number("VICTORY_DSTORAGE_PRIORITY").map_or(-1, |p| p.clamp(-2, 2));
+        scheduler.lock().bcpack_limit = bcpack_cap(workers);
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
@@ -1463,6 +1533,11 @@ impl Lanes {
             self.bcpack.0 += u64::from(job.request.destination_size);
             self.bcpack.1 += started.elapsed();
         }
+        self.slow.count(
+            started.elapsed().as_millis() as u64,
+            job.request.destination_size,
+            job.request.options,
+        );
         let since = *self.since.get_or_insert(started);
         let elapsed = since.elapsed();
         if elapsed.as_secs() >= 5 {
@@ -1503,6 +1578,18 @@ impl Lanes {
                 "dstorage: last {:.1} s",
                 elapsed.as_secs_f64()
             );
+            let (ms, bytes, options) = std::mem::take(&mut self.slow.slowest);
+            let slow = std::mem::take(&mut self.slow.counts);
+            tracing::info!(
+                "dstorage, slowest request in the last {:.1} s: {ms} ms for {:.1} MB (options {options:#x}{}); requests over 250 ms: {} plain, {} BCPack; over 1 s: {} plain, {} BCPack (a status behind such a request on its queue waits that long)",
+                elapsed.as_secs_f64(),
+                f64::from(bytes) / 1e6,
+                if options & BCPACK != 0 { ", BCPack" } else { "" },
+                slow[0],
+                slow[2],
+                slow[1],
+                slow[3],
+            );
             self.done = Default::default();
             self.bcpack = Default::default();
             self.since = None;
@@ -1513,10 +1600,23 @@ impl Lanes {
     /// its lane that has started the fewest bytes, if the staging buffer
     /// has room for it (or nothing else holds any).
     fn start(&mut self) -> Option<Job> {
-        let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
-        let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
-        let (_, _, mut id) = busy()
-            .filter(|(_, l)| l.class == class)
+        let (_, class) = self
+            .lanes
+            .iter()
+            .filter(|(id, l)| !l.reads.is_empty() && self.open(**id))
+            .map(|(_, l)| (self.clock[l.class], l.class))
+            .min()
+            .or_else(|| {
+                if self.lanes.values().any(|l| !l.reads.is_empty()) {
+                    // Everything left waits on the BCPack cap; a finish starts it.
+                    self.starved = true;
+                }
+                None
+            })?;
+        let (_, _, mut id) = self
+            .lanes
+            .iter()
+            .filter(|(id, l)| !l.reads.is_empty() && l.class == class && self.open(**id))
             .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
             .min()?;
         if self.next
@@ -1538,6 +1638,9 @@ impl Lanes {
         }
         let (seq, Read { request, note, file }) = lane.reads.pop_front()?;
         lane.running.insert(seq);
+        if request.options & BCPACK != 0 {
+            self.bcpack_in_flight += 1;
+        }
         if stuck::on() {
             self.running_since.insert((id, seq), stuck::Started::new(&request));
         }
@@ -1565,12 +1668,23 @@ impl Lanes {
         self.staged == 0 || self.staged + staging_bytes(&read.request) <= self.staging
     }
 
+    /// Whether a lane's head may start now: it is not a BCPack read, or the
+    /// cap has room.
+    fn open(&self, id: u64) -> bool {
+        self.bcpack_in_flight < self.bcpack_limit
+            || self
+                .lanes
+                .get(&id)
+                .and_then(|l| l.reads.front())
+                .is_none_or(|(_, read)| read.request.options & BCPACK == 0)
+    }
+
     /// The lane `start` would pick among those whose head fits.
     fn fitting(&self) -> Option<u64> {
         self.lanes
             .iter()
             .filter_map(|(&id, l)| Some(((self.clock[l.class], l.class, l.clock, l.reads.front()?.0), id)))
-            .filter(|&(_, id)| self.fits(id))
+            .filter(|&(_, id)| self.fits(id) && self.open(id))
             .min()
             .map(|(_, id)| id)
     }
@@ -1592,6 +1706,9 @@ impl Lanes {
         drop(file);
         self.running_since.remove(&(id, seq));
         self.staged -= staging;
+        if request.options & BCPACK != 0 {
+            self.bcpack_in_flight = self.bcpack_in_flight.saturating_sub(1);
+        }
         if let Some(lane) = self.lanes.get_mut(&id) {
             lane.running.remove(&seq);
             if let Some((hr, record)) = error {
@@ -3998,6 +4115,9 @@ mod tests {
             done: Default::default(),
             refused: 0,
             bcpack: Default::default(),
+            bcpack_in_flight: 0,
+            bcpack_limit: usize::MAX,
+            slow: Slow::default(),
             since: None,
             running_since: HashMap::new(),
         }
@@ -4144,6 +4264,71 @@ mod tests {
         assert!(l.start().is_none());
         l.finish(second, Ok(()));
         assert!(l.start().is_some());
+    }
+
+    #[test]
+    fn slow_arms_split_the_kind_and_cross_both_thresholds() {
+        assert_eq!(slow_arms(249, false), [0, 0, 0, 0]);
+        assert_eq!(slow_arms(249, true), [0, 0, 0, 0]);
+        assert_eq!(slow_arms(250, false), [1, 0, 0, 0]);
+        assert_eq!(slow_arms(250, true), [0, 0, 1, 0]);
+        assert_eq!(slow_arms(999, true), [0, 0, 1, 0]);
+        assert_eq!(slow_arms(1000, false), [1, 1, 0, 0]);
+        assert_eq!(slow_arms(1000, true), [0, 0, 1, 1]);
+    }
+
+    #[test]
+    fn the_slow_histogram_keeps_the_slowest_and_sums_by_kind() {
+        let mut slow = Slow::default();
+        slow.count(10, 1, 0);
+        slow.count(300, 2, BCPACK);
+        slow.count(1200, 3, 0);
+        assert_eq!(slow.slowest, (1200, 3, 0));
+        assert_eq!(slow.counts, [1, 1, 1, 0]);
+    }
+
+    #[test]
+    fn a_full_bcpack_cap_holds_a_bcpack_head_but_not_a_plain_one() {
+        let mut l = lanes(STAGING);
+        l.bcpack_limit = 2;
+        l.bcpack_in_flight = 2;
+        l.lanes.insert(0, Lane::new(1, 64));
+        l.lanes.insert(1, Lane::new(1, 64));
+        read(&mut l, 0, BCPACK, 64);
+        read(&mut l, 1, ZLIB, 16);
+        l.submit(0, false);
+        l.submit(1, false);
+        let job = l.start().expect("the plain head starts");
+        assert_eq!(job.lane, 1);
+        assert_eq!(l.lanes[&0].reads.len(), 1, "the BCPack head waits");
+        l.finish(job, Ok(()));
+        assert!(l.start().is_none(), "both BCPack slots are still full");
+        l.bcpack_in_flight = 1;
+        let job = l.start().expect("the BCPack head starts once the cap has room");
+        assert_eq!((job.lane, l.bcpack_in_flight), (0, 2));
+        l.finish(job, Ok(()));
+        assert_eq!(l.bcpack_in_flight, 1);
+    }
+
+    #[test]
+    fn the_bcpack_cap_is_off_unless_asked_for() {
+        let mut l = lanes(STAGING);
+        assert_eq!(l.bcpack_limit, usize::MAX);
+        l.lanes.insert(0, Lane::new(1, 64));
+        read(&mut l, 0, BCPACK, 64);
+        l.submit(0, false);
+        let job = l.start().expect("no cap: the BCPack head starts");
+        assert_eq!(l.bcpack_in_flight, 1);
+        l.finish(job, Ok(()));
+        assert_eq!(l.bcpack_in_flight, 0);
+    }
+
+    #[test]
+    fn half_the_pool_is_the_console_bcpack_cap() {
+        assert_eq!(
+            [0usize, 1, 2, 3, 4, 5, 12, 16].map(half_pool),
+            [2, 2, 2, 2, 2, 2, 6, 8]
+        );
     }
 
     #[test]

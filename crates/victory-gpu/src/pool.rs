@@ -515,7 +515,6 @@ impl<B: Clone> Pool<B> {
         }
     }
 
-    #[cfg(any(test, feature = "diagnostics"))]
     fn blocks(&self) -> usize {
         self.blocks.iter().flatten().count()
     }
@@ -733,6 +732,18 @@ pub(crate) fn texture_room() -> u64 {
 pub(crate) fn texture_widest_free() -> u64 {
     let widest = |p: &Pool<_>| p.blocks.iter().flatten().flat_map(|b| b.free.0.values()).copied().max().unwrap_or(0);
     widest(&lock(&TEXTURES)).max(widest(&lock(&SMALL)))
+}
+
+/// For the card's memory by holder (`crate::host`'s line): the MiB of blocks
+/// of large textures, of small ones, of staging buffers and of upload buffers.
+pub(crate) fn blocks_mb() -> [u64; 4] {
+    [
+        lock(&TEXTURES).blocks() as u64,
+        lock(&SMALL).blocks() as u64,
+        lock(&STAGING).blocks() as u64,
+        lock(&UPLOADS).blocks() as u64,
+    ]
+    .map(|n| n * (BLOCK >> 20))
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.

@@ -445,3 +445,111 @@ fn a_tables_raw_buffer_is_read_at_its_raw_twin() {
         assert_eq!(got[..2], [0, 6], "{label}");
     }
 }
+
+/// With `VICTORY_NAN_SCRUB=1 VICTORY_NAN_SCRUB_BITS=1` an image store keeps 32 bits that no
+/// float instruction of the program made: they may be an integer's (the view's format is not
+/// known to the translation, and the store passes the bits as they are). Without
+/// `VICTORY_NAN_SCRUB_BITS`, all-ones, which is "no number" read as a float, is made 0: a mask
+/// with every bit set comes out empty. What a float instruction made is still scrubbed, and so
+/// are the bits a GPU's arithmetic gives for "no number" and the infinities, wherever they come
+/// from. With `VICTORY_NAN_SCRUB_INF=1` an infinity is held at 65504 with its sign; without, 0.
+/// (ProjectLeonida/mandy `60507626e`, `9c31718bc`: the same test, for this tree's switches.)
+#[test]
+fn the_nan_scrub_keeps_the_integer_bits_an_image_store_writes() {
+    // v2 = `value` (two words), stored to texel (0, 0) of the image in the table's first entry
+    let program = |value: &[u32]| {
+        let mut words = vec![
+            0xF40C_0201u32, // s_load_dwordx8 s[8:15], s[2:3], 0
+            0xFA00_0000,
+            0x7E00_0280, // v_mov_b32 v0, 0
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0x7E06_0280, // v_mov_b32 v3, 0
+            0x7E08_0280, // v_mov_b32 v4, 0
+            0x7E0A_0280, // v_mov_b32 v5, 0
+        ];
+        words.extend_from_slice(value);
+        words.extend_from_slice(&[
+            0xF020_1F08, // image_store v[2:5], v[0:1], s[8:15] dmask:0xf 2D
+            0x0002_0200,
+            0xBE84_0380, // s_mov_b32 s4, 0
+            0xBE85_0380, // s_mov_b32 s5, 0
+        ]);
+        build(&[TABLE, &words, STORE].concat(), (8, 0)).expect("translates")
+    };
+    let moved = |bits: u32| [0x7E04_02FF, bits]; // v_mov_b32 v2, bits
+    let texel = [[0.0; 4]; 1];
+    let was = (
+        lower::TEST_NAN_SCRUB.replace(Some(true)),
+        lower::TEST_NAN_SCRUB_BITS.replace(Some(true)),
+        lower::TEST_NAN_SCRUB_INF.replace(Some(true)),
+    );
+    // an R32_UINT image: (the bits moved in, what the texel holds)
+    let integers = [
+        (0xFFFF_FFFFu32, 0xFFFF_FFFFu32),
+        (0xFF80_0001, 0xFF80_0001),
+        (0x7F80_0001, 0x7F80_0001),
+        (0x1234_5678, 0x1234_5678),
+        // the patterns arithmetic makes, taken for what a float computation left: "no
+        // number" is 0, an infinity the largest finite half-float of its sign
+        (0x7FFF_FFFF, 0),
+        (0xFFC0_0000, 0),
+        (0x7F80_0000, 0x477F_E000),
+        (0xFF80_0000, 0xC77F_E000),
+    ];
+    let shaders: Vec<_> = integers.iter().map(|&(bits, _)| program(&moved(bits))).collect();
+    // a float image: 0 x infinity, made by a float instruction, is no number on any card
+    let product = program(&[
+        0x7E0C_0280, // v_mov_b32 v6, 0
+        0x7E0E_02FF, // v_mov_b32 v7, infinity
+        0x7F80_0000,
+        0x1004_0F06, // v_mul_f32 v2, v6, v7
+    ]);
+    // 2 x an infinity of either sign, made by a float instruction: (the infinity, what the
+    // texel holds); then the same without VICTORY_NAN_SCRUB_INF (0, as before), computed and
+    // as bits moved in
+    let twice = |infinity: u32| {
+        program(&[
+            0x7E0C_02FF, // v_mov_b32 v6, 2.0
+            0x4000_0000,
+            0x7E0E_02FF, // v_mov_b32 v7, infinity
+            infinity,
+            0x1004_0F06, // v_mul_f32 v2, v6, v7
+        ])
+    };
+    let mut infinities: Vec<_> =
+        [(0x7F80_0000u32, 0x477F_E000u32), (0xFF80_0000, 0xC77F_E000)].map(|(i, want)| (twice(i), i, want)).into();
+    lower::TEST_NAN_SCRUB_INF.set(Some(false));
+    infinities.push((twice(0x7F80_0000), 0x7F80_0000, 0));
+    infinities.push((program(&moved(0xFF80_0000)), 0xFF80_0000, 0));
+    // Without VICTORY_NAN_SCRUB_BITS: every image store as a float, as before, all-ones too
+    lower::TEST_NAN_SCRUB_BITS.set(Some(false));
+    let all = program(&moved(0xFFFF_FFFF));
+    // (without the scrub the store writes what it is given)
+    lower::TEST_NAN_SCRUB.set(Some(false));
+    let unscrubbed = program(&moved(0x7F80_0000));
+    lower::TEST_NAN_SCRUB.set(was.0);
+    lower::TEST_NAN_SCRUB_BITS.set(was.1);
+    lower::TEST_NAN_SCRUB_INF.set(was.2);
+    for (shader, (bits, want)) in shaders.iter().zip(integers) {
+        let views = [View::UintTextureUav(1, 1), View::Texture(1, 1, &texel), View::RawUav(2)];
+        for (label, got) in run(shader, &views) {
+            assert_eq!(got[0], want, "{label}: {bits:#010x} stored to an R32_UINT image");
+        }
+    }
+    let views = [View::UintTextureUav(1, 1), View::Texture(1, 1, &texel), View::RawUav(2)];
+    for (label, got) in run(&all, &views) {
+        assert_eq!(got[0], 0, "{label}: all-ones stored to an R32_UINT image, every store scrubbed");
+    }
+    let views = [View::TextureUav(1, 1), View::Texture(1, 1, &texel), View::RawUav(2)];
+    for (label, got) in run(&product, &views) {
+        assert_eq!(got[0], 0, "{label}: 0 x infinity stored to a float image");
+    }
+    for (shader, infinity, want) in &infinities {
+        for (label, got) in run(shader, &views) {
+            assert_eq!(got[0], *want, "{label}: {infinity:#010x} stored to a float image");
+        }
+    }
+    for (label, got) in run(&unscrubbed, &views) {
+        assert_eq!(got[0], 0x7F80_0000, "{label}: an infinity, the scrub off");
+    }
+}

@@ -345,12 +345,20 @@ pub fn run(
     use victory_hle::{HleResolver, HostPolicy};
     use victory_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
+    // Under Wine the layer (vkd3d-proton) is asked not to offer the card the
+    // extension the title's shaders fault on (#542), before it makes a device.
+    #[cfg(windows)]
+    crate::quiet_raw_chains();
+
     if execute {
         check_cpu_features()?;
     }
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
+    // Names the Wine/Proton runner (Proton does so only under `PROTON_LOG=1`),
+    // so a support log says which one produced it (docs/roadmap.md, the R11 marker).
+    victory_loader::log_runner();
     if let Some(dir) = cfg.prepare_page_files()? {
         victory_hle::modules::xmem::use_page_files(dir);
     }
@@ -789,6 +797,10 @@ pub fn run(
     unsafe { victory_hle::mousehook::install(image.base()) };
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
+    // `VICTORY_PROFILE` in release builds too (the busiest threads' stacks, sampled; nothing
+    // without the variable): what a slow run spends its time on, at the speed it really runs.
+    #[cfg(all(windows, not(feature = "diagnostics")))]
+    victory_loader::profile_on_schedule(victory_hle::frame_phase);
     // In every build, so a release run can be timed on the game clock.
     timers(image.base(), image.info().size_of_image as usize);
     // The capture is diagnostics only: a run set up for it on a plain build

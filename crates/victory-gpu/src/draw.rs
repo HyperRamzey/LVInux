@@ -5093,6 +5093,7 @@ impl State {
             }
             return;
         }
+        list.card_stamp_for(crate::card_time::DISPATCH, self.pipeline);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
         #[cfg(feature = "diagnostics")]
@@ -5126,6 +5127,7 @@ impl State {
         }
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
+        list.card_stamp_for(crate::card_time::DISPATCH_END, self.pipeline);
         if crate::barstat::on() {
             let access = self.barstat_access(p, true);
             self.bar.dispatch(access, false);
@@ -5812,6 +5814,7 @@ impl State {
         {
             match list.list.cast::<ID3D12GraphicsCommandList6>() {
                 Ok(l6) => {
+                    list.card_stamp_for(crate::card_time::MESH, self.pipeline);
                     #[cfg(feature = "diagnostics")]
                     list.note_op(|| self.op_text(format!("mesh {x}x{y}x{z}"), false));
                     self.mesh_scissor(list, true);
@@ -6508,6 +6511,7 @@ impl State {
             } else {
                 (vertices, first)
             };
+            list.card_stamp_for(crate::card_time::DRAW, self.pipeline);
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
             let frontend = if count == 3 && instances == 1 { self.native_frontend_viewport() } else { None };
@@ -6698,6 +6702,7 @@ impl State {
         }
         let ran = !lost && self.prepare(list, true);
         if ran {
+            list.card_stamp_for(crate::card_time::INDEXED, self.pipeline);
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
             // SAFETY: an open list with everything set.
@@ -6917,6 +6922,9 @@ impl State {
         self.batch = None;
         // What is held back runs before the new batch's pass.
         unsettle_indirect(list);
+        // (Its own kind in the card's time: before, the pass was counted
+        // with whatever command came before it.)
+        list.card_stamp(crate::card_time::CLAMPS);
         let wait = self.wait_needed(list);
         let (mut table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args), wait)?;
         self.host_pipeline = 0;
@@ -7197,6 +7205,7 @@ impl State {
                 why("prepare failed");
                 return false;
             }
+            list.card_stamp_for(if kind == DISPATCH { crate::card_time::INDIRECT_DISPATCH } else { crate::card_time::INDIRECT_DRAW }, self.pipeline);
             #[cfg(feature = "diagnostics")]
             crate::copystat::stage("ei.prepare_bind", &mut mark);
             #[cfg(feature = "diagnostics")]

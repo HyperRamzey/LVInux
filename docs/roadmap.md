@@ -1,0 +1,2644 @@
+# Roadmap: optimisations to implement
+
+Compiled 2026-12-02 from the eight-agent research wave (five repo surveys + three
+pipeline analyses) and the `SandBar-developer/VIctory-SandBar` source. Updated as
+the remaining reports land (a-sync remainder, a-shader-rt outstanding; the
+watchlist new-fork wave is in progress). This is a plan; nothing here is committed
+or running.
+
+## Ground truth used for ranking (measured, 2026-12-01, Linux/Proton, RTX 5070)
+
+- Native 2560x1440, RT on, no frame generation: light shot 205.7 ms
+  (`victory-nvidia-play-20261201-152515-360.log`, 15:28:18Z; the "150 ms" is that
+  run's cardmeter line — 150.0 ms card time in the title's 184 lists, not a frame
+  line; `preparing per frame` reads 150.2 ms 3.7 s later); heavier
+  shots 206.0-206.9 ms; heaviest 594.4 ms; the card is the wall (title-list card
+  time 97-100% busy). All shots are `victory-p23.exe` in one 2026-12-01 session
+  (10 logs, 15:16-18:22Z, one prefix `victory-prefix-cachyos`); the 445.17 ms
+  d9978 line exists only in the 594.4 ms log
+  `victory-nvidia-play-20261201-180547-360.log` (18:15:46Z; frame line
+  18:18:08Z).
+- Frame/card-list ratio 1.16-1.17: the layer's own overhead is ~15-17%.
+- Heaviest frame: one dispatch `d9978c76c746d809` (CS_ReconstructRaymarchClassifiedFull)
+  is 445.17 ms of 594.4 ms (75%), 1.0 bindings, 459.5 ms each; next largest 24.8 ms.
+  Its DXIL is 1:1 with native ISA on control flow/bounds/texture ops, but it is 2.76x
+  the native instruction count and ~29% exact-RDNA float emulation (a-shader-rt);
+  whether those fixups are hot is exactly the R1a A/B, not a settled refutation.
+- RT is fully hardware already (14/14 ray-query programs lifted, DXR 1.1 RayQuery;
+  the 445 ms pass has no ray-query intrinsics). Software BVH builder is 3x slower.
+- Refuted/neutral: VRAM pressure (445 ms at 639 MiB free vs 16.68 ms at 4 MiB),
+  control-flow/bounds/texture translation inflation (1:1; the float-emulation term
+  is open, see R1a), `VICTORY_SWEEP_AHEAD` settle (fixed: default flipped, build
+  p24), `VICTORY_LATE_WAIT_LISTS` 256->512 (neutral), RELAY_COPY/SUBMIT_SPLIT
+  (neutral). The 30 fps native goal is the title's cost, not the layer's (4-5x).
+- Caveat (a-mem), resolved for the baseline: the diag build calls `GetThreadTimes`
+  per submission (`copystat.rs:1529-1533`), a wineserver round trip; Slaktarn
+  measured 17.0 vs 23.5 fps under Wine between diag and release. The 150/206/594 ms
+  runs are release: all shot logs are release `victory-p23.exe` runs (the only p24
+  log is a separate light scene) and none contains the `diagnostics` feature string
+  (a-shader-rt). Re-check the profile
+  before trusting deltas from any future diag-build bench.
+- Runner identity (a-sync, **pinned**): all 150/206/594 hits ran on
+  `Proton-CachyOS-vkd3dm` — the CachyOS base whose proton script and `version`
+  file are byte-identical to `Proton-CachyOS Latest` (sha256 `6de15355…`,
+  `cachyos-11.0-20261015-slr`) but whose
+  `files/lib/wine/vkd3d-proton/x86_64-windows/{d3d12,d3d12core}.dll` are the
+  vkd3d-proton **3.2.0 debug** build (624,441 / 20,579,977 B, mtime 2026-11-30)
+  instead of stock 3.1.0 (118,784 / 6,336,512 B, Oct 20). Evidence: the prefix's
+  `config_info` (mtime 07:21Z, before every run) names
+  `.../compatibilitytools.d/Proton-CachyOS-vkd3dm/files/lib/…` and
+  `default_pfx`; Proton rewrites it only when the version or a prefix_info field
+  changes, and `version` (written every run) still reads `CachyOS-11.0-100` at
+  18:34Z; the Nov 30 Proton log shows `PROTONPATH` at the vkd3dm folder on this
+  prefix. Faugus's stored `default-runner` is still `Proton-CachyOS Latest`
+  (`~/.config/faugus-launcher/config.json:9`) — the per-run dropdown was the
+  overlay; the docs' Experimental PROTONPATH (`docs/linux-proton.md:38-42`) is
+  stale. R11's duplicate and both A/B arms must therefore use the vkd3dm folder
+  (same vkd3d DLLs on both sides), not stock Latest.
+- Build environment: `victory-gpu` is Windows-target-only (`windows`/`windows-sys`
+  under `[target.'cfg(windows)'.dependencies]`, `crates/victory-gpu/Cargo.toml:34-36`),
+  so rust-analyzer on the Linux target floods false unresolved-item errors across
+  `ambient.rs`/`resource.rs`/`list.rs`/… — ignore them. The compile gate is
+  `cargo xwin build --release --locked -p victory --target x86_64-pc-windows-msvc`
+  (`docs/linux-proton.md:20-24`; p23 took 5m27s, BUILD-EXIT=0). Host-runnable tests:
+  `cargo test -p victory-shader --lib`; adapter/Windows-only tests need a rig.
+
+Ranking: card-side ms/frame first; CPU-side items only if they free the card (idle
+between submissions) or VRAM, not by their CPU totals.
+
+## Already in the tree — verify/enable, do not reimplement
+
+| Item | Where | Default | Evidence / note |
+|---|---|---|---|
+| GPU-read-only UAV clipping | `shadow.rs:4277-4292`, `host.rs:4572-4596,16410` | **on** (`=0` disables) | Same idea as SandBar `VICTORY_GPU_RO_SKIP` (their findings: native 1440p 13.70->14.50 fps, preparing 75.6->65.0 ms). Already ours; confirm the `gpu_ro_left` counter on a run. |
+| Descriptor-heap store hooks | `crates/victory-gpu/src/heap_hooks.rs`, `victory-loader/src/heap_sites.rs` | **off**, `VICTORY_HEAP_HOOKS=1` | SandBar's 35 ms -> 1.3 ms heap sync on Windows. Ours exists; needs an A/B and STRICT trace to prove every writer hooked. |
+| Heap pass at submit | `host.rs:13572-13576` | **off**, `VICTORY_COMING_AT_SUBMIT=1` | SandBar default. Their doc: do **not** combine with `VICTORY_SUBMIT_SPLIT` (glitched). |
+| Submit frames ahead | `queue/behind.rs:817-828` | frames **1**, depth **64** | SandBar defaults 2 / 128 since `401d7eaf`: present wait 11.8 ms -> 0, card idle 18.3 -> 8.1 ms/frame, fps unchanged within noise. Ours only needs `--set VICTORY_SUBMIT_FRAMES=2 --set VICTORY_SUBMIT_DEPTH=128`. |
+| Window grid / tails | `shadow.rs:9199-9312` | 1024 KiB, tails **off** | SandBar defaults 256 KiB + tails: +2-3 fps, ~1 GB less VRAM, arena refreshes 15.7 vs 23-25 ms (RTX 3080, Series S, 1280x720). |
+| Process-memory walk | `procmem.rs:194-197` | **on** | SandBar turns it off (with ~38k views/50 GB committed the walk took a core). `VICTORY_PROCESS_MEMORY=0`. |
+| Alias views direct | `texture.rs:461-474` | **off** | Mandy measured direct copies frame -2.6+-0.9 ms; enable ours first (SandBar item 5 precondition). |
+| Leila patches 0005-0008/0011/0013/0014/0026-0030, watchdog, fault-page recycling | symbol-verified | present | 32-patch series on V engine `9300875` (ancestor of our HEAD); most of it is already ours. |
+
+## Ranked implementation list
+
+### R0. Title-side levers (opt-in; they change the picture)
+**R0a. ReVIctory RT/GI preset patch — the only measured lever aimed at the GI cost.**
+- Source: `/home/sanjxz/vic-research/revictory` (HEAD `925ac0a`, GPL-3.0-or-later);
+  `crates/victory-loader/src/rt_preset.rs:40` (`PRESET1_AT=0x6b4d860`), `:45` (256
+  expected stock bytes), `:66-130` (Balanced/Performance), `:166` apply, `:218`
+  apply_asked; enabled from `apps/victory/src/run.rs:395`. Same title build (scarlett
+  1.0.2.1). It halves screen probes/tile (4->2) and GI budget (24->12), drops
+  VBuffer/reflection/alpha to quarter-res, trims trace distance 50->35.
+- Our patch machinery exists: `victory-loader/src/prepare.rs:45` (RVA + expected +
+  new bytes), call sites `apps/victory/src/run.rs:479,2047`.
+- Why first: plausibly attacks the 445 ms `CS_ReconstructRaymarchClassifiedFull` and
+  the 594 ms shot. Keep opt-in and A/B per site; it is a visual-quality trade.
+- **Never commit the 256 bytes** (game data). Verify by length + BLAKE3 like
+  `victory-loader/src/frame_rate.rs:41,110,215`.
+- **Port plan (a-leila, 2026-12-02)**: runtime in-memory patch of the 256-byte
+  `PRESET1` entry at `PRESET1_AT = 0x6b4d860` (four presets at `+0x6b4d760`, indexed
+  by `globalIlluminationQuality`, live 1 on Series X; getter `+0x5451e10`). `apply`
+  bounds-checks, reads the 256 bytes, compares all to `EXPECTED_PRESET1`, then
+  `VirtualProtect` + copy + restore, once at `run.rs:394-395` after mapping before
+  any title thread. Fields: both profiles `+0x04` 4->2 (probe layers per 32x32 tile)
+  and `+0x40` 24->12 (GI budget); balanced `+0x08` 1.0->0.5, `+0x50..0x5c`
+  0.3/0.4/0.3/0.3 -> 0.2/0.3/0.2/0.2, `+0xdc/e0/e4` 50.0->35.0 (f32 — the doc's
+  "fp16" comment is wrong: stock bytes `00 00 48 42` are 50.0f32). Performance:
+  `+0x08` 1.0->0.35, `+0x20/24/28` 1->2 (VBuffer/reflection/alpha quarter), glossy
+  and specular ramps, `+0xbc..0xc0` 1->0, trace distance 50->0, cache tier `+0xf8`
+  5->3. **No measurement exists in ReVIctory**; "targets 30+ fps" is a design target,
+  not data. Expected if probe/march-scaled: 445 -> ~160-310 ms; if per-pixel, only
+  the 0.7x march applies (~310 ms); the performance profile may simply delete
+  passes. Only an A/B decides.
+  Confirmed externally (a-revictory): ReVIctory main is unchanged at `925ac0a`; the
+  preset code landed 11-29 with tests only, the docs' suggested A/B was never run,
+  and no 445/594/d9978 figure exists in main or any of the 8 open PRs (issues
+  disabled); the only quantitative RT datum is "rays add ~29 ms" on an RX 9070 XT.
+  R0a can only be settled by our own run.
+  Clean-room: `EXPECTED_PRESET1` is 256 bytes of the game's table (its tests embed
+  it) — not portable. Read the 256 bytes at runtime, verify a composite scalar
+  signature (u32@0x00=32, u32@0x04=4, f32@0x08=1.0, u32@0x20/24/28=1, u32@0x40=24,
+  f32@0x50=0.3, f32@0x54=0.4, bytes@0xbc..0xc0=1, f32@0xdc/e0/e4=50.0, u32@0xf8=5;
+  exactly one hit), mutate only the documented offsets, write back, log old->new per
+  field. Synthetic tests only; optional `VICTORY_RT_PRESET_SCAN=1` discovery mode,
+  pinned RVA path first. Gate on `victory_game::identify` (`lib.rs:141`,
+  `KnownBuild.blake3:56`); patch template `frame_rate.rs:117-128`; call beside
+  `run.rs:715-716/765-767` before `spawn_main:842`. Do not use `prepare.rs:49`
+  (needs old.len==new.len -> 256 stock bytes) or `apply_title_patches`. Env
+  `VICTORY_RT_PRESET=balanced|performance`, default off; Series S may be
+  inert/wrong; in-game settings changes may re-index the table. Falsifier: d9978
+  card time and the 594 ms frame improve <10% or visuals are unacceptable -> R0a
+  dead on this dispatch; record the measured numbers.
+- **Verified on the operator's exe (a-sync)**: `/home/sanjxz/Games/
+  GTA6.Xbox.v1.0.2.1-CYBERLEEK/game_scarlett_master.exe`, 120,181,760 B, BLAKE3
+  `b99f876b…` = the retail constant — identity confirmed. RVAs 0x6b4d760/0x6b4d860
+  map into `.data` (file 0x6b4c360/0x6b4c460). The live entry (i=1) matches
+  a-leila's composite signature field-for-field (32, 4, 1.0; 1,1,1; 24; 0.3; 0.4;
+  four 1 bytes; 50/50/50; 5). Entries 0 and 3 carry different payloads (i=0:
+  @04=2, @40=12, 0.2/0.3, bytes 0, DCS 0, @f8=3; i=3: @00=8, @04=1, @20-28=0,
+  @40=32, DCS 50, @f8=5); i=2 duplicates i=1. The GIQ->index mapping itself is
+  still unproven.
+
+**R0b. xmem PR #133 — LOD/cull overrides.**
+- `VICTORY_LOD_SCALE` (0.05-1.0), `VICTORY_SMALL_CULL` (0.25-16),
+  `VICTORY_VEHICLE_LOD_BIAS` (-2..4); sites `victory-loader/src/detail.rs` (new in
+  the PR; offsets +0x224360a/+0x2243651/+0x2243720, globals `LOD_SCALE_GLOBAL`
+  0xa15e200 etc.; a 500 ms hold thread because the title re-stores 1.0), called
+  before execute in `run.rs` (~line 310).
+- **Mechanism (a-xmem, PR `df5e808`, open)**: three sites in
+  `CSettingsManager::ApplySettings` (+0x22434a0) of `game_scarlett_master.exe`
+  1.0.2.1, discovered by hardcoded RVA (credited ToLIManl/VIctory-Hydra `ecbd78be7`
+  "Stage 14"); no signature scan, config or build hash. Each site is byte-guarded
+  (expected original 16/16/13 bytes; on mismatch it logs Differs and leaves that site
+  alone). LOD_SCALE stores the asked scale to +0xa15e200 and hands it to the
+  derivation `clamp(s,0,1)*950+50 -> +0x6b520b0`; SMALL_CULL writes the threshold to
+  +0x684984c; VEHICLE_LOD_BIAS stores to +0x8fe0850 without calling the setter. The
+  500 ms hold thread re-stores the globals because the title's LOD startup
+  (+0x1df5040) writes 1.0 about 40 s in (up to 16 "put back to what was asked" lines).
+- **Non-portable as-is**: the PR ships 45 bytes of the title's machine code in
+  `Site.bytes` (plus 49 in its `resolution.rs:149-167`) — forbidden by
+  `docs/asset-policy.md:9-15`. Portable form: BLAKE3-64 of each region (as our
+  `frame_rate.rs:112-118`, `native_1440p.rs:29-34`); the RVAs/globals are allowed and
+  the replacement encodings are generic x86 (`mov eax,imm32; mov [abs],eax; vmovd
+  xmm0,eax; nop`, etc.).
+- Measured (their repo, RX 9070 XT, head `df5e808`): lod 0.1 vs 0.6 -> mean frame
+  30.5->24.3 ms (-6.3+-0.9), p90 -10 ms, draws 4,140->2,918, submitting thread
+  -1.8 ms. Hydra (RTX 3060, 1080p at 0.667): world draws 4,069 -> 2,674 at
+  0.35/2.5/0.5 and 2,369 at 0.25/3.5/1.5, median 17.4 -> 21.7 fps. PR also cites
+  our issue #446: settings.xml route (lodScale 1.0->0.6,
+  grassLod 0.8->0.4, three effects off) 5,945 draws/172 ms -> 4,212/125 ms on an
+  RTX 3060.
+- **Port plan (a-xmem)**: our build is the same 1.0.2.1 retail (`b99f876b...`,
+  `victory-game/src/lib.rs:56`); our `frame_rate.rs` already hash-gates a site at
+  +0x224359a (58 bytes, ends 0x22435d4), 54 bytes before the PR's LOD site — no
+  overlap, and the runtime hash is the build guard. The right hook is the post-map
+  hash-gated block, **not** `apply_title_patches` (`run.rs:479`, pre-map, needs
+  literal old/new bytes and bakes each value into a cached image): call from
+  `run.rs:714-718` (or after the frame-rate block `:753-785`) a new hash-only
+  `victory-loader/src/detail.rs` modelled on `frame_rate.rs:109-280`. Hook block
+  exactly after `:785`, before the `!execute` return at `:786`: `#[cfg(windows)] if
+  execute`, using `image.base()`/`size_of_image` (the expression at `:715`) and the
+  retail hash from `:454`; it must run after the frame-rate block so each hash covers
+  the final pre-execute bytes, and the regions do not overlap (frame-rate site
+  0x224359a..0x22435d4, LOD site 0x224360a). victory-loader does not depend on
+  victory-game (`crates/victory-loader/Cargo.toml:9-17`), so keep a local
+  `RETAIL_BUILD` constant plus `VICTORY_ALLOW_MODDED`, mirroring
+  `native_1440p.rs:36-41`. Degrade **per site**, not all-or-none (the env switches are
+  independent): `Done | Differs | Failed`, a Differing site logs and is skipped while
+  the others still apply; hold only Done globals, and start no thread if none is Done
+  (unlike `frame_rate.rs:224-260`, whose three reads are one coupled setting).
+  Keep the BLAKE3 constants in the module, never in tracked docs (policy flags long
+  hex runs); they are signatures, and a mismatch means Differs/no write. Replacement
+  encodings are generic x86 computed in code, never title bytes: LOD 16 bytes
+  `mov eax,imm32; mov [rip+rel32],eax; vmovd xmm0,eax; nop` (clobbers eax, scratch
+  here — frame_rate already sets eax in the same function), SMALL_CULL 16
+  (`mov dword [rip+rel32],imm32` + 6 NOPs), VEHICLE 13 (10-byte store + 3 NOPs);
+  metres `clamp(s,0,1)*950+50` held in 0x6b520b0 too. Hold thread `victory-detail`,
+  500 ms, volatile u32, globals bounds-checked against `size_of_image`, unlimited
+  restores, first 16 corrections logged, explicit `stop()` after `main.join()`
+  (`run.rs:843-845`); env parsing as in the PR. Effort ~4-6 h plus tests. Tests:
+  synthetic VirtualAlloc page apply/guard/hold; sabotage (one byte flipped ->
+  Differs, nothing written; wrong build -> no write; a removed hold write turns the
+  hold test red); parse rejects 0/NaN/out-of-range. Acceptance before shipping:
+  draws/frame >=20% down and heavy shot >=5% faster (or normal-play mean >=10%);
+  measure with `VICTORY_CARD_TIME=1`, cross-check `VICTORY_THIN_REPEAT=1`.
+  Pre-check first, zero code: the title's `settings.xml` `advancedGraphics` route
+  (issue #446: 5,945 draws/172 ms -> 4,212/125 ms); if draws do not drop, stop.
+  The settings route has no hold — the title's +0x1df5040 startup still writes 1.0
+  about 40 s in, so measure early and late. Risk: the lever cuts draws/raster/
+  submitting time, not the 445 ms d9978 dispatch, so the worst shot may barely move.
+- Zero-code route: edit the title's `settings.xml` `advancedGraphics` (outside the
+  repo). Cuts draw count, not the 445 ms raymarch dispatch; pop-in is the cost.
+
+**R0c. ReVIctory title settings knobs.** `victory-loader/src/title_quality.rs:50`
+KNOBS (`globalIlluminationQuality` +0x58 max 7, directional/local shadow, volumetrics),
+thunk +0x504c1b0 at `:147`, apply +0x22434a0 at `:157`, call site clone `run.rs:354`.
+Runtime A/B without rebuilding; coarse dial-down, picture change, same no-game-bytes rule.
+
+### R1. Translator form levers — two independent ports
+**R1a. NVIDIA exact float forms (`host_float`).**
+- Source: `readmet3xt-lab/foxhound` commit `9b11fac`; `ProjectLeonida/mandy`
+  `d3d12/crates/leonida-shader/src/emit/mod.rs:383-413`, `lower.rs:1845-1866`.
+- Idea: extend the exact-form translation (today only `host_rdna()`:
+  `victory-shader/src/emit/lower.rs:1010-1036`, `emit/mod.rs:511-531`,
+  `emit/lower/minmax.rs:28,54`, call site `victory-gpu/src/host.rs:1887`) to
+  NVIDIA with a bit set `MAX_MIN|LEGACY|MED3|ZERO_SIGN`, so shaders emit plain
+  FMax/FMin/med3/legacy-mul instead of spelled-out compare/select forms.
+- Measured (their hardware, their replay): `CS_GatherRaymarchedLocalLightsClassified30`
+  5.0 -> 1.2 ms; pipelines 50.7 -> 40.3 and 44.4 -> 36.5 ms (2 of 4 replays, other 2
+  unchanged, RTX 4070 SUPER). 3090 Ti: 33.3 -> 33.9 fps. Bit-exact test in-tree.
+- **a-shader-rt, d9978 itself**: of 8,245 IR ops, 529 are `legacy_mul` and 116
+  min/max fixups (~29% of static instructions; at 4-6 extra ops each that is
+  ~2.8k extra ops, ~34%), concentrated in the hot blocks
+  (bb6046 55/391, bb7034 46/350, bb7426 33/151 zero-selects); dd24 547+66/12,654
+  (~17%), f22a 84+162/12,421 (~11%). Content scaling alone does not prove the code
+  is efficient (our DXIL is 2.76x the native count); this A/B separates the two.
+- Fast probe, no code change (hardened runbook, a-foxhound, 2026-12-02):
+  `VICTORY_HOST_RDNA=1` + `VICTORY_RDNA_FLOAT=15` (our RDNA ALL = MAX_MIN|
+  LEGACY|MED3|FRACT = 1|2|4|8; the fork port adds ZERO_SIGN=16; 13 = 15 without
+  LEGACY, the dominant term) vs `0`. **Route correction: the outer-env form does
+  NOT work for `victory play`** — play strips every inherited VICTORY_* not in
+  KEPT (`play.rs:1369-1373`, `stale_switch :197-199`, `KEPT :173-195`) and writes
+  its own settings map (`:1374-1377`), so use `--set`; the ps1 `-More` reaches
+  the env only because `play-foxhound.ps1` runs `victory run` (`:394-400`
+  export, `:437` run --execute; log prefix `victory-nvidia-<ts>`) — never mix
+  routes across arms. Reads: `VICTORY_HOST_RDNA` once at device creation
+  (`host.rs:1884-1887`, forced only by exactly "1"), stored `lower.rs:1064-1066`,
+  `host_rdna()` `:1075-1081`; its only consumers are `minmax.rs:31/:57`,
+  `lower.rs:4608/:4660` and `host_settings()[3]` (`:1057`); `RDNA_FLOAT` parsed
+  once (`emit/mod.rs:511-517`), masked to 15 (`:536-545`), bits `:520-534`, and
+  is inert without host_rdna. Retranslation proof: `host_settings` = [max_wave,
+  view_heap_limit, raw_views, host_rdna] (`shader_cache.rs:210-215`; ELSEWHERE
+  `:1040-1048`), so A's key cannot match baseline entries; the usable release
+  line is `shaders from the cache and translated so far` with `hits=`/`misses=`
+  (`queue.rs:1349-1351`, frame 256 and each power of two, cumulative): A's
+  warm-up run must END above the baseline miss count, B must show the baseline,
+  the measured A run starts at its warm-up's misses and stays flat; if A's first
+  run shows baseline misses the arm never reached the translator (abort, not a
+  null result). Do not rely on the debug `shader translated and cached`/
+  `shader from the cache` lines (release logs cap at INFO, `logging.rs:16-28`).
+  Lines: `--set VICTORY_CARD_METER_PIPELINES=1` (meter on by default;
+  `VICTORY_CARD_METER=0` disables — never here); every 256 frames
+  (`cardmeter.rs:353-375`) the `card time by pipeline` table rows read
+  `pipeline {ms} ms a frame in {n} bindings ({us} us each): {name}`. Read
+  `compute d9978c76c746d809` (baseline 445.17 ms, 1.0 bindings, 459,533 us; run
+  M 18:15:46-18:20:59, `run-notes-20261201.md:414-422`) expecting 350-420 ms,
+  and `compute dd24ff46af3ae6ee` (heavy 30.29, light 8.83; run H 16:17:30,
+  `:328-332`), cross-check `compute f22a76fcb967ee59` 24.8 ms. Live secondary:
+  `--set VICTORY_CARD_TIME=1 --set VICTORY_CARD_TIME_EVERY=1` prints
+  `card_time.rs:264-272`, but 445.17 is a cardmeter number — decide on the
+  cardmeter table; the row runs first-bind to the next distinct pipeline or
+  list end (`host.rs:12297-12309`, `cardmeter.rs:191-227`), so it includes
+  un-stamped work after the dispatch: a drop is real, flat alone does not prove
+  the dispatch unchanged. Falsifier: <5% or inside run spread -> stall-bound,
+  dead at this shot (occupancy math above, 226x peak-issue); a binding failure
+  aborts. Optional attribution 13 vs 15 isolates LEGACY. Fixed: p23 both arms
+  (a rebuild moves `VICTORY_TRANSLATOR` via `build.rs:24-28` and invalidates the
+  whole cache), Proton-CachyOS-vkd3dm/umu-run, prefix
+  `victory-prefix-cachyos`, `VKD3D_DISABLE_EXTENSIONS=VK_NV_raw_access_chains`,
+  same save/route, release not diag, mute sinks. Launcher defaults ride both
+  arms and are KEYED (`SAMPLED_MARKS=1 play.rs:138`, `NAN_SCRUB=1 :119`,
+  `EARLY_DEPTH=1 :129`): never vary or re-add via `--set`; SWEEP_AHEAD/
+  LATE_WAIT_LISTS unset. Commands: A = the 15:25 play command +
+  `--set VICTORY_HOST_RDNA=1 --set VICTORY_RDNA_FLOAT=15 --set
+  VICTORY_CARD_METER_PIPELINES=1`; B = both =0; each log's first line
+  (`play.rs:1364`) must show the names. ABBA: warm-up A, warm-up B (A pays
+  translation; B proves baseline hits), then measured A B B A; adopt only if
+  both A beat both B on the d9978 row in both pairs and the heavy frame agrees,
+  all binding checks clean.
+- **R1a executable extras (a-foxhound, 2026-12-02):** B keeps
+  `VICTORY_HOST_RDNA=1` and sets only `VICTORY_RDNA_FLOAT=0` (`host_rdna() =
+  bits & 15`, so 0 = the default/NVIDIA translation). Both arms share one fresh
+  cache outside the repo via
+  `--set VICTORY_CACHE_DIR=/home/sanjxz/vic-runs-keep/r1a-cache` (empty;
+  `config.rs:107/:176-179`; shader cache `<cache>/shaders`, `run.rs:587`), and
+  both warm-ups are cold there — each must END with misses above its start, and
+  each measured run must stay flat. There is **no log line naming the float
+  forms**: the runtime arm is the header + key + misses; the codegen effect is
+  proved offline on the dumps: `VICTORY_EMIT_OUT=<dir> VICTORY_HOST_RDNA=1
+  VICTORY_RDNA_FLOAT=15|0 VICTORY_HOST_MAX_WAVE=32 victory-p23.exe translate
+  <census>/d9978c76c746d809.dxbc --list`, then sha256 the DXIL dirs; 15 vs 0
+  must differ in bytes/size for d9978 and dd24, and 0 must be byte-identical to
+  an unset run — identical means the container exercises none of the four forms
+  (stop, pick another). Offline prewarm cannot serve the forced-RDNA arm
+  (`warm`/`precompile` never call `set_host_rdna`; only `translate.rs:274`
+  honours it), so warm via game runs. Same-run scatter on d9978 was
+  432.63/445.03/445.17 ms (~3%). Steps: offline diff (<=3 min) -> fresh cache ->
+  warm-up A -> warm-up B -> measured A B B A (>=5 min each, last two cardmeter
+  tables) -> decide; mute every sink.
+- Cheaper vendor-independent form: SandBar `d3f93a2` (`VICTORY_LEGACY_MUL_FORMS`,
+  off) applies the same reductions without `host_rdna` — port plan in R14 #1; its
+  effect is the probe's upper bound.
+- Port: add `set_host_nvidia`/`host_float()` bits incl. ZERO_SIGN, feed
+  `host_settings()[3]` so the cache key updates, keep attribution comments.
+- **Port plan (a-leila, 2026-12-02) — mostly plumbing**: `max_min` (`minmax.rs:31`)
+  and `med3` (`:57`) already branch on `host_rdna()`; only `legacy_mul`
+  (`lower.rs:4547-4577`) gains new code. Add `ZERO_SIGN = 16`, `HOST_FLOAT_ALL = 23`
+  (MAX_MIN|LEGACY|MED3|ZERO_SIGN); AMD `ALL` stays 15 (never FRACT). New
+  `host_float()` after `emit/mod.rs:517`, `set_host_nvidia`/`HOST_NVIDIA` at
+  `lower.rs:1014-1020`, single dispatch at `host_rdna()` `:1029-1035`.
+  `host_settings()[3]` and `translation_fingerprint` already hash the bits, so the
+  cache key follows with no structural change; `HOST_FLOAT_DEFAULT=0` keeps the
+  first commit cache-neutral, flip to ALL after the A/B. ZERO_SIGN asks the *factors*
+  for zero (so a nonzero product underflowing to -0 stays -0) and must not
+  early-return on both factors zero. Vendor: `indirect.rs:295` `vendor()` ->
+  `pub(crate)`, call `host.rs:1885-1887`; offline `replay.rs:468-471` and
+  `translate.rs:273-274`. Switch bookkeeping `shader_cache.rs:1038` must list
+  `VICTORY_HOST_FLOAT` or the coverage test fails. Tests: foxhound's
+  `host_forms_give_what_the_spelled_out_ones_give` (13 bodies, 169 triples incl.
+  ±0/±inf/NaN/denormals, bit-identical) plus a translation-only emission test
+  (different and shorter DXIL with the bit; byte-identical when only a
+  non-applicable bit is set), with the `minmax.rs:31` early return as sabotage.
+  Risk: MAX_MIN/MED3 native NaN/±0 choice; keep per-bit switches (e.g. `=5`) if
+  sm_120 differs from Ada/Ampere. Ordered P1-P9 in a-leila's report; attribution
+  "after readmet3xt-lab/foxhound 9b11fac5 (GPL-3.0)".
+
+- **Reference implementation (a-mandy, 2026-12-02)**: `gitlab.com/BoyfriendOfMandy/
+  victory-linux-nvidia` main, commit `8ef3456` (2026-12-01), GPL-3.0-or-later, based
+  on our upstream `d4b5d51` — a crate-layout-identical working port:
+  `emit/mod.rs:414-449` (`host_float()`, `HOST_FLOAT_ALL = MAX_MIN|LEGACY|MED3|
+  ZERO_SIGN`, `parse_host_float`), `lower.rs:2169-2189`, and its own tree's
+  `emit/dxil_tests.rs` + `emit/valu_tests.rs`. Use it as the shape reference for
+  a-leila's P1-P9 (attribution kept). Their own Linux RTX 5090 boat run measured
+  hostfloat ~0% (51.82 vs 51.81 ms, `notes/PLAYTEST-2026-11-30-5090.md:389`), and
+  foxhound's 5.0 -> 1.2 / 4.1 -> 0.2 ms wins were in 2 of 4 night-drive replays
+  (RTX 4070 SUPER); they default it only after a Proton bit-test. The d9978 probe
+  still decides here.
+- **Reference check (a-mandy)** — take its bits/parse/`host_rdna` dispatch and exact
+  `legacy_mul` semantics, but **do not `git apply`**: its hunks sit at its own lines
+  (host.rs @@1085 vs ours 1885; lower.rs @@2136/@@5809 vs ours 1018/4547;
+  shader_cache @@47 vs ours 67; emit/mod @@397 vs ours 511). Corrections:
+  `indirect.rs` is already refactored — only `vendor()` `:295` `fn` -> `pub(crate)`,
+  do not duplicate it; keep our forced `VICTORY_HOST_RDNA` probe at
+  `host.rs:1885-1887` and make one `vendor()` call
+  (`set_host_nvidia(vendor == Some(0x10DE))`; with `=1` on NVIDIA both bits are set,
+  but `host_rdna()` checks RDNA first, so the probe still means RDNA forms);
+  re-export `set_host_nvidia` at `emit/mod.rs:143`; the KEYED array is `[&str; 47]`
+  at `shader_cache.rs:67` -> 48, insert `VICTORY_HOST_FLOAT` beside
+  `VICTORY_LDS_LOOP_ATOMICS` `:94` (coverage test `:1038`, filter `:1095`), not
+  `ELSEWHERE` (it changes translations); `dxil_tests.rs` does not exist here (only
+  `dxil.rs` and `emit/valu_tests.rs`), so write the Linux DXIL-shape test and its
+  predicate helper; the reference's OEQ-count test cannot detect a missing
+  `max_min`/`med3` early return (remove it and both sides are identical), and
+  neither can foxhound's valu test — hang the sabotage on the new DXIL-shape test
+  (`minmax.rs:31`, `med3 :57`); port foxhound's 169-case `host_forms` (13 bodies,
+  ±1e-30/±1e-40) into `valu_tests.rs` (ours `:2338` has 14 bodies/100 cases; the
+  file is `#[cfg(all(test, windows))]`, so a Windows NVIDIA rig only;
+  `rdna_card() :2310`; it drives `TEST_RDNA`, not `set_host_nvidia`); add a pure
+  dispatch test (RDNA wins over NVIDIA), never `host_float()`'s OnceLock in a
+  parallel test; the offline tools need `set_host_nvidia` (`replay.rs:468-471`,
+  `translate.rs:273-274`; ours defaults `set_host_rdna(true)` at `replay.rs:471`
+  unless `=0`), so add `VICTORY_HOST_NVIDIA=1` there or warm/translate keys diverge
+  from runtime; under Proton `vendor()` may not report 0x10DE (the reference relies
+  on DXVK `dxgi.hideNvidiaGpu=False`, absent here) — expect
+  `set_host_nvidia(false)` in the runbook.
+- **Complementary exact pass: dakisback2 `3cc3b70` (a-leila, 2026-12-02)** — a
+  vendor-independent, post-lowering bitcode pass inside FOLD that deletes zero-sign
+  guards where a backward observability analysis proves no live consumer can see +0
+  vs -0. Not a substitute for R1a (it cannot repair an approximate form; it only
+  removes work from an exact one) and it subsumes SandBar `d3f93a2`'s square case;
+  compose host_float+ZERO_SIGN (exact lowering) + this (strip unobservable guards).
+  Runs for every host, no new switch: `is_oeq_zero` opt.rs:565, `legacy_mul_parts`
+  :578, `max_min_parts` :648, `strip_zero_sign` :606, `legacy_mul_sign_only` :624,
+  `legacy_mul_exact` :632, `compute_need_zero_sign` :956-1222 (16-iteration
+  fixpoint, non-convergence = all true), applied in `simplify`
+  :1482-1503/:1587-1712/:1856-1875. Measured there: -8,198 DXIL insts on the
+  top-28 wave32 census (-2.71%), GPU busy -0.42..-1.28 ms/frame. Tiers: T0
+  `VICTORY_HOST_RDNA=1 VICTORY_RDNA_FLOAT=15` probe (upper bound, do first); T1
+  d3f93a2 forms in `lower.rs:4547-4577` (~10 lines, exact, small); T2 recognizers
+  only (`legacy_mul_exact`/max_min exact cases, ~200 lines); T3 full pass (needs
+  F_FINITE/F_NONZERO/F_NONNEG props; port the table verbatim — our `bounded()` is a
+  range analysis, not a replacement). Cache safety automatic: build.rs hashes every
+  `.rs` under src (:31-62). Falsifier: after T3, if d9978 loses <5% of its
+  instructions or card time is within noise, the lever is dead here.
+
+**R1b. foxhound PR 381 — native DXIL `v_bfe_*` and integer min/max/min3/max3/med3.**
+- Fork `victory-shader/src/emit/lower.rs` @@10678, @@10691, @@10796. Ours expands
+  `bfe` into ~12 ops (`lower.rs:4425`) and int min/max into compare+select
+  (`:11615`, `:11735`).
+- Measured (fork, RTX 3060 12 GB): frame 59-60 -> 50.5-53.2 ms (16.6 -> 18.8-19.8
+  fps), GPU wait 14-20 -> 3.9-5.8 ms. Called the highest expected effect of any PR;
+  pure translator change; its tests port with the code.
+- **a-shader-rt: exclude for d9978** — no `bfe` in it (`and …,31` = 0) and int
+  min/max is 1.3% of d9978 / 2.2% of f22a, so the 15% does not transfer to our heavy
+  dispatch; keep only as a general translator cleanup.
+
+**R1c. xmem DOM_LOADS shader-optimizer pass — the only main-tree idea aimed at
+d9978.** xmem `emit/bitcode/opt.rs:29,67,73` (bit 128; DEFAULT excludes it; README
+`VICTORY_SHADER_OPT=63`, 191 adds it); ours `emit/bitcode/opt.rs:54-88` (bits
+DEAD..BARRIERS, MODULE 415, ALL 511, DEFAULT 447; next free bit 512; reader
+`emit/mod.rs:468`, cache fingerprint `:578`). Idea: reuse raw SRV loads across
+dominated blocks — exactly the raymarch dispatch's access pattern. Unmeasured in
+xmem (their analogous WIDE pass measured 0 on RX 7900 XTX; DOM_LOADS left opt-in
+"until replay timings are available"). Unproven; cheap to implement behind a bit and
+A/B on d9978.
+
+**R1d. d9978 compute-side levers (a-revictory web research).** d9978 has no RayQuery
+intrinsics, so RayQuery/SER/OMM/payload advice cannot move it (at most the 14 lifted
+programs, whose next largest pass is 24.8 ms). Scale: halving the 445 ms takes
+594 -> 372 ms (1.7 -> 2.7 fps); removing it 149 ms (6.7 fps).
+- **Loop unrolling — resolved (a-foxhound): our emitter does not unroll.** The
+  translator emits DXIL directly (`emit/bitcode.rs`), with no unroll pass and no
+  `!llvm.loop` metadata in any of the three dumps; the duplication the whitepaper
+  warns about is already in the console binary. d9978's hot loop (header 466, 32
+  phis, latch 1447) carries 30 duplicated block groups (129/103/68/67 insts) and a
+  fivefold 86-instruction chain; the native 159-instruction sequence at 0x4b8
+  recurs at 0x818 with 10 diff instructions. A `[loop]` attribute cannot re-roll
+  that; its only effect is against further driver unrolling. Zero-code A/B:
+  `VKD3D_SHADER_QUIRKS` with `FORCE_LOOP` (vkd3d sets dxil-spirv
+  `branch_control.force_loop`, `dxil.c:732-740`, becoming SPIR-V `LoopControl
+  DontUnroll`): `c30b5d2a2e27d37a FORCE_LOOP` (d9978's container fnv1-64; dd24
+  `b45c856bd1a20e22`, f22a `f18fceeb4ac343b0`) or `0 ffffffffffffffff FORCE_LOOP`.
+  Verify with `PROTON_LOG=1 VKD3D_DEBUG=info` ("Adding shader quirks") and
+  `VKD3D_SHADER_DUMP_PATH` + spirv-dis. The emitter `[loop]` is the durable Windows
+  fix but inert under Proton: vkd3d never enables dxil-spirv's
+  `use_shader_metadata` (0 hits in `55a2e43`; `dxil_converter.cpp:8713` gates it).
+  Site if ever needed: latch terminator `bitcode.rs:1285`, latches `:627-737`,
+  kind list `:1190-1212`; missing a distinct-node record and a
+  METADATA_ATTACHMENT subblock.
+- **Workgroup shape and ordering.** Compute groups 8x8 or larger, a multiple of the
+  32-thread NVIDIA wave; reorder thread groups for memory coherency; minimise live
+  state. Occupancy check (a-shader-rt, this host's CUDA 13.5 query + Blackwell guide
+  §1.4.1.1): 8x8x1 = 2 warps; 24 blocks/SM = 48 warps = 1,536 threads/SM iff
+  regs/thread <=42 (65,536/1,536) and LDS <=4.17 KiB (ours 2,048 B). A full-screen
+  320x180 grid = 57,600 blocks = 115,200 warps = exactly 50.0 waves, 8.90 ms/wave at
+  445 ms; registers shift it (48 regs -> 21 blocks/57.1 waves, 64 -> 16/75, 96 ->
+  10/120). **Reshape buys no occupancy**: threads/SM = 65,536/R at any block shape,
+  and 8x16/16x8 (4 warps) is 12 blocks/SM = the same 1,536 threads and 50.0 waves —
+  do not spend an A/B on the shape alone. The static 8,245-op body is 0.95 G
+  warp-instructions = 1.97 ms at peak issue (0.482 T warp-instr/s), so 445 ms is
+  **226x** that; x51 loop steps is 100 ms (4.4x). So d9978 is **stall-bound**
+  (dependent texture loads; the only `s_barrier` is in the prologue), not
+  issue-bound. The ISA now bounds the register count (a-shader-rt: the gather
+  writes v[111:114], so >=115 VGPRs/thread), which puts 8x8x1 at ~8 blocks/SM =
+  512 threads = 16 warps = 33% of 1,536 — occupancy is part of the stall, see the
+  anatomy bullet below. The 445 ms row itself is a pipeline bind-to-bind window
+  (H4), so settle its attribution before optimizing.
+- **d9978 stall anatomy (a-shader-rt, from the dumps)** — 99 image ops, all
+  divergent, single `@main`: 40 `gather4_lz` (one dmask per channel), 31
+  `sample_lz` (22 2D, 7 2D_ARRAY, 2 1D), 3 `sample_l`, 16 `image_load` (14 2D, 2
+  2D_ARRAY), 9 `image_store`; 88 2D / 9 2D_ARRAY / 2 1D; no barrier in the hot
+  region. Loop 1 (up to 24 steps, `s_cmp_gt_u32 s52,24` at 0x7d8) takes its step
+  offsets from a uniform constant table (`s_load_dwordx2` 0x508/0x868; the DXIL's
+  `@code[4592 x i32]` at D:752/:756), so each address is independent of the
+  previous load — only exit/hit is loop-carried; at most 1 image + 1 global in
+  flight. Loop 2 is two iterations with a 2-deep chain (load -> classify -> two
+  loads). The gather block is 40 `gather4_lz` = 7 singles + 11 triples (the
+  earlier "ten groups of (1 + 3)" was 40/4, not a group count): six
+  unconditional quartets (a single + a triple), five triples guarded by
+  `s_cbranch_execz` 0x14dc, and a final single dmask 0x8 at 0x2934. A quartet is
+  one gather -> full `vmcnt(0)` -> arithmetic -> a three-gather tail, so at most
+  3 gathers in flight and six full-latency exposures per thread. The trio reads
+  only the coordinates and descriptor SGPRs, never the quartet's result, so it
+  does not depend on the wait. Ranked: **H1 register-bound
+  occupancy** (>=115 VGPRs -> 16 warps -> 16-48 in-flight chains instead of
+  48-144; falsifier: Nsight `launch__registers_per_thread` and `sm__warps_active`;
+  <=42 regs or >=24 warps kills it); **H2 serialized gathers** (four at one
+  coordinate split 1+3 by a full wait; an emit-side reorder is the only test);
+  **H3 loop-carried control depth** (trip count on 0x7d8); **H4 attribution
+  gate — settled as far as disk allows (a-shader-rt)**: the row is a within-list
+  GPU interval, opened at the PSO's first bind and closed at the next distinct
+  pipeline's first bind or list end (`host.rs:12297-12309`, `cardmeter.rs:191-227`),
+  so queue/CPU-gap inflation is excluded; this run is card-bound (frame 592.5 ms,
+  lists 585.4 ms, the d9978 segment 97.7% of its list), and the same row grew
+  28.6x inside one run (16.07 -> 459.53 µs/binding over seven 256-frame windows)
+  while the other 265 pipelines stayed ~11 ms. Residual open split: dispatch vs
+  un-stamped inline work in the segment, and the dispatch count ("1.0 bindings"
+  is PSO first-binds per list, not dispatches). Minimal capture is release
+  `VICTORY_CARD_TIME=1 VICTORY_CARD_TIME_EVERY=1`; read the by-title-pipeline
+  line and expect `dispatches <ms> (<n> calls) [compute d9978…]` — ≈445 ms
+  confirms H1/H2/H3, tens of ms moves the target to un-stamped segment work.
+  The 320x180x1 grid is arithmetic (2560/8 x 1440/8), not measured; only a diag
+  `dispatch xxyxz` note or a record capture would confirm it; **H5 EXEC
+  divergence** (`s_cbranch_execz`; threads-vs-warps active gap); **H6
+  descriptor-heap
+  indirection** (58 `createHandleFromHeap` + 58 `rawBufferLoad`, including the
+  loop copy D:301-303 where the native has one `global_load_dwordx2`; if dxc does
+  not hoist the create, the loop read is 2-deep). Order: H4 first, then
+  H1 > H2 > H3 > H5 > H6.
+- **Title-side simplification** (screen-space data from previous frames, simplify
+  secondary shading, dynamic branching, terminate rays on first hit): potentially
+  large, changes the picture — route through the R0a preset, not lifted-code rewrites.
+- **SM 6.6 payload access qualifiers**: ~0 here (no ray payloads in d9978); small for
+  the RQ programs.
+- **vkd3d-proton version depends on the runner** (a-revictory + a-sync): the
+  installed **Experimental** `experimental-11.0-20261112` bundles 3.2.0
+  (`2576c0b4`; version file + `d3d12core.dll` string). Faugus's stored default is
+  **Proton-CachyOS Latest** (`~/.config/faugus-launcher/config.json:9`; stock
+  vkd3d **3.1.0**, `0bb64c5`, meson 3.1.0), but the Dec 1 runs actually used the
+  `Proton-CachyOS-vkd3dm` overlay — same proton script/version, vkd3d **3.2.0
+  debug** DLLs (mtime 11-30) — as the prefix's `config_info` shows. So the
+  594.4 ms baseline ran 3.2.0; a future arm on stock Latest would be 3.1.0.
+  The 3.2-only change is descriptor-heap **default-on** with its
+  `no_descriptor_heap` opt-out (`config_flag_decl.h:64`, `device.c:145`, flip
+  `de580e75`); SM 6.9/SER (five feature bits; `device.c:9984-9991`), DXR 1.2 OMM
+  (`device.c:99,1877,9126`; `dxr12` is dead) and RTAS batching
+  (`command.c:21562-21582`) are automatic in 3.1 too. On stock 3.1 the descriptor
+  heap is opt-in and the `no_descriptor_heap` env does not exist, so the earlier
+  A/B (`docs/linux-proton.md:298-303`) needs a runner label before it is quoted.
+  None of it moves a no-RQ compute dispatch; our translator caps at SM 6.6
+  (`emit/host.rs:240,264`), and `hwrt.rs` has no OMM path. RTAS batching cannot cut
+  R8's 75,283 ms host-side prep — that is `clamp_ib` (`hwrt.rs:3638`) and
+  `copy_vb` (`:3662`) before the call, and our wave batching (`:2784-2797`)
+  already coalesces each wave; `extra_rtas_sync` would make it worse. Doc label:
+  `docs/linux-proton.md:82` says 20261123b; the installed `version` file reads
+  20261112.
+- **`VKD3D_CONFIG=force_static_cbv`**: vkd3d-proton's README calls it an "unsafe speed
+  hack on NVIDIA, may or may not give a significant uplift"; one cheap A/B, but it is
+  descriptor/CPU-side — expect 0 GPU ms on d9978.
+- **Not applicable to d9978 (measured/known)**: ray-query vs ray-pipeline within ~3%
+  on NVIDIA; SER 11-24% needs hit objects/`ReorderThread` (unavailable to inline
+  RayQuery); OMM needs DXR 1.2 plus title OMM data; RTAS batching helps RT frames, not
+  a no-RQ compute dispatch; NVIDIA Linux driver knobs do nothing here
+  (`__GL_SHADER_DISK_CACHE*` is OpenGL-only; DXR flags default since vkd3d-proton
+  2.11). Public baseline: RT-on ~9-10 fps native 1440p on an RTX 5070 vs 17-18 RT-off
+  — our 4.8-6.7 in heavier scenes is consistent; no public RT-on fix exists.
+
+### R2. Copy/fetch path items
+**R2a. Indirect-batch heap reads (mandy #2).**
+- Their `gpu/src/draw.rs:870-899` (`stores_declared`, `heap_reads_declared`),
+  findings:1607-1630: 928 -> 175-186 clamp passes/frame, **card -3.67+-0.43 ms**,
+  frame -2.11+-0.69. Needs a per-shader "stores only through bound views" analysis;
+  ours has stages 0-3 (`draw.rs:564-600`) but no `stores_bound`/`stores_past_views`.
+- Card-bound run => the card saving is the number that shows. PR #2868 is the
+  concrete implementation (draft): a stage that only reads heap-loaded views keeps
+  the indirect batch open when `stores_bound` proves every store goes through a
+  bound declared view; RTX 3090: 603 clamp passes/frame = 2.34 ms card (the
+  costliest entry), A/B 928 -> 175-186 passes. Ours sets `VICTORY_INDIRECT_BATCH=2`
+  (`play.rs:70`); mandy's numbers are mode 4.
+
+**R2b. Relay fetch path (a-sync).**
+- a-sync's conclusion: CPU-side waits are measured neutral; the 15-17% must be GPU
+  work the meter does not attribute, and the one per-frame list the relay adds is
+  untimed: the fetch (`host.rs:9277-9313`; cardmeter has only Sync/Check/Lists,
+  `cardmeter.rs:33-47`).
+- **First: add `Kind::Fetch` timing (zero risk; the falsifier for the rest).**
+  Also check the printed list count: `cardmeter.rs:196-202` returns `Span::NONE`
+  when the ring is near full, so the 1.17 frame/card ratio could be partly an
+  artefact. a-sync's closing condition: if the fetch is <1 ms/frame and the count
+  is complete, stop — the residual is inter-list GPU bubbles outside the submission
+  path, and total recovery there is 1-4 ms, not 20.
+- Corroboration (a-sync, VKtory's vkd3d fork): a controlled placed-buffer fork that
+  removed copies measured *worse* fps (15 -> 7.5, inconclusive on memory headroom),
+  and their own frame split puts copies/copy-back as the visible cost, not per-call
+  translation. Supports the fetch target, against submission-path theories.
+- a-sync part 2: do not treat the vkd3d layer as the 15-17%. Our own A/B closed the
+  descriptor-heap question — `VKD3D_CONFIG=no_descriptor_heap` fixed the
+  chase-cutscene Xid 31 4/4 and "the frame rate did not drop measurably"
+  (`docs/linux-proton.md:298-303`), and our shaders are exactly the SM 6.6
+  `ResourceDescriptorHeap` pattern that path serves (`emit/mod.rs:17`,
+  `streamline.rs:972`). Public NVIDIA same-GPU numbers: vkd3d#1922 reports "up to
+  30% loss vs DX12 depending on title"; TechPowerUp shows Windows 5-9% ahead (whole
+  stack changes) — a plausible band, not a number for our title. The wall is the
+  twin-copy memory model; the Wine view-tree patch is the only untested stack lever
+  with a measured win (R11).
+- Then, in order:
+  1. Fetch destination heap WRITE_BACK -> READBACK (`host.rs:18166-18174`
+     `fetch_buffer`, `18200-18208` CUSTOM/`CPU_PAGE_PROPERTY_WRITE_BACK`; 630
+     pieces/40 MB a frame, `host.rs:4525`; relay stood 18 of a 57 ms frame on fetches,
+     `:4079-4083`; moving the fetch to the copy queue was neutral => bandwidth-bound;
+     uncached READBACK can save a 2-4x snoop penalty, ~3-10 ms). A/B 60 s; win iff
+     frame and fetch ms drop together; watch settles at the 256 cap.
+  2. Relay fetch guard (jaxe/eikkapine `host/fetchguard.rs:1-30`, `host.rs:5454-5457`):
+     a submission that writes a copy makes the drawing queue wait card-side for an
+     in-flight copy-queue fetch; their test caught the race 12/12 without it and
+     issue #376 reports RDNA2 device resets with relay on. Ours only detects
+     (`host/torn.rs`, `VICTORY_FETCH_CHECK=1`, off). Only relevant with
+     `VICTORY_RELAY=2 VICTORY_RELAY_COPY=1`; stability, not fps.
+  3. Smaller compare/fetch pieces: 16 KiB, or 4 KiB sub-piece flags, instead of
+     64 KiB (`shadow.rs:2460` PIECE; coupled `host.rs:4232,4262-4264,4122`,
+     `shadow.rs:580`; `land.rs:635` already diffs at 4 KiB and `land.rs:177-197`
+     prints X, the changed MB/frame). a-sync: `lazy.rs:4-7` measured 2.2 GB of
+     compares for 2.6 MB written; up to ~4x fewer fetch bytes possible. a-mem: the
+     compare flags a piece (`host.rs:4315-4316`) and the relay fetches all 64 KiB,
+     310.9 MB/frame, while landing then reads ~622 MB (2x) — if X ~ 80 MB, ~230 MB
+     PCIe and ~460 MB of land compares (~20-45 ms thread time) leave the frame. The
+     merge is byte-identical (a superset of pages is fetched; the same differ
+     decides). At 16 KiB the eight-loads-at-once path survives
+     (`host.rs:4270-4296`), at 4 KiB it does not; 4x compare groups/hash slots.
+     Test: one run to read X; if X < 150 MB, change PIECE and re-run the same shot
+     (fetch MB ~ rounded X, merge ms down, pixels identical).
+  3. `VICTORY_LAND_SKIP=1` by default (`land.rs:67-72`): pieces an earlier fetch
+     already brought are re-fetched/re-merged; effect = the `HAD_BYTES` the counters
+     print (`land.rs:186-196`); reject if <5 MB/frame.
+  4. Coalesce contiguous flagged pieces into one CopyBufferRegion (630 copies
+     measured; 1-3 ms if command-bound, 0 if bandwidth-bound).
+
+**R2c. Hardware-RT copy-back gate (mandy PR #2972).** Our tree forces full
+shader-write copy-back under hardware RT: `shadow.rs:4471-4473` makes `wc_no_back()`
+false whenever `hwrt::requested()`, so `VICTORY_WC_NO_BACK=1` (`play.rs:81`) is
+ignored and every shader write is landed. Mandy's port measured the forced copy-back
+at **30-45 ms/frame** and it "stretched and flickered textures" on a 6 fps rig (same
+150-170 ms class as ours); our own `host.rs:6048` records copy-back waits at "some
+30 ms of a 130 ms frame". Check first, no code change: the 5 s line
+"{back_ms} copying back {back_mb} MB" (`host.rs:16830`, counters `:16367`), and
+`VICTORY_UNIFIED_STATS=1` for the per-class split (`shadow.rs:4173`). If tens of ms,
+A/B dropping the `!hwrt` gate (their `LEONIDA_HW_RT_COPY_BACK=1` is the opt-out);
+watch for the stretched/flickered-texture artifact. Note: the PR ports upstream
+trustno1-coder #3706, i.e. it deliberately diverges from the code we carry — A/B on
+our own run.
+- a-shader-rt: the class list already exists (`unified_back`, `shadow.rs:4053-4080`)
+  and is short-circuited under HW RT at `:4059-4064`, with `wc_no_back` forced off
+  at `:4471-4473`; the per-class stats are `CLASS_BYTES` (`:4044-4047`), printed on
+  the frame-rate line (`:4154`). First step is a measurement, not code: if the heavy
+  shot copies back few MB, the lever is small. Then bisect classes and keep only
+  what DXR lighting reads; risk: stale title reads (exposure, `:4510-4518`) and the
+  blink return — falsified if the 1,000-frame blink count is not 0.
+
+**R2d. Driver background shader work policy (mandy PR #2847).** Ours is
+all-or-nothing `VICTORY_D3D12_BACKGROUND=0` (`host.rs:1837-1854`; `play.rs` does not
+set it), and our own `host.rs:1840-1843` records run 54: **1,000-1,200 ms/frame
+while those threads ran vs 830-950 ms after they stopped**. The PR's "world" policy
+turns that work off while the world is drawn and allows it in menus/loading, still
+finishing over sessions (RTX 3080: 24.4-25.2 -> 26.4-27.2 fps while they ran;
+within-run A/B 38.1 vs 39.6 ms, card work unchanged). Test today with
+`VICTORY_D3D12_BACKGROUND=0`; if it pays, port the policy rather than permanent off
+(permanent off defers the compile to draw time).
+
+**R2e. Turn land capture on and size its ring (a-mem; zero code, one A/B run).**
+`VICTORY_LAND_CAPTURE=1` (off; `host.rs:4072-4097`; `VICTORY_LAND_CAPTURE_MB=128`,
+a plan may take an eighth; capture skip `host.rs:9162-9170`, slots `:8637`, compare
+mode 4 `:4321-4344`). The compare writes differing pieces into the flight's own
+PC-visible slot inside its submission, so the relay merges without the second trip:
+the fetch list empties and its wait disappears. Effect: up to 36.9 ms of landing
+wait (26 waits/frame, `host.rs:9322-9325`) and the captured share of 310.9 MB of
+copy-queue work leave the frame; `host.rs:4079-4080` recorded 18 ms of a 57 ms
+frame in that wait (run behind-1). 128 MB = 2,045 slots but 255 per plan; our 5,103
+pieces / 26 landings ~ 196, so most fit; 512 MB covers the tail (with R2f the
+default covers all). Risk: capture does one write of the same bytes where compare +
+fetch did a read and a write — parity on the RTX 3080 bench (`indirect.rs:1189-1200`),
+one trip instead of two; needs relay (default on). Test: one run,
+`VICTORY_LAND_CAPTURE=1 VICTORY_LAND_CAPTURE_MB=512`; fetch pieces/waits -> 0,
+pixels identical. **Contested:** a-sync calls land capture dead in this regime —
+the wait it removes overlaps the card (card clock "nothing of ours queued" ~0 ms),
+so it may save no frame time here; 36.9 ms is the author's run, not ours. One A/B
+run decides; do not schedule on the author's number alone.
+
+**R2g. SHORT send runs 256 -> 1024 — only if the split says recording costs.**
+`host/send.rs:31,34-42` (SHORT = 256; 82,204 joined dirty ranges/frame, 416 B
+average; runs >256 B are their own CopyBufferRegion, <=256 B go as (offset,value)
+pairs through one scatter dispatch per copy, `send.rs:63-75`). A/B bounded by
+SPLIT[4], printed every build at `host.rs:13447-13477`; if it is under ~2 ms, drop
+this item. Risk: pairs are 8 B per 4 B (send ring 2x for converted runs),
+dword-multiple runs only, scatter chunk limit 64x65,535 words. Test: one run with
+VICTORY_SUBMIT_SPLIT unset; if SPLIT[4] is material, A/B SHORT=1024 (field falls,
+fetch bytes/waits and pixels unchanged).
+
+### R3. SandBar memory model — port in phases (biggest CPU/VRAM structural work)
+`docs/memory.md` is the design; measured 21.7-22.7 -> 26.0 fps median, 1% low ~10 ->
+14.7, ~700 MB less VRAM (RTX 3080 10 GB, Ryzen 9 7900X3D, Series S, 1280x720, no RT).
+That setup was partly CPU-paced; ours is card-paced. Structural reference for dropping
+the twin copies: `lowtide-vi` (a-sync inspected): "every piece of data lives in RAM or
+on the GPU, never in both"; `src/graphics/src/host/memory.cpp:91`
+`OpenExistingHeapFromFileMapping`.
+- **Gates verified green on this machine (a-mem, 2026-12-02)**: vulkaninfo shows one
+  DEVICE_LOCAL heap (vkd3d's ReBAR topology test passes, `resource.c:11044-11066`) and
+  `memoryTypes[4]` = DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT, the type vkd3d requests
+  for `HEAP_TYPE_GPU_UPLOAD` (`memory.c:820-822`); `VK_EXT_external_memory_host` rev 1
+  is exposed. vkd3d-proton reports `D3D12_OPTIONS16.GPUUploadHeapSupported`
+  (`device.c:9588-9591`) and implements `OpenExistingHeapFromAddress1`
+  (`device.c:7554-7601`; gate `heap.c:287-293`, `memory.c:1226-1236,1599-1601`).
+  Caps are not the blocker — **placement** is (see R3f).
+- **R3a. Enable existing pieces (zero code, do first)**: `VICTORY_HEAP_HOOKS=1` +
+  `VICTORY_COMING_AT_SUBMIT=1` + `SUBMIT_FRAMES=2`/`DEPTH=128` (not with
+  SUBMIT_SPLIT) + `VICTORY_PROCESS_MEMORY=0` (ours is ON by default, the opposite of
+  sandbar's shipped default — their memory walk outlasted its 5 s interval) +
+  `VICTORY_WINDOW_KB=256` with `VICTORY_WINDOW_TAILS=1` (ours 4 MiB grid, tails off;
+  theirs 24.7-25.6 vs 22.7-23.9 fps, ~1 GB less VRAM, arena refreshes 15.7 vs 23-25 ms
+  — that run also had STREAM_BOUND, so treat as joint). `VICTORY_GPU_RO_SKIP` already
+  on. Measure: heap sync ms, present wait, card idle, refresh/copies line.
+- **R3b. STREAM_BOUND (smallest port, no D3D12 gate, works under Wine) — premise
+  corrected (a-mem)**: it does **not** touch the 9.3 ms texture-refresh line
+  (`texture::REFRESH_WAITS`, `host.rs:16419-16425`). It shrinks the loose windows
+  outside buffer objects; the lines that move are `copystat.rs:1769` (refresh
+  count/bytes) and `host.rs:13521/:13562` (FRONT/AMONG copying), sized by
+  `copystat.rs:1401` (window MB). Sandbar feature at `shadow.rs:9125-9161` +
+  `draw.rs:1764/:3421`, index `texture.rs:1167-1204/:3624` (commit `e414204`; play
+  defaults `9de6e35`; the `:9594-9607/:9698` lines are its current `window()`/
+  `tails()`). Port plan: P1 live texture index in `texture.rs` (LIVE BTreeSet
+  `(start, resource)` + map; `live_add` after `:3311`, `live_remove` in `forget`
+  `:1144`, sole caller `resource.rs:5324`; `next_texture_after`/`next_after`);
+  P2 `shadow.rs find_stream` after `find` `:8848`, with two deltas from sandbar
+  (`asked_for!` so `VICTORY_AB` can flip it; a `window() >= WINDOW` guard so the
+  4 MiB grid cannot regress); P3 the two swaps `draw.rs:1762/:3392`; P4 play
+  SETTINGS `WINDOW_KB=256`/`TAILS=1`/`STREAM_BOUND=1`; P5 diagnostics counters.
+  Marginal over R3a: the sandbar 24.7-25.6 vs 22.7-23.9 is all three switches
+  against old 4 MiB/no-tails defaults (`docs/memory.md:211-236`), not this feature
+  alone; inert with `VICTORY_WINDOW_GROW` (`:9587`). Risks: stale entries (placed
+  textures unmapped while the resource lives, `resource.rs:5184-5188`, sweep
+  `:3489-3517`) truncate in the bad direction; a stream crossing the next texture
+  reproduces the "triangles to origin / no normals" failure (`reach` doc
+  `shadow.rs:9233-9239` records a 1.1 MB block 128 KiB below the line, offsets to
+  2.4 MB) — the first run must confirm the layout. Verify: `copystat.rs:1769`
+  refreshes MB, `copystat.rs:1401` window MB, `host.rs:13521/:13562` copying ms,
+  and the 9.3 ms line must NOT move. A/B: diag build, both arms
+  `WINDOW_KB=256 TAILS=1`, `STREAM_BOUND=0` vs `=1`, interleaved; not `victory play`
+  (it clears unlisted VICTORY_* until P4). Sabotage: `next_after`'s range start
+  `(address,0)` must fail the same-address test; dropping `.max(64<<10)` must fail
+  the reach test; forcing bound = cell+reach must return the control's counters or
+  the measurement is not sensitive.
+- **R3c. In-place title memory — already in our tree, off (a-mem correction)**:
+  `crates/victory-gpu/src/inplace.rs:65-140` (`VICTORY_INPLACE=1` private windows,
+  `VICTORY_INPLACE_VIEW=1` view memory; inventory `docs/copy-bridges.md:1-30`;
+  callers `port.rs:210-249`, `land.rs:653`; the same file is in Whiplash). Off by
+  default; vkd3d-proton implements `OpenExistingHeapFromAddress1` (gates green
+  above), so the structural attack on our 310.9 MB fetch / 36.9 ms waits is a
+  **zero-code A/B**. Stage map (a-mem pre-flight): `VICTORY_INPLACE=1` = private
+  windows; `=2` = + title buffers (out of this A/B — requires late submissions off,
+  skipped with `CARD_BUFFERS_MIN_KB=64`/`CARD_ALL`, `inplace.rs:66-70`);
+  `VICTORY_INPLACE_VIEW=1` = page-pool/view windows, only through `place_fallback`
+  (`:459-476`). The relay interlock `:77-84` belongs to `INPLACE=2`; the view path
+  declares its placed copies' shader writes, so it is relay-safe by construction
+  (`:100-104`, `host.rs:1699-1707`).
+  Run via the launcher's `-More` (`scripts/play-foxhound.ps1:73-77/:270-274`);
+  `victory play` clears unlisted `VICTORY_*` (`play.rs:163-190`). Arms: control
+  `INPLACE=0`, A `INPLACE=1`, B `INPLACE_VIEW=1`; keep `INPLACE_MB=4096`, no
+  `INPLACE_PROBE`, relay on. Engagement: `memory separation:` startup lines
+  (`host.rs:1671-1680`, `:1699-1707`) and the 5 s `memory placement:` tail
+  `directly backed copies …` (`residency.rs:670-735`, call `host.rs:16332`);
+  refusals read `host unavailable` (no ID3D12Device13, `inplace.rs:315-321`),
+  `not openable`, `cap`. Measure (diag): `host copies in the card's memory …
+  fetched … more waits` (`host.rs:16794-16804`), bus bytes top-8
+  (`host/traffic.rs:53-70`), `copies per frame … refreshes` (`copystat.rs:1769`),
+  `new card memory waited` (`host.rs:441-448`); fps and GPU time decide, not
+  fetch MB alone. Risks: title VirtualFree/VirtualProtect on a standing heap
+  fails error 87 (`inplace.rs:35-37`, `:86-89`; hook `:500-515`,
+  `shadow.rs:8774-8795`); a refresh/compare/hash reaching a placed copy = device
+  removal (guards `shadow.rs:6089…7046`); vkd3d falls back silently without
+  `VK_EXT_external_memory_host` (present here per `vulkaninfo`); each window
+  opens its own heap (256 MiB ≈ 70 ms, `inplace.rs:213-228`); placed windows are
+  serial bus reads with the card 100% busy. Falsifier: no `directly backed` line,
+  fetched MB/waits do not fall in both A/B pairs, or any device-lost /
+  E_INVALIDARG / error-87. Zero-code sensitivity arm: `INPLACE=1 INPLACE_MB=0`
+  must return every counter to control with `cap` refusals. Only if stage 1 wins
+  do we need sandbar's 2,682-line `inplace.rs` work; our `mem_class`
+  (`shadow.rs:4053-4095`) already names read-back memory.
+- **R3d. Pool mirror, upload half only** (`POOL_MIRROR=1277`; sandbar
+  `arena/mirror.rs` 2,295 lines + `host/arena_uploads.rs` 572; no gate). **Do not take
+  `POOL_BACK=0`**: with HW RT, leaving WC shader writes on the card broke DXR lighting
+  (our `WC_NO_BACK` is `!hwrt`, `shadow.rs:4468-4473`; foxhound `docs/findings.md:148`).
+- **R3e. Arena upload-on-write** (`ARENA_UPLOAD=1`, sandbar `arena.rs`): 14-19 ->
+  3-4.5 MB/frame copied on their box; our total send is 34.2 MB, so the ceiling is
+  small; under Proton the open question is whether DirectStorage's writes are visible.
+- **R3f. Card pools / card fills — do not port.** Linux gate passes for the cap but
+  not placement: `vkMapMemory` picks the VA (high, above 2^40 — the same failure
+  sandbar reports without `/HIGHENTROPYVA:NO`) and D3D12 has no API to place a heap's
+  CPU VA. `CARD_FILLS` also moves CPU reads onto the card — the wrong direction in a
+  card-bound frame. Revisit only if the `VICTORY_WC_BAR` flicker is explained.
+- **NO_GUARDS last**: sandbar `watch.rs:4047-4054` (title guard waits 22 -> 0.1 ms)
+  but their own note says alone it broke the frame; our card-bound title runs ahead,
+  so those waits are not the wall.
+
+### R4. Smaller card/VRAM items
+- **foxhound PR 287 — per-frame blind-hash dedupe.** Ours `Last` without `blind_frame`
+  (`texture.rs:182`), refresh `:2296`, `found_blind` `:2367`. Measured (8 GB, 1440p,
+  FSR 3 2x): refreshes 20.7 -> 10.6 ms, submitting 56.9 -> 48.4 ms, frame 63.5 ->
+  57.1 ms (+11.5% fps), GPU idle -37%.
+- **foxhound PR 404 — async card_steps recording.** Ours records synchronously in
+  `take_steps` (`host/card_steps.rs:1640`). Measured RTX 3070: card_steps -37% p50 /
+  -33% p90, submitting thread -4.5 ms (-11%).
+- **mandy #3 lists' scratch in card memory** (their `host.rs:2765-2790`): card
+  -1.70+-0.41, frame -0.91+-0.63. Ours upload memory (`host.rs:12583,12608`); mapped
+  card buffers exist (`host.rs:18263-18300`, `VICTORY_WC_BAR`) — same flicker risk.
+- **mandy #4 4 KiB changed-block sends** (their `shadow.rs:2973`): card -1.84+-0.32,
+  submit -1.87+-0.31. Ours dword `send_changed` off (`shadow.rs:4618`), 4 KiB compare
+  only on landing (`shadow.rs:7632`).
+- **mandy #5 alias views read in place** (their `texture.rs:296-324`): card -1.31/-1.73 ms
+  after enabling alias-direct (ours off, see table).
+- **mandy #6 / xmem PR #110 small-buffer pools**: buffer creation 238 -> 14.5 ms/s,
+  frame -1.5+-1.1 (mandy); xmem: 2,986 buffers in 81 heaps = 324 MB vs ~750 MB
+  committed, no fps claim, VRAM headroom only. Ours commits per buffer
+  (`host.rs:18362`) and pools whole power-of-two chunks (`host.rs:12545-12570`).
+- **mandy #7 indexed heap spans** (their `draw.rs:1796,2315`): -1.6 ms (author -4.8
+  walking). Check first — our span code (`host.rs:13678,14334`) is the refresh path.
+- **foxhound PR 276+327 — VRAM fragmentation / structural holds**: ours fixed
+  `SPARE_KEPT=64`, only `VICTORY_SPARE_SCALE=1` (`pool.rs:33-85`). Measured RTX 3070
+  8 GB: hole-hit 59.4% -> 78.9%, zero spills.
+- **ReVIctory DXGI local VRAM reservation** (clone `vram.rs:646-701`,
+  `IDXGIAdapter3::SetVideoMemoryReservation` LOCAL): our adapter is held (`host.rs:66`,
+  `:1940`), budgets read at `:18121`, log says "the layer reserves none" (`:18146`).
+  VidMM minimum working set; unmeasured upstream; low risk, modest.
+- **foxhound PR 397 — pipeline wait budget 500 -> 100 ms** (`pipeline/make.rs:552-562`)
+  and **PR 387 — name scan 139.75 -> 14.81 ms** (`make.rs:90`): startup/compile stutters.
+  a-shader-rt on an RTX 5070: removes 490 ms-2.5 s freezes at the first
+  crash/explosion of a kind, <1 dropped draw/frame; zero code
+  (`VICTORY_PIPELINE_WAIT_MS=100`), screen passes keep their 10 s.
+- **Texture level store** (jaxe `texstore.rs:1-20`, off; 32 KiB prefix digest, 4 GiB
+  kept): a slot whose memory was away waited 8.7 s on average to be shown; ours
+  lacks the prefill by design (`texture.rs:1501`). Pop-in/streaming only, no frame
+  time in a resident scene — act only if a scene streams.
+- **Pipeline-library compaction fix — landed in our tree (a-revictory, verified)**:
+  `rebuild()` used to pass an empty Rust slice as a non-null pointer;
+  `CreatePipelineLibrary` refuses under Proton (`cache.c:2533-2534`), so "host
+  pipeline library not rebuilt". Our fixes are in HEAD (`6ae4b202`): `d9377769`
+  `null_when_empty` (`crates/victory-gpu/src/pipeline/library.rs:714`), `34ebdcaf`
+  `compact()` above 1 GB (`:1453`, `compacts` `:1369`), `9f46c04c` dedup + writer
+  lock; `trim()` `:478` releases mapped pages via `VirtualUnlock` (`:498`). jaxe's
+  `:988-996`/`:558-570` are their revision's `Blob::of` empty-file test and
+  load/trim reset. The 2026-11-29 run binary predates our 12-01 build, so old logs
+  can still show the refusal.
+- **NVIctory straight-line BVH node read — not in d9978 (a-shader-rt correction)**:
+  their `emit/intersect.rs:305-331` reads the second 64 bytes of a 128-byte box node
+  straight-line; ours splits it with a nested CondBr + 13 PHIs at `intersect.rs:435`
+  (`bvh_second_words`; split `:449-495`, straight-line page fast path `:442-448`,
+  `VICTORY_MEMORY_NEAR` branch). d9978's 3,393-line disasm has **zero** bvh ops
+  (99 image ops), and its DXIL carries no 0xFF80/65408 node op — the split is in
+  `f22a76fcb967ee59`, priced 20.76 ms in the same cardmeter table (5 sites
+  `:1650/:4944/:7901/:11169/:13486`), so the realistic win is ~8.7 ms (~1.5% of a
+  ~600 ms frame), not on the 445 ms dispatch. Port (only if f22a76 stays hot):
+  `VICTORY_BVH_SECOND_STRAIGHT` off by default, `emit/mod.rs` `bvh_second_straight()`
+  OnceLock, shape from NVIctory :305-331; tests in `emit::intersect_tests` (12),
+  and `only_active_nodes_with_bounds_or_vertices_report_missing_pages` :675 may need
+  its expected fault set updated; negative control: d9978 must stay 445.17 ms.
+  Risks: their base is Marvisak on an RTX 5060 Ti, the per-node directory lookup
+  differs, VGPR pressure is unknown, and the binding window is an upper bound.
+
+### R5. CPU-side extras (only where bubbles exist under a busy card)
+- `guard_ahead` batch guarding + **foxhound PR 291** (overlap with card_steps, dedupe
+  copy-span scans, skip a lock): fork 20 ms guarding + 5 ms publishing per frame, all
+  threads summed; ours per range (`watch.rs:1553`), spans merged (`host.rs:6303-6327`).
+- **xmem barrier-call joining — real only at xmem `3d99785`, removed at its HEAD
+  (a-mem verification)**: the hold/join implementation is
+  `git show 3d99785:crates/victory-gpu/src/host/rec.rs`; a later commit (`2773fdf`)
+  removed the hold path, so xmem HEAD's wrapper is inert (`asked == 0`). The doc
+  numbers (replay5 joined 2,490 calls, 1,619 texture-state-after-upload + next
+  aliasing, 2.4 ms of a 79.5 ms submit) belong to `3d99785`. Mechanism: `Held`
+  copies barrier descriptors borrow-only (`ptr::read`, never AddRef);
+  `barriers()` extends the held batch unless an incoming barrier names a resource
+  already held (then records the batch first); `flush()` emits one
+  `ResourceBarrier`; `Deref` flushes on any non-barrier list use (draws, copies,
+  Close, Reset); `list7()` flushes before enhanced barriers. Hazards (verified
+  against vkd3d-proton 3.2.0 `command.c:13655-13677`): vkd3d ends its batch on
+  non-exact state chains, so holding two changes of one resource is safe but buys
+  nothing — keep the same-resource flush; global UAV barriers name no resource and
+  can be held; aliasing after upload joins via `pResourceAfter`. Never close or
+  execute with barriers held; nothing crosses lists; add `Rec::discard()` before
+  `Reset`; do not wrap the prelude or raw helper lists. Our mapping (the earlier
+  `list.rs:847…` numbers were xmem's): barrier sites `list.rs:1284,1413,2166,2669,
+  3965,4001,4010,4084`, `texture.rs:625,676,681,686,1086,1650`,
+  `host.rs:11737,11768,12850`; `list7()` `host.rs:11179-11181` flushes before
+  return; `barstat::rb` (`barstat.rs:70-95`) takes `&rec::Rec` with a new `rb_now`
+  for raw lists (`host.rs:3175,8445,8684,12167,12170`, `gpudetile.rs:346,355`,
+  compose tests); `HostList.list` `host.rs:2375` becomes `rec::Rec`, made at
+  `host.rs:8041-8044`, `mod rec;` at `:7538`. No existing host path holds
+  barriers, so the `Deref` wrapper is required. Switch `VICTORY_JOIN_BARRIERS`
+  (`asked_for!`, off by default; `play` clears it). Invariant: a held descriptor's
+  resources must already be kept (`HostList::keep` `:12925`, `states` `:11701`,
+  `barrier_groups` `:3874,3916`); owned/manual barriers stay immediate. Tests:
+  extract the rule as pure `repeats(held, next)` + `Pending { keys, any }` (`ask`
+  returns true when the held batch must be recorded first; `take`); cases (one
+  batch {A,B}; A then A flushes A first; empty ignored; after take a new batch),
+  sabotage each (`repeats` always false -> the A-then-A case fails; `any` never
+  set -> first/last fail; no clear on flush -> last fails). `Rec::new` needs a
+  device, so the COM wiring cannot be unit-tested — say so. The same merge
+  semantics are already exercised offline by `replay/edit.rs:64-140`, test
+  `barriers_are_merged` `:649`, CLI `--merge-barriers`, log
+  `replay/play.rs:2189`; `victory replay <capture> --merge-barriers --compare` is
+  the correctness check. Saving: the only measured anchor is 2.4/79.5 ms = 3.0%
+  of submit for 2,490 joins; if our ~15% overhead is of a ~45 ms frame that is
+  ~0.2 ms/frame (~0.45%) — the old "~2-3 ms" presupposed a replay5-like call
+  count we have not measured. Pre-check once with `VICTORY_BARRIER_STATS=1`:
+  `barstat::log` (`barstat.rs:262-300`) prints `ResourceBarrier calls …` per frame
+  and `host.rs:16416-16423` the texture refreshes; a few hundred calls/frame means
+  a small ceiling. Verdict: joining is **complementary**, not a duplicate —
+  `VICTORY_NARROW_BARRIERS`' four sub-modes (`host/place.rs:66-136`) decide what
+  or whether to emit in place; joining decides when the decided calls reach
+  D3D12, and no narrow mode touches the ensure_state+aliasing pattern that made
+  1,619 of replay5's 2,490. Falsifier: the line `barrier calls per frame:
+  {asked} asked for, {made} made of them` (`host.rs:16389`) must print
+  `asked > made`; a same-route A/B (`VICTORY_JOIN_BARRIERS=1`, or
+  `VICTORY_AB=30,VICTORY_JOIN_BARRIERS`) with no fps/preparing change means no
+  win here; any corruption or device loss is a correctness fail. replay5's
+  absolute numbers are doc-comment only (no capture in the clone) and do not
+  transfer without the re-measure.
+- **waits/Asked vs our `pack_barrier_groups` — A/B-only, no port (a-mem)**:
+  xmem's `waits.rs:31-155` parses each title barrier group into a u8 stage word
+  (COMPUTE/DRAWS/SHADERS/UNNAMED), drops no-sync/read-read, buckets `sync_before`
+  into COMPUTE or DRAWS, and emits one stage-scoped global `after(stages)`
+  (`SyncBefore` COMPUTE_SHADING or VERTEX|PIXEL, `SyncAfter` ALL_SHADING,
+  UAV->UAV), or one legacy UAV when imprecise; it discards the title's
+  `sync_after`. Ours (`list.rs:3668`, replay :3842-4013) keeps `sync_before` and
+  `sync_after`, maps resources, aliasing and buffer/texture cases, dedups, and
+  gates on `enhanced_barriers` (`list.rs:3855` — the earlier "no capability
+  gate" claim was wrong). Ours subsumes Asked's skip/unknown/capability
+  decisions; where they differ it is a trade, not a missing feature (Asked's
+  after is broader, its access narrower). One A/B is warranted on the structural
+  question only: N per-resource barriers (ours) vs 1 global per title call.
+  Three arms: A0 baseline (one legacy global UAV per group call), A1
+  `VICTORY_NARROW_BARRIERS=groups`, A2 a new `asked` token at
+  `host/place.rs:71-108` plus ~70 replay lines (reuse the `group_barriers`
+  parser :3380-3417, apply waits.rs:85-119, one `after(stages)` global or a
+  legacy UAV; keep our `State::synced()` bookkeeping); interleave A0/A1/A2
+  twice, one route, muted. Logs that must move: ours `place.rs:147-166`
+  (skipped/narrowed/global), `copystat.rs:1981-2000` call classes, the Asked
+  shim's class/shape histogram; `barstat::enhanced` is called only at
+  `place.rs:405`, so add the replay calls (:3969-4011) before using barstat as
+  the counter; watch wall ms and cpu (`host.rs:16828-16830`). Decision: A2 wins
+  beyond spread -> add the stage mapping as `groups,asked`, not the module; A1
+  wins -> drop Asked; within spread -> keep ours. Take its diagnostics histogram
+  regardless. Note xmem HEAD has no `VICTORY_PRECISE_WAITS` (removed after
+  `3d99785`), so the shim needs our token either way.
+- **Leila #1 placed title-owned copies** (`VICTORY_PLACED_TITLE=1`, patch 0010;
+  `place.rs:245,261`, `host.rs:13147-13168`, `:6060-6064`). Measured (RTX 2060 SUPER):
+  median 88.5 -> 73.9 ms at a save, wait for flights 6-21 -> 2-4 ms; with
+  `VICTORY_FILL_TITLE=1` waits behind placed copies 266 -> 5. No-code A/B first:
+  `VICTORY_FILL_TITLE=1`, `VICTORY_FORWARD_PLACED=1` (both off).
+- **Leila #2 thin gate + dynamic slot wait** (`list/thin.rs:96`,
+  `descriptor/host.rs:3634-3653`, `draw.rs:3317-3321,3393-3397`, `host.rs:6721`).
+  Measured: frames with a settle 92.7 ms / 25.7 ms card idle vs 68.1 / 3.1 without;
+  15-340 draws/frame dropped in 15 of 106 s. Gate: check "dynamic slots: N asked, N
+  refused" (`copystat.rs:1804-1812`) and "waited for flights" (`host.rs:6162`) — run M
+  had 0 settles and no refusals, so likely dormant here.
+- **Leila #3 no-wait for per-material `CS_RaytracingResolve`** (`pipeline/make.rs:98-99`,
+  `:622-655`, `:1046`; patch 0002:2415-2448): 279 -> 54 ms/frame while ~1,000 resolves
+  compiled — cold-compile windows only; A/B `VICTORY_PIPELINE_WAIT_FREE=1` and
+  `VICTORY_RT_BIG_ASIDE` first.
+- **ReVIctory PR #3 split large title-memory pool into 64 MB sections — verified
+  port plan (a-revictory)**: PR head `054bf1e9`, still open, one file; PR anchors
+  `ONE_SECTION :719`, `section_pages_most :731`, `section_lengths :743`,
+  `make_sections :759`, split log `:819`, per-section accounting `:831`, tests
+  `:4227/:4246`. Ours: module doc `:876-879`, `Section` `:928-1007`,
+  `Section::new` `:945`, `XMemAllocatePhysicalPages` `:1389`, accounting
+  `:1435-1440`, slices `:1450-1456`, `arrange` `:1930-1931`,
+  `VICTORY_REMAP_TIMING` `:2428`. Switch: `VICTORY_SECTION_MB` (pages =
+  MiB/PAGE; default 64, `0` = one section per allocation); `whole = on_wine() ||
+  n <= ONE_SECTION`, `ONE_SECTION = 256 MiB/PAGE`, so the 185 MB 32-bit heap is
+  always one section (`arrange` requires a single `Arc<Section>`); page numbers
+  stay consecutive, slices fill across sections. Port: helper trio before
+  `:1388` (`ONE_SECTION`, `section_pages_most`, `section_lengths`, and
+  `make_sections` that closes partials on failure); creation `:1406-1416`
+  (warn + `count = 0` on failure; split log when >1); per-section accounting
+  `:1435-1440` (`title_memory_section` + `procmem::section_made` per section;
+  `_gone` already in `Section::drop` `:1111`); slice fill `:1450-1456` with `k`
+  across sections; trace `:1460-1462` per section; doc `:876-879`. Arithmetic
+  checked with python3: 185 MB -> 1 section; 257 MB -> [1024 x4, 16];
+  `ONE_SECTION+64 MB+3` -> [1024 x5, 3]; 100000 pages -> 98 sections. Tests
+  after `:5849`: `section_lengths` cases, a 185 MB allocation is one section,
+  and an `ONE_SECTION+most+3` pool keeps page continuity and `runs == [2,2]`
+  across sections; sabotage: `whole = true`, `ONE_SECTION = 64 MiB`,
+  `VICTORY_SECTION_MB=0`, and removing the `Arc::ptr_eq` split in `runs`. Wine:
+  safe — `NtMapViewOfSectionEx` (`dlls/ntdll/unix/virtual.c:6317`, size checks
+  :3418/:3430) has no 64 MB cap and our `Section::window` (`:1040`) already maps
+  whole allocations, but the PR keeps `on_wine()` because the Windows stall
+  (`MiRebuildLargePages` walking a section's view list) has no Wine equivalent
+  and file-backed sections are sparse; splitting there is inert or only adds
+  handles. Cache-neutral: placement in HLE, not a translator switch (no KEYED,
+  no play default; 64 is the code default). Falsifier on native Windows with
+  `VICTORY_REMAP_TIMING=1`: 64 vs `0` from the same save/camera — expect ~98
+  sections for the 6.1 GB pool and the 168/90/367 ms gaps (89-93% in
+  `MapViewOfFile3`/`UnmapViewOfFile2`) to fall; section count >1 with unchanged
+  gaps kills it. Under Wine the switch is inert by design. Risks: a >64 MB
+  contiguous placement can stop being one `native_stretch` (`inplace.rs:1021-1039`)
+  and copy instead (185 MB protected, other large buffers not); 6.1 GB becomes
+  ~98 handles/windows; `procmem` "sections made" goes from 1 to ~98 per large
+  allocation.
+- **ReVIctory open PRs — zero-code inputs (a-revictory)**: #10 **already ours** —
+  `78324212` (2026-11-28) and `2c3d9693` implement the same write-watch in
+  `victory-hle/src/modules/xmem.rs` (`watched_reservation` `:661-685`, applied
+  `:816-826` at >= 1 MiB; `VICTORY_WATCH_LARGE_XMEM`, default on), so the PR's
+  `VICTORY_ALLOC_WATCHED_KB` is unread/inert here; its measured 13.2 -> 14.4-15.5
+  fps at ~4,600 draws was on a CPU-bound base. The live A/B is
+  `VICTORY_WATCH_LARGE_XMEM=0` vs unset, and under Wine the sign may reverse
+  (userfaultfd write-watch cost, `dlls/ntdll/unix/virtual.c` UFFDIO_WRITEPROTECT).
+  Verified against this checkout (a-revictory, 2026-12-02; static, no run):
+  #5 **partial** — host PC FSR upscaling is already ours as `VICTORY_PC_FSR`
+  (`apps/victory/src/run.rs:393-398`; `fidelityfx::init_pc`
+  `crates/victory-hle/src/modules/fidelityfx.rs:47-52`; `pc::init/active/create/
+  dispatch` `.../fidelityfx/pc.rs:74/132/136/292`; interposition independent of
+  4K `fidelityfx.rs:156-165/251-253/353`, `GetProcAddress` wrap
+  `kernel.rs:275-288`, Series S native 720p path `run.rs:407-418`), so only the
+  exact switch name `VICTORY_FSR_PC` is unread (alias/document, one line). The
+  real gap is FSR3 frame generation fed by host PC FSR: `VICTORY_FSR_FRAMEGEN=1`
+  is hard-gated on DLSS (`crates/victory-gpu/src/streamline.rs:414-415/:459-465`)
+  and host FG is FSR4-ML only (`=4`, `streamline.rs:1181-1182`,
+  `streamline/fsr.rs:528-541`), so an RDNA3 card would upscale without frames.
+  Do not take the branch verbatim. #7 **not wholesale** — the 4K workaround is
+  real here via `VICTORY_PORT_CONSTANTS=0` because our default is ON for every
+  non-Ampere adapter (`crates/victory-gpu/src/port.rs:99-103`, test `:476-481`;
+  the docs saying off by default are stale: `port.rs:2`,
+  `docs/README-foxhound.md:143`), but the launcher flags do not exist
+  (`scripts/play.ps1:15-21`) and the egui HUD has no counterpart
+  (`overlay/ui.rs` absent); our panel is
+  `crates/victory-gpu/src/host/panel.rs:1-11/:341-382` (`VICTORY_PANEL`, F3
+  `:50/:59-80`), telemetry `victory_gpu::frame_times`
+  (`host.rs:16115-16134/:16325`), `framelog` (`:16209`), `VICTORY_CARD_TIME`.
+  #8 **already ours and superseded** — dynamic Agility probe and both exports
+  (`apps/victory/build.rs:19-33`; `apps/victory/src/main.rs:50/:52-112/
+  :196-223/:233-238/:633`; fetcher/UX `scripts/get-d3d12.ps1`,
+  `apps/victory/src/play.rs:47-48/:950-1000/:1070`,
+  `docs/troubleshooting.md:54-61`); do NOT port its fixed 621, which would
+  reintroduce the 0x887E0003 class our dynamic probe fixes. Optional only: a
+  1.621 fetcher pin refresh. Remaining PRs ranked (a-revictory, static): **#3
+  (head `054bf1e9`, base `30f351de`) port now** — the only unported general
+  frame-pacing fix: split large title allocations into 64 MB sections
+  (`VICTORY_SECTION_MB`, default 64, 0 = one section; <=256 MB and the 185 MB
+  32-bit heap stay one; Wine stays one) so `MiRebuildLargePages` does not walk
+  one section's huge view list; measured submit-thread gaps 168/90/367 ms
+  (89-93% in the system thread). Ours has no `VICTORY_SECTION_MB`/
+  `ONE_SECTION`/`section_lengths`/`make_sections` anywhere (rg;
+  `git log --all -S` empty); one `Section` per allocation
+  (`xmem.rs:945/1389/1450`); the verified plan is the R5 bullet above. Needs a
+  rebase from the old base (its own workspace run: 1443 passed / 7 failed / 63
+  ignored) and `VICTORY_REMAP_TIMING=1` 64 vs 0. #11 (`29bbbbd3`): the HUD-less
+  half is already ours (FSR3 base plane `streamline/fsr.rs:756-758`; DLSS-G
+  `BUFFER_HUDLESS_COLOR` + overlay `BUFFER_UI_COLOR_AND_ALPHA`
+  `streamline.rs:2664-2666`); only Series S AMD non-quality preset render-size
+  patching is absent (`upscaler_mode` pins 1280x720, `run.rs:326-332`). #10
+  already ours (`watched_reservation` `xmem.rs:661-685`, applied `:816-826` at
+  >= 1 MiB, `VICTORY_WATCH_LARGE_XMEM` on; its `ALLOC_WATCHED_KB` is unread).
+  #4 (640x480) **reject**: wrong default for the 1440p DLSS/full-effects goal,
+  empty body, no resolution patcher here. #6 README only. Measured on other
+  rigs — port plans first, one A/B at a time.
+  **#9 `VICTORY_LANE_PRIORITY`: stop condition met (a-revictory) — no port; our
+  tree already assigns these priorities independently of fast-core discovery.**
+  PR head `7195c29f` only makes ReVIctory's existing switch work when every core
+  is one class: its `ask()` returned on an empty `fast_sets`, so no thread was
+  registered and `settle()` never ran. Here every priority call sits outside
+  `select_fast_cores`: submit `queue/behind.rs:871-884` then `keep_submit_core`
+  (`cores.rs:412-440`, call `:429`, `VICTORY_SUBMIT_PRIORITY` clamped -2..2);
+  named helpers `ask()` sets `VICTORY_HELPER_PRIORITY` before the selection
+  (`cores.rs:501-509`); lists `keep_list_worker` (`:477-487`); helper pools
+  `Priority::new()` (`:570-592`, `VICTORY_HELPERS_RAISED` above normal); callers
+  `land.rs:244-250`, `shadow.rs:2765-2767`, `list/thin.rs:502-505`.
+  `cores.rs:511-533`'s empty-set return skips only `SetThreadSelectedCpuSets`,
+  never a priority call; rg finds no `VICTORY_LANE_PRIORITY`/`Part`/`settle`
+  here. Zero-code equivalent of the PR's on state: `VICTORY_SUBMIT_PRIORITY=2`
+  (plus `VICTORY_HELPER_PRIORITY=1` under bare `victory run`; `play` already
+  supplies 1, `play.rs:79`). Wine: `SetThreadPriority` is implemented
+  (`kernelbase/thread.c:607` -> `NtSetInformationThread`, server `thread.c:811`
+  -> `apply_thread_priority`) and effective when RLIMIT_NICE allows (this host:
+  hard 31 -> nice -1/-3); with the common RLIMIT_NICE 0 it is inert.
+  `SetThreadSelectedCpuSets` is a TRUE-returning stub
+  (`kernelbase/memory.c:1559`), so CPU-set placement and the PR's NULL/0 call
+  are no-ops under Proton and the "kept on the fast cores" info line can be a
+  false positive. Expect neutral on the 445 ms d9978 dispatch; small only in
+  CPU-bound/lighter frames. If priority is ever A/B'd, log it after
+  `cores.rs:429` and use two runs (`VICTORY_SUBMIT_PRIORITY` is read once at
+  thread start; `VICTORY_AB` cannot flip it).
+- Per-pipeline completion wake (foxhound #4): ours broadcasts global `DONE`
+  (`pipeline/make.rs:437,549,1063-1081`); compile storms only.
+- `available_parallelism` cached (foxhound #5): ours recomputes per refresh batch
+  (`shadow.rs:2702-2710`), ~0.6% of the submitting thread.
+- JOIN_PARTS: mandy 8 vs ours 1 (`host.rs:6350-6371`; -8.9+-0.4 ms frame,
+  -12.6+-0.4 ms submit); vesper's launcher runs 16 (`README:176`). No-code A/B:
+  `VICTORY_JOIN_PARTS=8` and `16` (menu offers 8, `host/menu.rs:300`); fps moves
+  only if the card is not the wall.
+- SEND_OWN pre-warmed slab (vesper/mandy `host/send.rs:2-29,:284-296,:400`): one
+  upload slab per submission, pre-warmed; an 862.9 ms stall became 2.1 ms and phase
+  p95 216.4 -> 176.4 ms. Ours: sender thread + pooled staging (`host.rs:5731-5805`,
+  `pool.rs:33-59`). Stall-class — check send-path allocation during RT write-back
+  peaks only if a >100 ms stall shows a send-thread gap.
+- KEEP_BY_LIST / CLOSED_AHEAD / SECTION_MB (mandy #9): absent here.
+- ReVIctory GPU-local fault sink (`memory.rs:367` in the clone): swap `SLOT_FAULTS` to
+  a GPU UAV buffer once faults >= `FAULTS_ALL`; ours scans shared memory
+  (`memory.rs:114,942`). Small.
+- xmem PRs #3/#1 (list resets / borrow recording): stability only — act only if long
+  runs leak or remove the device.
+
+### R6. Group pack (mandy #8) — gated on the heavy-frame backlog
+Their `shader/emit/lower.rs:2049-2062`: pack groups <=32 threads, barrier-free.
+Unmeasured in game. The old rationale ("card time 0.08 ms vs 449 ms wall") is refuted
+(a-shader-rt): that 0.08 row is the account-picker vertex+pixel pipeline in a
+different run whose median frame is 4.2 ms; d9978's own cardmeter row is **445.17 ms
+per binding** (459.5 ms each, 1.0 bindings) in the heavy run. Group pack matters
+only if `DISPATCH_END` instrumentation (backlog #1) shows the dispatch itself, not a
+post-bind wait, owns the 445 ms and the launch is occupancy-bound.
+
+### R7. Tightest-hole pool — contradictory evidence, do only on observed pressure
+Foxhound (`47bd47b`): first-fit -> tightest-fit, 1.1-1.9 GB stranded on a 12 GB 4070
+SUPER. **But** SandBar `3313246` (same idea, from xmem `ce61ce3a`): "on the RTX 3080
+it changed nothing measurable (24.5 vs 23.9 fps, 0.5 GB free in blocks either way)".
+Ours first-fit (`pool.rs:243-256`). xmem PR #44 same family, no controlled A/B — skip
+unless `VICTORY_POOL_STATS` shows fragmentation; PR #109's bug is already fixed in our
+`shadow.rs:621-715`.
+
+### R8. BLAS refit sanitisation cache (a-shader-rt; minor, measured ceiling)
+`hwrt.rs:3638` `clamp_ib` and `:3662` `copy_vb` run at every build and refit;
+`validated_ibs` (`:3565-3570`) caches only the CPU max scan and only for updates;
+meshlet IB (`:3511`) and quant24 VB are already cached. Run 173821: 305,350 refits
+vs 16,137 builds, BLAS prep 75,283 ms cumulative; sampled 40 ms prep per 5 s wall
+(~1.2 ms/frame at 150 ms, 5-10 ms in the 0.6-1.2 s heavy scene; 1.5% + 0.07% wall
+over the 5,010 s log, ~9 ms of a 594 ms frame — a-shader-rt). vkd3d-proton 3.2.0's
+RTAS batching (`command.c:21562-21582`) cannot reduce this: the cost is recorded
+before the D3D12 build call, and our wave batching (`hwrt.rs:2784-2797`) already lets
+vkd3d emit one `vkCmdBuildAccelerationStructuresKHR` per wave;
+`VKD3D_CONFIG=extra_rtas_sync` only adds flushes (a-revictory). Risk: stale cache
+if the title rewrites the source buffer in place — key on the shadow buffer's
+revision. Test: count `sanitize()` calls/frame, then A/B skip-if-source-unchanged.
+
+### R9. CUDA recompilation (a-leila research) — no-go as a project
+Full hot-dispatch-to-CUDA is not a performance project on this stack. Both paths end
+in NVIDIA SASS on the same SMs; the driver/compiler delta is single-digit to ~20%,
+not 2x. The production-proven route is `VK_NVX_binary_import` through vkd3d-proton
+(its D3D12 extension already implements it: `device_vkd3d_ext.c:174-260` cubin
+creation, `command_list_vkd3d_ext.c:73-118` launch, `:286-390` CUDA surface/texture
+handles, gated at `device.c:2339`; commit `55a2e43`). Limits: images only — buffers
+and the title's raw 40-bit VAs are not exposed, and formatted surface writes need
+inline PTX; d9978 is 8,245 ops and touches textures, so any buffer/VA read needs a
+VA-translation layer that does not exist. A separate CUDA context is worse:
+vkd3d-proton exports no fd/dma-buf and `D3D12_HEAP_FLAG_SHARED` is native-Win32-only
+(`resource.c:4465-4490`). RT cores are unreachable without OptiX, and d9978 has no
+ray-query intrinsics. Effort: 1-3 day stub-cubin spike, 2-4 weeks hand-port for a
+ceiling, 2-6 months for an automated GFX10->CUDA backend. **Go only if** GPU
+timestamps prove d9978 >=300 ms GPU-busy, launch/occupancy is known (backlog #1),
+R1a/R1b/R1c are measured and it is still >300 ms, the pass binds images only, and a
+stub cubin imports here. Prior art: ZLUDA (vosen), Slang CUDA/PTX target, NVX
+refpages, `VK_NVX_binary_import-example`, CUDA graphics interop doc, OptiX 9 guide.
+
+### R10. Streaming/faults (NVIctory survey)
+- **Fault drain + prefetch (verified plan, a-mem)**. Ours drains once a frame at 128
+  pages, no prefetch (`memory.rs:112`, `take_faults` :942-1001, call :1261-1264);
+  NVIctory (clone `5a4f6d3`) drains per command list at 2,048 pages/frame
+  (`memory.rs:52`, per-list hook :683-685) and pre-maps the block around each fault.
+  **Premise correction: its code maps `page & !1 .. +2`, a 128 KiB / 2-page block,
+  not the 256 KiB its comment (:485) and this roadmap claimed; a 4-page block would
+  be `page & !3 .. +4` (262,144 B). Replicate the code (2), not the comment.**
+  Arithmetic: PAGE 64 KiB; 128 pages = 8 MiB, 2,048 = 128 MiB; the 1,024 MiB cap
+  (`fault_limit` :118-132) fills in 8 fast frames. Port `VICTORY_RT_FAULT_FAST`
+  (=1 only, off): `FAULTS_FAST=2048`, `FAULT_SPAN=2`, `fast_switch`/`fault_fast`
+  (OnceLock), `fault_block`, `fault_budget`; `Memory.faults_made` :211;
+  `ready()` :1260-1269 resets it on frame change and, after the diagnostics block,
+  `if fault_fast() && list.first_use(FAULT_DRAIN) { m.take_faults(); }` with
+  `FAULT_DRAIN = usize::MAX - 0x6e` (free: READ 0x6d at :1285, picked 0x7a, draw
+  0x77-0x79; `HostList::first_use` host.rs:12937-12939, cleared on reset
+  :11475-11570); rewrite `take_faults` to early-return at the fast budget,
+  sort+dedup, map `fault_block..+FAULT_SPAN` only while under budget/held limit and
+  not copied, `faults_made += 1`, and keep the existing `bring` for every held page
+  (off path identical, including pages past the budget). No submit-path change: the
+  drain is at record time under the memory mutex; pages reach the card through the
+  existing bring_up/refresh (`memory.rs:1043-1051`, :1340/:1407).
+  Tests/sabotage: extend `fault_budget_and_switch_have_sane_defaults` (:1782-1790)
+  with the strict parsing/budget/128 MiB asserts (sabotage `is_some_and` ->
+  `is_none_or`, 2048 -> 128); new `a_fault_makes_its_aligned_block_ready` (span 1 /
+  unaligned mask / span 4 each red); `fault_notes_are_deduped`; marker-collision
+  assert (0x6e -> 0x6d red). The per-list placement has no bare-runner test
+  (`HostList` needs a device) — rig falsifier only, do not fake it. Falsifier (two
+  60 s captures, muted, off vs on): grep `title memory by address:`
+  (`memory.rs:1072-1078`), the `no copy` warn (:992-998) and `ms in ready`; on the
+  cut, held pages jump by up to 2,048 and stand-in latency falls from ~16-20 frames
+  to ~1, black RTGI walls gone; unchanged counters or pictures -> drop. No scene
+  gate needed (no faults early-returns :956-958); keep default off until both
+  captures pass, then add to `play.rs` SETTINGS. Never combine FAST with
+  `VICTORY_RT_FAULT_KEEP=0` (`FAULTS_ALL=2048` is consumed in one fast frame).
+- **DirectStorage BCPack cap — histogram first, cap only if it binds (verified
+  hunks, a-mem).** The 1,998 ms was a `0.0 MB` plain geometry read with
+  synchronous archive opens (`flags = 0`), not BCPack (`RENDER_JOURNAL.md:195`);
+  p50 911.8 -> 412.8 ms / card_wait -46% / "0 >250 ms" are iteration #14's
+  four-cause bundle (`:193-209`), no cap-only measurement exists. Ours already
+  has the 128 MiB staging floor (`crates/victory-hle/src/modules/dstorage.rs:
+  356-365`) and an overlapped reader (`:635-702`; default IO `Handles`, one
+  handle per worker, `:470/:478-489`), so only the cap and its histogram are
+  missing; the heap-pacing causes do not exist here (`heap_worker.rs`/
+  `MAX_LISTS_PER_SUBMIT`/`take_ready` absent), so a cap A/B here is
+  single-variable and its only defensible metric is the slow-request histogram
+  (not p50/card_wait).
+  **H1 histogram — IMPLEMENTED (a-mem, 2026-12-02), +77 lines in
+  `dstorage.rs`, diagnostics only:** `Slow { slowest: (u64, u32, u64), counts:
+  [u64; 4] }` and pure `slow_arms(ms, bcpack)` at `:958-990` (index = plain
+  >=250 ms, plain >=1 s, BCPack >=250 ms, BCPack >=1 s); folded into the open
+  stats after the `bcpack` stat; a separate 5 s `tracing::info!` line after the
+  existing debug summary with `std::mem::take` reset; tests at `:4206-4217`
+  (249/250/999/1000 boundaries, fold + slowest). xwin check on the
+  pre-refinement revision: `Finished dev profile`, EXIT=0 (log
+  /tmp/dstorage-xwin-check.log); the final revision's rerun and the Wine tests
+  were blocked by another lane's transient `E0583` (now resolved) — a-mem is
+  rerunning. Sabotage (`ms >= 250` -> `ms > 250`) queued. The late refinement
+  also split the 5 s line out separately.
+  **H2 cap (only after the capture binds):** fields `bcpack_in_flight`/
+  `bcpack_limit` beside H1; set the limit from the real spawned count after
+  `:1090` via `bcpack_cap(started)` next to `staging_next` `:375`
+  (`VICTORY_DSTORAGE_BCPACK_CAP`: unset/`0`/malformed -> off, `half` ->
+  `(workers/2).max(2)`, `<n>` -> n, read once; log both). In `start`
+  `:1515-1521` drop the `busy` closure, filter lane/class by `self.open(id)`,
+  and set `starved = true` when lanes remain but the cap blocks them (the work
+  loop `:1412-1452` already notify_all on finish; cap waits not in `refused`);
+  `open()` after `:1566` = `in_flight < limit` or the head is not BCPACK;
+  `fitting` `:1569-1576` adds `&& open(id)`; increment after `:1539`,
+  saturating decrement after `:1594`. Arithmetic (python3): `max(2, w//2)`
+  leaves half the pool free for w>=4; w<=2 never binds, w=3 leaves 1 < half. At
+  cap=6/12 a decode-bound burst can take up to 2x as long. Tests: `lanes()`
+  helper `:3986` gains the four fields;
+  `a_full_bcpack_cap_holds_a_bcpack_head_but_not_a_plain_one` (cap 2, two in
+  flight, BCPack head waits while a plain lane starts; sabotage deleting the
+  `open` filters -> `job.lane == 1` red) and an off-path 100x accounting test
+  (increment/decrement sabotage). Falsifier: two muted 60 s captures, cap unset
+  vs `half`, `VICTORY_LOG=debug`; bind only if `bcpack_workers` reaches
+  workers/2 while plain >250 ms is non-zero; keep only if worst/plain counts
+  fall, `bcpack_mb` stays within noise, world_frames/p50 do not regress;
+  unchanged -> drop the cap, keep H1. Free experiment first:
+  `VICTORY_DSTORAGE_IO=overlapped` vs `Handles` (targets the actual 1,998 ms
+  cause).
+- Staging pool 512 MiB / 16 MiB entries (`texture.rs:89`) halved page faults on WDDM
+  but the iteration is confounded and WDDM-specific — low confidence under Proton.
+- **Reject `VICTORY_FRAME_CLOCK`**: dilates title time below 30 fps and inflated
+  NVIctory's cutscene fps +69-98% by slowing the game, not rendering — it corrupts
+  timing. Their queue ordering is moot: `make.rs:265-276` already skips
+  `CS_RaytracingResolve` under hardware RT.
+
+### R11. Wine stack lever — wineserver memory-view tree (measured in our notes)
+Stock Wine's server finds a memory view by walking a list of all of the process's
+views on every map and unmap (Wine bug 60868, fixed upstream `3217449b1f`, not in
+Proton Experimental 11.0-20261112); the title keeps tens of thousands. A server
+built from Proton's own Wine commit with BrayanOfficiel/VIctory-linux's
+`wineserver-view-tree.patch` (2 runs each, same save, chase cutscene): **19.1 and
+19.3 fps against 13.7 and 15.3**, preparing 30 ms a frame against 54-88, no frame
+under 8 fps against 5 and 12 lines (`docs/linux-proton.md:305-313`). A Wine build,
+not a game or layer patch. Expected +30-40% on the cutscene — the largest measured
+stack lever after R0a/R1a.
+
+Verified end to end, no game run (a-sync, 2026-12-02):
+- **Runner correction (a-sync)**: the recipe was first verified against
+  Experimental `experimental-11.0-20261112` (wine pin `5b557605`, 2026-11-11), but
+  that is **not what runs**: the Dec 1 session used the `Proton-CachyOS-vkd3dm`
+  overlay (stock Latest's proton script/version + vkd3d-proton 3.2.0 debug DLLs),
+  prefix `victory-prefix-cachyos`, `config_info` `CachyOS-11.0-100` — wine pin
+  `cd14106e` (cachyos-11.0-20261015-slr, buildid 1792530497). Faugus's stored
+  default is still `Proton-CachyOS Latest` (`config.json:9`); the per-run dropdown
+  was the overlay.
+- Fix absence: the fix `3217449b1f` (2026-11-25, "server: Store per-process memory
+  views in an rbtree", `mapping.c` +59/-45) is not an ancestor of any Proton pin:
+  `5b557605` (merge base `db11d0fe` "Release 11.0"), CachyOS `cd14106e`, nor the
+  newest Experimental `experimental-11.0-20261123b` (wine `4c5e47d4`, 11-23). The
+  fix lives on Wine master; Valve's 11.0 branch does not carry it, so no Proton tag
+  or rebase gets it. It goes obsolete when Valve syncs past it.
+- Patch: `scripts/wineserver-view-tree.patch` (BrayanOfficiel/VIctory-linux,
+  GPL-3.0, pushed 2026-12-01; Wine part LGPL-2.1+; credits ajsem1337 and
+  Marvisak/VIctory issue #340). Touches only
+  `server/{file.h,mapping.c,process.c,process.h}`; keeps the per-process list and
+  adds a base-address rbtree beside it (upstream keeps the list only for image
+  mappings). Against Experimental `5b557605` its pre-image blobs match
+  byte-for-byte. Against CachyOS `cd14106e` they do **not** (`mapping.c c3d13e57`
+  vs `b9b1b630`, `process.c 20718ec0` vs `287718ad`, `process.h 2244f4d4` vs
+  `5d157d6`; only `file.h d5166815` matches), yet `git apply --check` exits 0 and
+  the hunks land. If it disappears, rebase `3217449b1f` onto the pin.
+- Option (a) — **built at the CachyOS pin (a-sync, 2026-12-02)**: source is
+  CachyOS/wine-cachyos at exactly Wine tag `cachyos-11.0-20261015-proton`
+  (`cd14106e`, 2026-10-20); the patch applies with no fuzz (offsets: `mapping.c`
+  hunk #7 at 1800 +1, `process.c` +3, `process.h` +1; +52/-15 across 4 files).
+  Server-only build: 23 s on 16 cores, `build/server/wineserver` 918,856 B,
+  sha256 `cb6c16f2…`; `init_process_views`/`add_process_view`/`compare_view_base`/
+  `find_mapped_view` all resolve. Option (b) remains: both A/B arms under
+  Experimental, where the pre-images match byte-for-byte. Never mix arms across
+  runners.
+- Rebuild: `scripts/proton-viewtree.sh`; measured 36 s at the Experimental pin
+  including the shallow fetch; **wineserver only** (no request/reply change).
+  Regenerating the protocol headers (`tools/make_requests`) is mandatory — the
+  committed headers are stale — and matches Proton's own build, so client/server
+  ABI agree by construction. At `cd14106e` the committed
+  `include/wine/server_protocol.h` says 932, but `make_requests` regenerates
+  **933** (26/19 lines); Proton-CachyOS's own build regenerates too
+  (`make/rules-wine-requests.mk`), so its client is 933. The Experimental pin is
+  **931** — CachyOS adds `get_thread_layout`/`set_thread_layout` before
+  `set_thread_desktop` (shifting every later request ID) and `create_thread`
+  carries `int is_system`; Valve's newer pin has `SERVER_CTX_VECTOR_REGISTERS`/
+  arm64 instead — so the 5b557605-pin build must never be paired with
+  Proton-CachyOS. The mismatch is loud, not silent (`server.c:1703` version
+  check). Copies the Proton folder by hard links and replaces only
+  `files/bin/wineserver`.
+- Script retarget (verified on `/home/sanjxz/vic-research/victory-linux/scripts/
+  proton-viewtree.sh`, 124 lines; our tree does not carry it — copy it in when
+  landing; apply hunks bottom-up): H1 doc comments (2-19) name the vkd3dm
+  provenance (Proton 1792530497 `cachyos-11.0-20261015-slr`, CachyOS/wine-cachyos
+  `cachyos-11.0-20261015-proton` = `cd14106e4fc0f96006005b07985e49cc1517e9c0`).
+  H2 STOCK discovery (30-42): exact
+  `compatibilitytools.d/Proton-CachyOS-vkd3dm` paths first (XDG, ~/.steam, ~/.var
+  Flatpak), then `Proton-CachyOS*vkd3dm*` and `Proton-CachyOS*` fallbacks that
+  skip the duplicate by a `realpath -m` compare with `$OUT`; error text
+  "Proton-CachyOS not found"; warn when the chosen folder is not `*vkd3dm*`
+  (same version string, 3.1.0 DLLs otherwise). H3 version parse (44-50):
+  `version=$(awk '{print $2}' "$STOCK/version")`; case on
+  `cachyos-11.0-20261015-slr` -> `CachyOS/wine-cachyos` + `cd14106e4fc0…`; any
+  other build is refused ("pin its Wine commit"), never guessed — this stops the
+  nightly being built silently. H4 cache name (52) `wine-cachyos-$commit` (keep
+  the 933-protocol tree out of the Valve `wine-<commit>` names). H5 fetch (57)
+  `git -C "$src" fetch -q --depth 1 "$wine_repo" "$commit"`. H6 message (124)
+  uses `$version` (`$tag` is gone). Build steps and the 24 `--without` flags
+  (59-81) are unchanged; duplicate/MARK/runtime-check logic (84-123) unchanged;
+  run with `PREFIX=~/Games/victory-prefix-cachyos`. Do not touch lines 97-101:
+  `rm -f "${OUT:?}/files/bin/wineserver"` before the copy is load-bearing — the
+  stock wineserver inode is shared by both Latest and vkd3dm (nlink 2), so a
+  plain `cp` would rewrite the shared inode and corrupt both runners.
+- Risks: a Steam update replaces stock Proton but not the patched duplicate — rerun
+  the script; a stale server keeps serving the old binary until `wineserver -k`;
+  the patch assumes views never overlap. GE-Proton cannot shortcut it: tag
+  `GE-Proton11-15` (`c646a792`) pins wine `0be231de` (2026-11-28) and the fix is
+  not an ancestor of it; its source has no view-tree code (`struct list views`
+  still in `server/process.h`) — mandy's "GE-Proton carries it" claim is false,
+  for the same 11.0-branch reason.
+- **Arm prepared (a-sync, 2026-12-02; nothing run, no wineserver touched, nothing
+  written to `compatibilitytools.d`).** The valid patched server is
+  `/home/sanjxz/vic-research/wine-cachyos-pin/build/server/wineserver` — 918,856 B,
+  sha256 `cb6c16f2…`, symbols `init_process_views` 0x3a650 / `compare_view_base`
+  0x37cc0 / `find_mapped_view` 0x3a670 / `add_process_view` 0x39760, protocol 933,
+  matching the vkd3dm runner's client. The lookalike at
+  `wine-viewtree/build/server/wineserver` (914,384 B, sha `b75ed3f2…`, 0x3a550/
+  0x37bc0/0x3a570/0x39660) is the Experimental pin `5b557605`, protocol 931 —
+  pairing it with this runner aborts `wine client error: version mismatch 931/933`
+  (`dlls/ntdll/unix/server.c:1703-1709`); leave it untouched. Duplicate at
+  `~/.local/share/victory/proton-viewtree`: `cp -al` 9,511 entries on fs 66308;
+  OUT wineserver ino 2580053 nlink 1 918,856 B sha `cb6c16f2…`, `cmp` == source;
+  DLLs still STOCK inodes 1868125/1868129 nlink 2 sha `0c683ced…`/`41391257…`;
+  STOCK wineserver ino 3158820 nlink 2 967,352 B sha `01102088…`, STOCK mtimes
+  unchanged; tree manifests identical apart from the replaced server and the
+  `.victory-viewtree` marker (9,511/9,512 entries, sha `6b49a065…` both). Every
+  OUT file except the server is STOCK's inode — never edit in place; `rm` then
+  copy.
+- A/B runbook (a-sync, this machine; nothing installed): duplicate the runner with
+  `cp -al "$STOCK" "$DUP"`, replace only `files/bin/wineserver` with the 918,856 B
+  build (sha256 `cb6c16f2…`) and write a `.victory-viewtree` marker; `STOCK` =
+  `~/.local/share/Steam/compatibilitytools.d/Proton-CachyOS-vkd3dm` (the pinned
+  baseline runner), OUT default `~/.local/share/victory/proton-viewtree` (outside
+  `compatibilitytools.d`, so discovery can never mistake it for STOCK). Hard-link
+  identity evidence: same filesystem (`stat -c %d` = 66308); the vkd3dm DLLs are
+  inodes 1868125/1868129, nlink 1 -> 2 after `cp -al`, sha256
+  `0c683ced…`/`41391257…`; the stock wineserver inode 3158820 is shared by BOTH
+  Latest and vkd3dm (nlink 2), hence the `rm` above. If hard links fail, `cp -a`
+  and compare sha256 instead. Pre-flight each arm: `pgrep -a wineserver`, kill
+  every other prefix's server; `stat -c '%i %h %s'` the arms' DLLs and
+  wineservers; symbol discriminator: stock `nm` has `add_process_view` 0x3c9c0
+  and `find_mapped_view` 0x3e2c0 only (`init_process_views|compare_view_base`
+  count 0), patched count 2 (0x3a650/0x37cc0). Start the arm's client once
+  (`WINEDEBUG=-all wine cmd /c exit`), check
+  `readlink /proc/<pid>/exe` names the arm's binary, then `wineserver -k`.
+  Launch by explicit `PROTONPATH` (not Faugus's dropdown) with the baseline env
+  copied from the Proton log: `PROTONPATH="$ARM"
+  WINEPREFIX=~/Games/victory-prefix-cachyos/pfx GAMEID=0 PROTON_LOG=1
+  VKD3D_CONFIG=descriptor_heap VKD3D_DEBUG=warn PROTON_ENABLE_NVAPI=1
+  PROTON_ENABLE_WAYLAND=1 WINEFSYNC=1 WINE_USE_EGL=1 ... umu-run
+  ~/vic-runs-keep/victory-p23.exe play` (Series X default; `play` picks the title
+  beside the exe; same prefix both arms, no wineboot/registry edits).
+  `PROTON_LOG` writes the same `~/steam-0-cachyos-...-slr.log` for every arm —
+  rename it between arms and check line 2 `Proton: 1792530497
+  cachyos-11.0-20261015-slr` plus the `PROTONPATH:`/`WINEPREFIX:`/`WINEDLLPATH:`
+  lines. `config_info` is rewritten on every arm switch: snapshot
+  `config_info.baseline-vkd3dm` first, and require line 3 == `"$ARM/files/lib/"`
+  for each arm. While running, verify the server's readlink and the game env
+  (`WINEDLLPATH` must name the arm); `pgrep -f 'victory-p2[3]'` avoids matching
+  its own command line. The script's built-in check (104-123) takes the first
+  wineserver, so run it with `PREFIX=~/Games/victory-prefix-cachyos` after
+  killing other prefixes' servers. Mute every game sink input as it appears
+  (`pactl set-sink-input-mute`), close via the game window (never kill), wait for
+  the server to exit. Order stock, patched, stock, patched, same save and cutscene
+  span; copy each `.../AppData/Local/victory/logs/victory-nvidia-play-<UTC>.log`
+  immediately. Greps: `[0-9.]+ preparing`, `frame times:` (median/p95/p99),
+  `preparing per frame`; cutscene-window medians from the UTC timestamps. The
+  reference 19.1/19.3 vs 13.7/15.3 fps and 30 vs 54-88 ms were an RX 6950 XT under
+  Experimental — direction only. Falsifier: patched preparing median stays in the
+  stock band and fps does not rise across both pairs -> R11 dead. Record readlink,
+  T0/TC, log first line, `adapter=`, and runner. Runner marker is IMPLEMENTED
+  (a-sync): `victory_loader::log_runner()` at
+  `crates/victory-loader/src/lib.rs:107`; `RUNNER_VARS` is 12 names at `:86-99`
+  (PROTONPATH, WINEDLLPATH, 9 `STEAM_COMPAT_*`, GAMEID — never the wider
+  environment, which can hold secrets); pure `runner_line()` at `:128` (quoted
+  values, `<unset>`, `config_info` first 3 lines via `config_info_dir()` at
+  `:117`, reading `$WINEPREFIX` then `$STEAM_COMPAT_DATA_PATH`); called in
+  `apps/victory/src/run.rs:359-361` immediately after `Config::load` at `:358`.
+  4 host tests at `lib.rs:160-215`; sabotage dropping GAMEID turns 2 red;
+  `cargo xwin check -p victory` EXIT=0. Caveat: the host `victory-loader`
+  suite has one pre-existing failure,
+  `prepare::tests::title_patches_check_before_they_write` (reads current_exe
+  as ELF — host-inapplicable), not from this change.
+  `PROTON_LOG=1`/`VKD3D_DEBUG=info` remain the external fallbacks. Partner
+  `scripts/proton-run.sh` still defaults to Experimental (:25-30, retarget the
+  same way), its `PREFIX` default is `~/.local/share/victory/proton`, and it
+  exports `WINEDEBUG=-all` plus RADV flags the baseline env lacked — use the
+  umu-run line for a baseline-comparable A/B. The earlier `no_descriptor_heap`
+  A/B (`docs/linux-proton.md:298-303`) was run on an unidentified runner; under
+  stock CachyOS 3.1 the flag does not exist — label the runner before quoting it.
+
+### R12. Wine-specific zero-code switches (a-mem, survivors survey)
+A/B runbook (a-sync, verified against p23; 12 runs, ABBA, one decision rule):
+- Premise corrections: `VICTORY_INDIRECT_WIDE=force` is a no-op here — `wide_card()`
+  already admits NVIDIA (`indirect.rs:314-316`, `matches!(vendor, 0x1002 | 0x10de)`,
+  commit `ba0cbb7c`, in p23), so the informative A/B is unset (2^20) vs `=0`
+  (65,535). `VICTORY_AB` cannot be used with `victory-p23.exe`: it is a plain
+  release build and `mod ab` is gated
+  `#[cfg(all(windows, any(feature = "diagnostics", feature = "ab")))]` (`lib.rs:211`);
+  all three switches are read once per process -> separate runs. Pass switches with
+  `--set NAME=VALUE`, never as outer env: `play::prepare` strips every inherited
+  `VICTORY_*` not in `KEPT` (`play.rs:1368-1377`, allowlist :173-195), and `--set`
+  merges at :571-577, written to the env at :1376-1378. The log's first line is the
+  arm marker: `# console=... build=release switches: ...` (`play.rs:1364`); every
+  arm must show its switch there (or omit it).
+- Common setup: `/home/sanjxz/vic-runs-keep/victory-p23.exe` (16,690,176 B,
+  2026-12-01 07:04:30 +0300), Proton-CachyOS-vkd3dm, `umu-run`,
+  `WINEPREFIX=/home/sanjxz/Games/victory-prefix-cachyos`, `GAMEID=0`,
+  `VKD3D_DISABLE_EXTENSIONS=VK_NV_raw_access_chains`; same save/route/settings as
+  the 15:25 shot, add only `--set VICTORY_TIMER_LOG=1` plus the arm switch; mute
+  every sink input as it appears. Keep `VICTORY_SWEEP_AHEAD`/`VICTORY_LATE_WAIT_LISTS`
+  unset (defaults on / 256, `host.rs:4946`, :5278); never `SWEEP_AHEAD=0` (589 ms
+  settles, `host.rs:4929-4948`). Outcome window: the 86 s after the intro cinematic
+  + 60 s steady play.
+- **`VICTORY_WAIT_RESIDENT=0`** (on unless "0", `host.rs:261-283`; `mapped()` early
+  return :372-375, `resident()` :627-631). ON lines `host.rs:444` (n==1 and every
+  200) and `:645` (every 1000). 15:25 log: MAPPED 10,600 times (310 coalesced),
+  8,840.6 ms, longest 107.5 ms; RESIDENT 11,000, 14.6 ms, 0.1 ms. Fork: 30,800
+  waits, 11 s, 43 ms max, fps unchanged. Binding: OFF arms must show zero matches of
+  both strings and no device loss (the wait exists because of the n08/n11 losses);
+  any wait line in OFF = not bound, abort that arm. Expected: OFF removes ~8.8 s of
+  cumulative wait; adopt only if both OFF runs show zero waits, no device loss, no
+  artifact.
+- **`VICTORY_GUARD_HOT=20`** (ours off unless given, `watch.rs:2933-2955`, doc
+  :2921-2932; `VICTORY_GUARD_REST` 3000 us stays, :2895). No p23 log line names it;
+  binding = header + source. Outcome: `frame.rs:443` `frame pacing:` with
+  `bands=[...]` (over 70 ms = bands[6]) under `VICTORY_TIMER_LOG=1`
+  (`frame.rs:358-362`; baseline logs have none). Fork 331 -> 286 frames over 70 ms
+  (-14%) at equal steady fps; 50 ms cut as much but cost 1.4 fps. Falsifier: no
+  bands[6] reduction at equal fps; two runs/arm may not resolve 14% (the fork's
+  50 ms arm spanned 272-315) -> third pair if the spread overlaps. Diagnostics
+  cross-check only (17.0 vs 23.5 fps under Wine): `host.rs:13527-13540`.
+- **`VICTORY_INDIRECT_WIDE`** (=0 vs unset; `force` = unset here): `widest()`
+  `indirect.rs:287-292`, `wide_card()` :314-316, shader `#define WIDEST` :329. No
+  log line; binding = header + compiled define. At 1440p the first tile list is
+  67,440 -> cut to 65,535, last 1,905 lowest tiles stale (comment :271-278); at 4K
+  DLAA 259,200 -> 131,070 run. Falsifier: no stale light/streaks in `=0` (then the
+  vendor gate is not reaching DXGI). `=0` is the conservative arm; wide is already
+  the p23 default in every Dec shot with no device-loss line; keep wide on NVIDIA.
+- Schedule (12 runs, ABBA, blocks adjacent so drift cancels): 1-4 W-on/off/off/on;
+  5-8 G-off/20/20/off; 9-12 I-unset/=0/=0/unset. No two switches share a run.
+  Decision rule: adopt an arm only if (a) both runs of the arm pass its binding check
+  and both controls fail it, (b) its primary metric beats the control in both pairs,
+  (c) no device loss/crash/artifact. Otherwise keep today's default. Analysis:
+  `python3 -I /home/sanjxz/vic-research/victory-linux-agent/linux/tools/prologue-stutter.py <logs>`
+  prints frames over 70 ms + steady fps (its copies/textures means read 0.0 on p23).
+- **Release vs diag under Wine**: the diag build calls `GetThreadTimes` per
+  submission (`copystat.rs:1529-1533`), a wineserver round trip; Slaktarn measured
+  17.0 vs 23.5 fps under Wine. The 150/206/594 ms baseline is release (all shot
+  logs are `victory-p23.exe`), so this applies only to any future diag bench.
+- **Batch-buffer residency** (Slaktarn `VICTORY_BATCH_BUFFERS=1`, its
+  `host/stock.rs:2,55-62`): 26,000 waits -> 10,300 in two minutes; moot if the
+  residency-wait A/B lands. Our tree lacks the switch.
+- **Whiplash defaults to compare**: `VICTORY_TEXTURE_STAGE_MS` 16 vs our 24
+  (`play.rs:94` vs ours `:90`); `VICTORY_LEVELS_ON_DEMAND` 1 vs our 0 (`:97` vs
+  `:92`); one-env A/Bs, small.
+
+### R13. vkd3d-proton stack upgrade (a-revictory audit, 2026-12-02)
+Baseline runner pinned (a-sync): `Proton-CachyOS-vkd3dm`, i.e. the CachyOS base
+with vkd3d-proton **3.2.0 debug** DLLs — not stock CachyOS Latest (3.1.0,
+`0bb64c5`) and not Experimental. Installed Experimental's vkd3d is `2576c0b4`
+(3.2.0; dxil-spirv `114e664e`, 2026-11-11). The docs' `20261123b` label is
+stale. Upgrades apply to whichever PROTONPATH actually launches; what the 3.2
+build lacks, ranked (item 1 is moot for the pinned runner — its 11-30 debug DLL
+already carries dxil-spirv PR #371; it only applies to stock 3.1.0):
+1. **dxil-spirv PR #371 is missing** (`53aac418` 11-23 plus the non-recursive CFG
+   commits `3d98ce0b`/`e6cff0bb`/`e74ef38c`/`3007d9a8`): `114e664e` predates it —
+   this is the 7-shader stack overflow in `docs/linux-proton.md:258-317`. Present in
+   the `Proton-CachyOS-vkd3dm` debug DLL (replaced 11-30), in master `71cae091b` /
+   nightly 20261129 (dxil `b540c8a`, all ~1930 pipelines validated) and `55a2e43`
+   (12-01, dxil `93ab44c`).
+2. vkd3d `71cae09` 11-25 removes the legacy structurizer; `e4769fdd` changes
+   dynamically indexed CBV declarations; `125b127` stops accepting
+   RESOURCE_STATE_COMMON as a trivial transition. These are the only upstream
+   changes that alter generated SPIR-V for a compute shader — the only upstream path
+   that could touch d9978; unproven, needs one A/B.
+3. Memory placement: `bf49be0` + `74605aa` (buffer usage by heap type, full usage
+   flags for memory types) are the only post-build commits near the 310.9 MB relay
+   fetch, but our layer creates and copies those buffers — expected ~0; test with
+   `55a2e43` and compare fetch MB/waits.
+4. `4ec2b0d` + `7a7565c` (PSO invalidation, viewport/scissor emission) cut rebuild
+   hitches only; `5b1089c` and the RayQuery/RTAS-mapping commits (`166ff4e`,
+   `ffcf8ed`, `5632b0a`, `30b0eb9`) touch paths this title does not use.
+A/B recipe: drop the nightly `d3d12.dll`/`d3d12core.dll` beside `victory.exe` with
+Proton's `d3d12=n`; same save/shot; grep the seven pipeline names and the cardmeter
+d9978/dd24 lines. Descriptor heap needs no upgrade (the default-on flip `de580e75`
+is already in `2576c0b4`); keep `VKD3D_CONFIG=no_descriptor_heap` for Xid 31.
+
+### R14. SandBar 0.2.0 upstream-sync items missing from our tree (a-xmem audit)
+69 commits, `3b4468d^1..3b4468d^2`. Ranked:
+1. **`d3f93a2` legacy_mul smart forms — the R1a-adjacent lever, missing on the path
+   we run**: `legacy_mul` takes the smart form (plain product where `a==b`; product
+   `+0` for finite constant `|k|>1`; cmp+or+select only otherwise) only under
+   `host_rdna() & LEGACY` (`emit/lower.rs:4547-4577`); on NVIDIA `host_rdna()==0`
+   (`:1029-1035`), so all 529 d9978 `legacy_mul` ops take the generic 4-op form.
+   Port plan (a-xmem, verified at our lines): a once-per-process `OnceLock` switch in
+   `cost.rs` that is on only for exactly `"1"`; `LegacyMulForms = 4`, `ALL` 3 -> 7,
+   `SWITCHES` 2 -> 3, an `OFF_BY_DEFAULT` entry and `from_values` (cost.rs:21-52);
+   `enum LegacyForm { Tested, Plain, PlusZero }` + `legacy_mul_form`; the emit change
+   is 6 lines at `lower.rs:4572` (after `let zero = self.s.m.f32(0);`), keeping the
+   RDNA branch at `:4549` untouched — only `legacy_mul` changes, not minmax/med3.
+   `shader_cache.rs:67` KEYED 47 -> 48 (an unconditional entry churns the cache once).
+   Tests: bit-level cases incl. -0 (plain product must keep +0), `0.5 * smallest
+   denormal` (guards the multiply-underflow case), `k == 1.0`, square (`a==b`) cannot
+   discriminate plain/pluszero, fused-op check; cost-table coverage; a cache-key test
+   (unset vs "1"; do not assert unset == "0"). Sabotage: forcing the Tested form
+   everywhere must change DXIL; the plain form must be shorter than the generic 4-op
+   form; minmax/med3 tests stay green. Upstream ships it `VICTORY_LEGACY_MUL_FORMS=1`
+   off until pictures are compared. Run the zero-code
+   `VICTORY_HOST_RDNA=1 VICTORY_RDNA_FLOAT=15` probe first — it is the port's upper
+   bound; flat d9978 means stall-bound and this drops in priority.
+   Measured hit rate (a-leila, today's dumps): d9978 has 550 tested legacy products
+   — 56 squares (10.2%) + 33 finite |k|>1 (6.0%) = 89 transformed, net -128 of
+   8,218 ops (-1.56%); dd24 649 -> 56 (8.6%, -65/12,641); f22a 106 -> 10 (9.4%,
+   -10/12,275). The roadmap's older 529/547/84 counts do not match today's dumps.
+   Native cross-check: 546 `v_mul_legacy` + 4 `v_mad_legacy` = 550, same 56/33 site
+   for site; d9978's 4 `v_mad_legacy` all multiply an s_buffer value (not a
+   constant), so no extra hits. Dynamic: -1.56% static on a stall-bound dispatch
+   predicts 0-1% (0-4 ms), not hundreds — cardmeter decides. Exact patch
+   (a-leila): cost.rs gets `LegacyMulForms = 4`, ALL 3 -> 7, SWITCHES 2 -> 3,
+   `OFF_BY_DEFAULT = LegacyMulForms`, `from_environment` + `from_values`,
+   `enum LegacyForm {Tested, Plain, PlusZero}` and `legacy_mul_form(on, same,
+   constant)`; lower.rs inserts the match between `let zero = ...` (:4572) and
+   `let az` (:4573), using `float_k(a).or_else(float_k(b))` and returning `m`
+   (Plain) or `bin(c, Add, m, zero)` (PlusZero); the RDNA branch :4549 is
+   untouched. `f32(0)` here takes bits, so it is +0.0. KEYED 47 -> 48 after
+   `VICTORY_MED3_CLAMP` (:113) is required by the coverage test; the churn is
+   moot because `victory-gpu/build.rs:257-261` hashes all of victory-shader/src
+   into `VICTORY_TRANSLATOR`. Tests: `legacy_forms_only_where_exact`
+   (±1.0/±0.0/0.5/-0.5/inf/NaN/None -> Tested; 1.0000001/-255 -> PlusZero);
+   `legacy_mul_forms_are_exact` (256 exponents x sampled mantissas; PlusZero over
+   k in {1.0000001,1.5,2,2.5,4,10,255,2047,-1.442695,-2,-1442.695}; fused equal
+   except NaN payload; a 2^32 sweep `#[ignore]`); the `0.5 x -min_denormal` case
+   (+0 vs -0) that justifies excluding |k|<=1; k==1.0 staying Tested; a
+   `lower_valu` wiring test (Plain and PlusZero both drop a select — add a
+   test-only `adds` counter or accept the oracle); sabotage: ignore `on`, `>` ->
+   `>=`, drop `is_finite`, PlusZero -> Plain (only the counter/bit run catches
+   it), `OFF_BY_DEFAULT` -> 0, omit KEYED. Cheap T2 worth including: `max_min`
+   with `a == b` returns `r` after the `host_rdna` early return
+   (minmax.rs:31-33) — equal operands measured d9978 2/115, dd24 39/63, f22a
+   0/209; dd24 saves ~4 ops on 39 sites (~1.1%).
+2. **`0c1adfc` crash (our old shape, verified plan)** — three hunks in
+   `crates/victory-gpu/src/draw.rs`, all missing here:
+   (a) `:2653` declares `const PIXEL_SHADER_RESOURCE = 0x80` and `:2672` uses it;
+   delete it and call `ensure_state(list, colour as This, SHADER_RESOURCE)` — the
+   module const `:194` is `0x40 | 0x80` = 0xC0. 0x80 is pixel-only, and graphics
+   root tables are DATA_STATIC across all stages, so a later non-pixel bind sees an
+   uncovered state (debug-layer 538, failed `Close`).
+   (b) `:2805-2808` gates on `self.last_depth_state`, which is State's own memory,
+   not the list's tracked state: a dispatch/copy moves the list's depth state but
+   not the field, the next draw compares equal, and skips the barrier. Replace with
+   an unconditional `ensure_state` + field write — `transition` no-ops on equal
+   state (`host.rs:11716-11721`), one extra lock/hash per draw.
+   (c) the `TESTED_DEPTH.set` block at `:2886-2893` runs after `early_textures`
+   (`:2827`), so the early pass reads 0 (ordinary texture, not
+   DEPTH_READ|SHADER_RESOURCE); move the upstream body to just after
+   `let l = &list.list;` (`:2825`), including the compute reset
+   (`targets_synced=false`, `last_depth_state=0`) because a dispatch leaves
+   `targets_synced` true (`:2781-2785`). No switch. Tests: a bare unit test on a
+   `mirror_colour_state()` helper (`== 0xC0`, `!= 0x80`; sabotage -> 0x80), plus
+   an `#[ignore]` rig test (mirror scene, a compute dispatch between two draws,
+   `VICTORY_D3D12_DEBUG=1`; assert no 538 and no failed Close; revert any hunk ->
+   red). No bare-runner test can observe a list state gate — say so, do not fake
+   one.
+3. **`108884b` crash, one line — verified as a one-variable A/B (a-mem)**:
+   `VICTORY_UAV_FOLD` off again — with `=1` a host list failed to close
+   (0x80070057 / E_INVALIDARG) 3x in ~11 min on an RTX 5080; with only that switch
+   off, none in 47 min over five runs. The commit is one line (the `play` default
+   removed); ours defaults it on (`play.rs:147`; the single reader
+   `list.rs:1177-1180` takes only the exact `"1"`, used `:1220-1248`, off path
+   `:1230-1236`, fold `:1238-1239`; barriers go through `submit` ->
+   `barstat::rb` `:1284`/`:1394`). `=0` is the whole A/B (one reader, read once
+   per process; release build only — a diag build reads `state.wrote_since_wait`
+   on both paths `:1223`; keep `VICTORY_WAIT_SHARE`/`VICTORY_QUIET_WAITS`
+   fixed). Failure signature: `host.rs:11339-11343` -> `fail()` `:1512-1536`,
+   text "a host command list did not close ({e}): a command recorded into it was
+   invalid", `; device removed` `:1517`, `; debug layer` `:1521`, error `:1528`,
+   crash reporter/abort `:1532-1535`; item 2 ties the 538 to this. Runbook: the
+   launcher applies SETTINGS as process env (`scripts/play-foxhound.ps1:395`,
+   after the menu and `-More` merge `:262-268`/`:274-296`; header `:400`). U1
+   (fold on): `-Exe <exe> -Res 1440 -Dlss dlaa -Fps 1000 -NoMenu -More
+   @{VICTORY_UAV_FOLD='1'}`; U0 with `'0'`. U1 first until the first failed Close
+   or >=30 min (extend toward 60 min if clean, against the 47-min control); U0
+   the same completed play time; restart the same route/save on a normal exit.
+   Greps: `switches:.*VICTORY_UAV_FOLD=`, the failure text above, frame line
+   `host.rs:16828-16830`. Decision: any U1 failure -> keep the fold off (the
+   one-line change at `play.rs:147`); both clean -> no local reproduction, keep
+   the default and record the upstream report; U0 fails too -> not fold-specific,
+   go to items 2 and 4. No perf verdict from these runs — fold-off's cost was
+   never measured upstream.
+4. **`82151f8` close recovery (verified plan)**: ours `fail()`s at
+   `host.rs:11339-11343`; any auxiliary list (uploads `resource.rs:6366`, compose
+   `compose.rs:817`, thin `list/thin.rs:531-543`) can kill the run. Port upstream
+   `closed`/`close_empty_after_failure`: reset with the list's own allocator and
+   `None` PSO, then Close empty; refuse after 1000 recoveries or
+   `VICTORY_CLOSE_RECOVER=0`; add `test_close_fail()` beside `on_failure`
+   (`:1504-1507`) and the `VICTORY_TEST_CLOSE_FAIL` hook. The discarded submission
+   is one frame of that list (host-side effects in `:11296-11337` are not rolled
+   back — a returned texture missed its copy; glitch, not hang). Tracking needs no
+   rollback: `reset()` clears `states`/`deferred`/twins (`:11495-11500`, `:11573`).
+   Tests: a rig test that records a valid command, forces the failure, asserts
+   close returns and reset succeeds; a child-process test with `RECOVER=0` that
+   must abort. Sabotage: remove the empty close -> abort; return true without
+   Reset+Close -> second Close fails -> abort. Risk: masks real invalid-command
+   bugs — port 0c1adfc and `VICTORY_UAV_FOLD=0` (item 3) first; recovery is the
+   backstop.
+5. **`533eecf` sampled-slot marks — verified one-line A/B + port detail (a-mem)**:
+   ours turns them on in the launcher (`play.rs:138`); the code default is off
+   (`lower.rs:995-1005` reads only `"1"`, `sampled.rs:1`), so a plain
+   `victory run` leaves them off. Translation read site `lower.rs:998-1005`
+   (single `sampled_marks_on()`), marking gate `:8620`, body `:8695-8749`
+   (`WaveIsFirstLane` :8731-8734, root UAV `SLOT_SAMPLED` :8739, read/compare/
+   atomic OR :8742+); runtime `sampled.rs:72-77` (`marks()` None when off),
+   startup line `:97-100`, `on_present` `:212`, 5 s counter `:295-314`; cache
+   lists it (`shader_cache.rs:103`) but keys it only while on (`:173-179`, stale
+   guard `:447`). Upstream: 839 of a frame's 1,231 shaders carry the mark
+   (22,093 `atomicBinOp` + 20,679 `waveIsFirstLane`); RTX 3090 native 1440p, no
+   DLSS/RT: replay 62.8 -> 52.1 ms, steady 47.6 -> 40.4 and 42.3 -> 37.0, card
+   meter 52.2 -> 40.0; ~6.9 of 8.4 ms is pixel-stage (early depth 5.4, early
+   reject 2.3, waveIsFirstLane ~1.5); upload peak 10,466 -> 7,520-9,815. Our
+   tree lacks only the default flip and 533eecf's per-dx.op `calls` census
+   (`census.rs:41-45`). Hot path: #3 moves none of d9978/dd24/f22a; #5 can only
+   touch pixel-stage containers that sample a heap-picked texture (gate :8620) —
+   d9978 is compute, so at most the ~1.5 ms waveIsFirstLane share; dd24/f22a are
+   the plausible movers, and 839/1,231 is upstream's whole-frame census, not
+   per-container. Runbook (after item 3, the fold frozen at its verdict): M1
+   `-More @{VICTORY_SAMPLED_MARKS='1'}`, M0 `'0'`, M1/M0/M1/M0 on the same
+   route/save and warm-up, same stretches; warm each arm (M0 re-translates
+   affected shaders — the key includes the switch only while on); greps:
+   `switches:`, frame line, M1's startup "texture slots shaders sample are
+   marked" (`sampled.rs:97-100`) and 5 s counter, M0 neither. Falsifier/keep
+   rule: M0 within run-to-run spread -> keep marks on (the 839-shader claim does
+   not transfer); M0 picture differs at the same cuts -> reject M0; M0 wins with
+   an identical picture -> one-line port at `play.rs:138`. Upstream figures are
+   commit messages, not re-measured here.
+6. **`c9fdd42` RT memory — bound the decoded-meshlet-index cache (verified plan)**:
+   ours is unbounded — `hwrt.rs:1799` `decoded_ibs: RwLock<HashMap<(u64,u32,u32,bool),
+   Arc<DecodedIb>>>`, inserted `:2739`, removed only by VA range in
+   `title_memory_freed` `:4535-4538`; no size, age or eviction. The value is one
+   committed UPLOAD buffer of `R16_UINT` indices, `tris*6` B, charged by the 64 KiB
+   placement unit. Key `(ib_va&!3, icount, vertex_count, flip_winding)`; builds and
+   refits use it, rehydrates bypass it. Growth: at most `BUILDS_PER_FRAME=256` new
+   keys/frame = 16 MB/frame worst case; the #3706 run (14,763 builds/235 s,
+   `:1153-1155`) bounds a streamed-area walk at ~944 MB, so 256 MB can bind. Port
+   upstream's `MeshletCache<T>` (get/insert/forget; frame LRU, target 75% of the
+   limit, generation guard) at `:1741-1756`; field `:1799` ->
+   `MeshletCache<Arc<DecodedIb>>`, init `:2173`; miss path `:2686-2742` (decode
+   outside the lock, write-lock re-check, charge `width.next_multiple_of(65536)`);
+   `forget` outside the lock so `Arc` drops do not hold it; report line after
+   `:1899-1918`. Knob `VICTORY_MESHLET_CACHE_MB` default 256 (`0` = unbounded for
+   A/B), cache-neutral (internal GPU memory only). Eviction is live-safe:
+   `list.keep` clones the resource into `deferred().kept` (`host.rs:12925-12929`,
+   cleared at `:11495`) and `retire_resource` defers drops (`host.rs:1085-1098`).
+   Tests: upstream's two, plus an `Arc<u32>` live-read test and a
+   `meshlet_charge` 256->65536 / 70000->131072 test. Sabotage: limit `u64::MAX` ->
+   bound test red; drop `used_at < frame` -> hot-entry red; drop the generation
+   check -> freed-range red; `next_multiple_of(256)` -> charge red. Risk: cold-key
+   re-decodes only; output unchanged.
+7. **`9a1317f` visual — extend the skip to all non-exact forms (verified plan)**:
+   premise correction (a-foxhound) — the "already wide, not re-widened" gate
+   predates it and is already ours at `emit/mod.rs:830` (from 9bba2a20) and `:1063`
+   (a91133e0). `9a1317f` (2026-11-30, +23/-6, ancestor of sandbar HEAD `9de6e35`)
+   instead denies listed programs every non-exact form: folding, deep skips,
+   wave-wide branches, approximate local waves, the pair form and the final
+   LANE_MASK widen; if no exact form translates they are left untranslated. The
+   20 = 13 reflection programs (first group, our `d1486134`, glossy-surface colour
+   garbage) + 7 indirect-light screen probes (our `cb696070`); key is the first 16
+   hex of BLAKE3-256 of the container (`shader_cache.rs:377-379`), matched by
+   prefix (`analysis.rs:353`). The list is byte-identical in our
+   `lower/analysis.rs:329-336`; `wide_fallback_skipped()` `:341-356`, whose doc
+   `:338-340` still has the pre-9a1317f wording. Patch (DXIL-only, no new switch;
+   `VICTORY_WAVE_WIDE_FALLBACK_SKIP` already KEYED `shader_cache.rs:76`,
+   `VICTORY_WAVE_WIDE` `:68`): after `:1064` compute `skipped =
+   wide_fallback_skipped() && VICTORY_WAVE_WIDE != "1"`; break before `:1068`;
+   add `&& !skipped` at `:1163` (local waves), `:1192` (pair), `:1209` (fold),
+   `:1219` (last-resort fold) and the keyed guard at `:1237-1239`; update the doc.
+   Tests: `with_program` prefix cases (true for `068786c4b7e04851` and
+   `0f9382de73901605`, true for `068786c4`, false for d9978's
+   `d9978c76c746d809` and empty); sabotage by deleting a list entry and by
+   `starts_with` -> `==`; a ladder-polarity helper `!exact && skipped` pins that
+   exact forms are still tried. No fixture-free test drives the full ladder —
+   rig-only with `VICTORY_WAVE_WHY=1`, say so. No effect on d9978/dd24/f22a (not
+   in the 20; 7/7 containers translated with zero WAVE64-RETRY lines). Later
+   same-gate commits not included: `a7a7c36` PAIR_FIRST, `4ce2d70` EXACT64.
+8. **`1d15a44` visual — revert #2357's integer folds (verified plan, a-foxhound)**:
+   `1d15a44` (11-30, "hair scrambled since v2026.11.30.01") reverts merge
+   `467a002d` = our own `467a002d`/`482dce1a` (PR #2357), so the code is exactly
+   ours, `is_complement` included. Bisect names the `(x >> s) & m -> x >> s` rule
+   (fold pass off, `VICTORY_SHADER_OPT=445`, restores hair), but the revert
+   removes the whole set. Hunks in `crates/victory-shader/src/emit/bitcode/opt.rs`:
+   delete `is_complement` :858-881; `Bin::And` :1073-1087 (complement/absorption),
+   :1107-1130 (Shl/LShr mask), :1131-1141 (masked OR); `Bin::Or` :1157-1171,
+   :1191-1198; shift arm :1228-1245; `Bin::Mul` :1249-1291 back to the
+   power-of-two-only form (`(None, Some(c)) | (Some(c), None)` with
+   `c > 1 && c.is_power_of_two()` -> outer `Shl` by trailing_zeros); delete the
+   test :5037-5224. Measured on the physics-hair shader
+   `CS_InterpolateStrands` (`006d583a371f22ec`, our binary under wine, fresh
+   cache): fold on removes 17% of IR lines (8,722 -> 7,238) and 22 shift-mask
+   shapes; those 22 are algebraically value-preserving, so the arithmetic alone
+   does not explain the scrambled hair — the failure is downstream of the rewrite
+   (bitcode/DXC/driver) or in a shape this dump lacks; upstream's bisect is the
+   direct evidence, port the revert regardless. New pure-Kit test (inverse of the
+   deleted one) must be RED on today's tree: the unfolded shapes survive
+   (`(x<<2)&3`, `(x>>u24)&0xFF`, `(x&3)>>u2`, `x&~x`, absorption pairs, `(x*3)*6`,
+   ...), with `(x*6)*2^31` still becoming `Shl(Mul(x,6),31)`. Sabotage: re-add one
+   hunk at a time -> the matching assert goes red (also proves each rule was
+   live). No cache work: source edits move `VICTORY_TRANSLATOR`, `VICTORY_SHADER_OPT`
+   is already in ELSEWHERE (`shader_cache.rs:1045`); no KEYED/FORMAT change.
+   Risk: every program with these patterns loses the peephole; expected small
+   instruction increase, correctness (hair) dominates. `4ce2d70` EXACT64 is
+   sandbar-only and orthogonal (opt runs after lowering); if ported, land this
+   first. No fps number in upstream; measure the panel before/after, do not
+   infer one.
+9. **`06154a0` early-Z** on sampled-mark-only pixel shaders + batched `block_marks`
+   (verified, a-foxhound: +578/-19; no port now, moot if item 5 lands). Two
+   parts: (a) `mark_sampled` pushes wave-uniform indices into a deduped
+   `Lower.block_marks`, and one `flush_block_marks()` emits a single
+   waveIsFirstLane per section end / block loop / `s_barrier` / pixel export;
+   (b) post-lowering, a pixel shader is given back `EARLY_DEPTH_STENCIL` when it
+   only has the `SLOT_SAMPLED` heap UAV, writes no UAVs, has no real discard, has
+   no `DB_SHADER_CONTROL` NO_EARLY_Z bits and the depth test order allows it.
+   Ours emits a per-mark `waveIsFirstLane` (`lower.rs:8732`, body :8702-8765) and
+   decides early-Z once at construction (:1374-1379); none of `block_marks` /
+   `has_heap_uav` / `emitted_real_discard` exists. Take item 5 (marks off at
+   `play.rs:138`) as the one-line A/B first; port this only if the A/B says the
+   marks stay on (then +108 `lower.rs`, +6 `emit/shader.rs`, +483 tests).
+10. `4ce2d70` `VICTORY_EXACT64` (fold refused reflection programs); **`abbe0fe`
+    FG snapshot leak (verified)**: not a D3D12 leak — the pool caps at 8
+    (`streamline.rs:1696-1697`); the leaked thing is `Deferred.fg_snapshots`
+    (`host.rs:4688-4689`), pushed by `keep_fg_snapshot` (`:12931-12933`) and never
+    cleared, so after 8 upscalings every `fg_snapshot` is refused ("all input
+    snapshots are in flight", `:1721`), `note` pushes no `Noted` (`:1600-1602`)
+    and DLSS-G never engages. Fix: `self.fg_snapshots.clear();` in `Deferred::clear`
+    after `self.framegen_camera = ...` (`host.rs:4797-4798`), 9 lines, no switch
+    (the path is only reached with `VICTORY_FRAMEGEN_SNAPSHOT=1`, `:1628-1631`).
+    Counter `FG_SNAPSHOTS_HELD` + the 120-present `slDLSSGGetState` line
+    (`:2985-2994`): with the fix 1-2 transiently and back to 0; without, it climbs
+    per frame and pegs at 8. Test via a test-only `snapshots_after_a_reset` bridge
+    in the existing WARP test (`streamline.rs:3554-3622`, after `:3569`); sabotage
+    deletes the clear -> returns 1. Safe at `reset` because submissions are waited
+    (`host.rs:11491-11495`) and the pool keeps one ref. DLSS-G only; FSR 3 FG
+    never calls `fg_snapshot` (`:1465`). **`52403f5` reflections skip only opaque
+    misses (verified one-liner)**: predicate `draw.rs:5172`
+    `matches!(... MISS_OPAQUE | MISS_ALPHA)` -> `== MISS_OPAQUE`, plus the doc
+    `:5161-5167` and message `:6976-6978`; only `MISS_ALPHA` (`ambient.rs:129-130`)
+    stops being dropped. `1a15948`, `0f2cbc4` and `2a1ca7b` are verified in
+    item 12.
+    **Default-path verdict (audit, a-mandy, 2026-12-02):** the `abbe0fe` leak is
+    **opt-in here** — `fg_snapshots_enabled()` requires
+    `VICTORY_FRAMEGEN_SNAPSHOT=1` (`streamline.rs:1628-1631`), `play` never sets
+    it, the branch is `native_fg && dlss && fg_snapshots_enabled()` (`:1483`),
+    and alias mode 2 (sandbar's default that exposed it) is absent; ours is mode
+    1 off (`alias_rt.rs:45-50`). Port the 9-line clear anyway as the mode-2
+    prerequisite. No other default-path counter/limit blocks DLSS-G or Reflex:
+    FG is OFF by default by design (`b4e1b08`; ready-but-off measured 14 vs 20
+    fps on a 5070 Ti), so enable with `--framegen 2` or a saved F1 choice, never
+    by reverting that commit; the line gate applies only to bare `victory run`
+    (`line_asked()` `:697-701`, `present_begins` `:2592-2595`; `play` sets
+    `VICTORY_THIN=1` `play.rs:57`); Reflex is FG-only by design (`:1270-1273` at
+    creation, `:2732-2736` per present, `docs/dlss.md:150-154`); SetOptions/clamp
+    is already correct (off passes 1, >2X clamped `:2750-2761`, 8 back buffers
+    match); the movie gate is off (`movie_gate()` `:1929-1933`, menu OFF
+    `menu.rs:244`) with `9e61270`'s scene fix present; a pegged snapshot pool is
+    the leak symptom (`:1599-1603` -> on=false `:2642-2706`); `present_aside` is
+    off by default and only a hazard if enabled with FG (`host.rs:15501-15510`,
+    own queue not made but `hand` still used `:17403-17405`); FSR cannot steal
+    the chain while `FG_READY` (`fsr.rs:516-527`); HAGS/Win10 2004+/RTX 40+ are
+    environment gates (`streamline.rs:596-681`).
+    **Reflex / default-on audit, part 2 (a-mandy, 2026-12-02):** Reflex is
+    plumbed only as DLSS-G's dependency. Functions fetched only inside
+    `if plan.framegen` (`:1255-1259`), enabled as `REFLEX_LOW_LATENCY` at
+    device creation when `framegen_times() != 0` (`:1270-1273`) and toggled per
+    present (`:2732-2736`); options `frame_limit_us: 0`,
+    `use_markers_to_optimize: false`, `virtual_key: 0`, `id_thread: 0`
+    (`:1286-1299`); all six PCL present markers are present (`:2626-2632`,
+    `:2810`, `:2966-2971`). Standalone Reflex is missing entirely: no
+    `VICTORY_REFLEX`, `slReflexSleep` absent from `abi.rs`, no stats; the only
+    measurement with FG off was slower (25.0 vs 26.8 fps), so do not default it.
+    Default-on is blocked by two one-line `play.rs` decisions: (B1)
+    `framegen` defaults None (`:251-254`, `:487`) and `settings` sets
+    `VICTORY_FRAMEGEN=1` only when asked (`:523-536`), so everything stays on
+    the plain chain; smallest fix before `:523`:
+    `if o.framegen.is_none() && saved("VICTORY_MENU_FRAMEGEN").is_none() && !o.no_framegen_ready { framegen = true; }`
+    (times 2), tests `a_plain_start_is_the_launchers` (`:1689-1715`, update
+    `:1701-1703`), a saved-off test, an explicit-wins test, sabotage deleting
+    the line; (B2) MFG default is 2X (`:487`, `streamline.rs:2882`, clamp
+    `:2924-2927`, menu 2..6 `menu.rs:239`), so 3X+ only via `--framegen 3+`,
+    F1 or FORCE_MFG (`:848-856`, Unlocker `:878-881`) — set `times = 3` in the
+    same block to default MFG (RTX 40 clamps to 2X with one warning
+    `:2758-2760`; 20/30 need the Unlocker). Both carry the `b4e1b08` 14-vs-20
+    fps risk, and a supported-but-failing DLSS-G leaves the run on the
+    Streamline proxy chain with no plain fallback (`swap_chain_made(false)`
+    only at creation `:1399-1411`; `host.rs:17551-17566`) — A/B plus a watchdog
+    required. B5 caveat: rearm logic (`VICTORY_FRAMEGEN_REARM` `:3063-3068`,
+    `REARM_TRIES` `:3053`, `stuck_step` `:3075-3088`) turns FG off after 90
+    presents when unfocused (one frame per present) and back on with focus;
+    counters `FG_ON/FG_OFF` `:2791-2807`. Recommendation: land the 9-line leak
+    clear now; do not flip defaults before a target A/B.
+11. **`3a54b0c` DRED + removal reason + flush (verified plan, a-xmem)** — upstream
+    `3a54b0cf`, parent `7da491b2`, cherry-picked from `a5a0f331`; 4 files,
+    +104/-13. New `dred_kept() -> (faults, crumbs)`: `VICTORY_D3D12_DRED=0` ->
+    `(false,false)`; otherwise `(true, dred_on() || dred_light() ||
+    hwrt::requested())`, so the faulting address is kept in every build and
+    breadcrumbs only with the diagnostics switches or `VICTORY_HW_RT=1`. Before
+    `D3D12CreateDevice` (ours :1752-1769, first creation :1803/:1811/:1818):
+    `SetPageFaultEnablement(FORCED_ON)` when faults,
+    `SetAutoBreadcrumbsEnablement(FORCED_ON)` when crumbs; `SetWatsonDumpEnablement`
+    untouched. `fail()` (`host.rs:1512-1536`) logs the failure line with the
+    reason first (move the `; device removed: {e}` text in), then always calls
+    `log_removal_context()` (`:1320-1330`, loses its `trail_on() || dred_any()`
+    gate), which now prints the reason and "(faulting address kept X, breadcrumbs
+    kept Y)". `hwrt.rs`: local `name()` gated on `dred_kept().0` after
+    `create_default_buffer` (:2026), naming the empty TLAS (:2209), each
+    scratch/work lease (:2280-2281) and each per-console buffer in
+    `alloc_or_reuse_as` (:2531-2533); a Build/Copy trail line in `execute_op`
+    after the `_span` (:4442-4446); do not widen `host::name` (:3413-3443, it
+    feeds `book`/`replay`). `victory-core/logging.rs`: `QUEUED`/`WRITTEN`
+    counters (:41, `Line::drop` :73-76, write :107-108) and `pub fn flush(most)`
+    (:117); `d3d12x.rs:137-144` calls `flush(2 s)` after `log_crash` (:139),
+    before `TerminateProcess` (:142). Under vkd3d-proton HEAD `55a2e43b` the
+    settings object exists but all three setters are FIXME stubs
+    (`libs/d3d12core/debug.c:85-101`) and there is no device-removed-data
+    implementation (`include/vkd3d_d3d12.idl:5987-5988` only), so DRED itself is
+    a no-op under Proton: the info line overstates and `removal_data` stays
+    empty; `GetDeviceRemovedReason` works (`libs/vkd3d/device.c:7206`, set on
+    `VK_ERROR_DEVICE_LOST` :11151), so the reason + always-on context + flush are
+    the value there. Cache-neutral (device state, never in `KEYED`). Tests:
+    deterministic bare-runner `flush` (same-file statics; sabotage invert
+    `WRITTEN > target`); DRED data rig-only (force removal: `DRED=0` must drop
+    the faulting address and say kept false; delete the flush -> last lines can
+    vanish); the trail is already covered by `host.rs:18924-18934`. Risk:
+    breadcrumbs are the expensive part (~1,100 lists), keep them
+    diagnostics/HW-RT only; name calls are per created hwrt buffer, not per
+    frame (leases reuse); the <=2 s flush is fatal-path only.
+12. **`1a15948` / `0f2cbc4` / `2a1ca7b` verified (a-xmem)** — all three port, in
+    this order: `2a1ca7b` (4 lines), `1a15948` (with its fallback), `0f2cbc4`
+    (measure before defaulting on).
+    (a) **`2a1ca7b` KEEP_SHOWN=2**: the feature already exists — levels 0/1/2/
+    `checked` (`descriptor/host.rs:7564-7578`), `keep_checked` :7592-7595,
+    `kept_meanwhile` :7604-7614, `CHECKED` counters :7600, `ab::pick` ->2/0
+    (`ab.rs:33-45`). The commit is only a 2-line comment + `("VICTORY_KEEP_SHOWN",
+    "2")` in the `play` SETTINGS block (ours `apps/victory/src/play.rs:55-95`,
+    absent). Caveat: at 2 the `Kin::Moved` path skips the 4 KiB begin/end check
+    (`:7594`), trading a wrong-texture/rainbow frame for zero stand-ins (doc
+    :7587-7591); scope is the play path only (`victory run --execute` ignores
+    SETTINGS). A/B `=2` vs `checked`/`1`; falsifier: stand-in counters
+    (`descriptor/host.rs:4605`, `:202`, `:383`) fail to reach ~0, wrong-texture
+    frames, or `CHECKED[1]` climbs.
+    (b) **`1a15948` mesh-link default on — only with the PSO fallback in the same
+    change**: flips `VICTORY_MESH_LINK` to on unless `"0"` (ours is opt-in,
+    `mesh_link.rs:13-15`); the second half stops aborting PSO creation when the
+    signature link fails (upstream post-image `pipeline/host.rs:777-807`: link
+    closure, `linked = link().inspect_err(warn)`, translated pair on failure).
+    Ours hard-fails: `pipeline/host.rs:817` gates on the flag and `:829`/`:833`
+    end in `.ok()?` inside `HostPipeline::new` (:517), dropping the PSO. With the
+    default on that would lose mesh draws for the 71 oversized programs
+    (65-71 scalars = 33,280-36,352 B, 85 pairs). Existing pieces:
+    `MESH_OUTPUT_LIMIT = 32*1024` (`container.rs:119`), `mesh_output_bytes`
+    (:124), detection `mesh_link.rs:18-46`, lane-clamp fallback
+    `lower.rs:5701-5711` (`VICTORY_MESH_OUTPUT_STRICT` :5708); the switch is
+    already in `shader_cache.rs:91` and translation does not depend on it
+    (`pipeline.rs:254-266` rebuilds from cached DXIL; gate :286-288). Port ~35
+    lines at `pipeline/host.rs:812-842` + 3 in `mesh_link.rs` + comment refresh;
+    optional tests `mesh_output_bytes_at_the_limit` / `..._round_the_maxima_up` /
+    `oversized_mesh_outputs_fit_linked_at_the_title_maxima` (ours has none).
+    A/B today `=1` vs unset (after flip `=0` vs unset); falsifier:
+    "mesh signature link failed: the pair as translated" or
+    `refused::failed("mesh", ...)` (`pipeline/host.rs:854`) with link on, Tally
+    regression (`translate.rs:386-387`), or visible geometry loss against `=0`.
+    No d9978/dd24/f22a movement.
+    (c) **`0f2cbc4` PRESENT_PACE — machinery only; default decided by A/B**:
+    absent entirely (no switch, no `pace` module). New 251-line `host/pace.rs`
+    (mean over 8 gaps, SHARE 0.97, hold <= 0.6 mean, LEAST 1 ms, NO_FRAME
+    250 ms, `victory-pace` thread calling `Host::show_held`, 5 s stats, three
+    pure tests); present changes: `Presenter.pace` field, held flush after
+    `let p = presenter.as_mut()?;` (`host.rs:17003-17015`) before the
+    `present_aside` wait (:17017), extract `Presenter::show(frame, presenting,
+    own)` from the tail (:17384-17428; our `Presenter` :16043-16075 has no
+    `smooth`/`flicker` fields, so adapt it), `pace.shown(...)` after
+    `fsr::presented`, `Host::show_held` before `drop_presenter` (:17439),
+    and gate the call on `pace::on() && presenting.is_none() && p.own.is_none()
+    && !present_aside::on() && !streamline::swap_chain_proxied() &&
+    !fsr::live_swap_chain()`; add `swap_chain_proxied()` (static at
+    `streamline.rs:294`, no accessor), `mod pace;` is free in `:7518-7537`.
+    Upstream on a 4090 at 37 ms: >=10 ms readiness gaps 76% -> 16%, p95 64.2 ->
+    46.7 ms, mean 37.5 vs 37.3. It cannot lift fps and only delays early
+    presents (up to 0.6 mean); our frames are card-bound. Port the machinery,
+    default on only if the gap share falls with no mean regression, else
+    `asked_for!` default off. A/B two runs (`=0` vs unset, switch read once);
+    falsifier: mean fps falls beyond our run scatter (6.7/4.8/1.7 fps) or the
+    gap share/p95 are flat. No hot-path movement.
+Already present: `4b2d450`, `94a3a32`, `a02ec24`; `e9baab3` effectively; `471344c`/
+`5d474b4` different shape; `ec4bded` not found.
+
+### R15. HW-RT fixes missing from our dakisback2 port (a-leila)
+Clone HEAD `f8d48a9` (2026-12-01); our credits name `61e389e0`+`5f55bca8`, which do
+not exist in that repo — the actual originals are `ecc49d5b`+`72f8316a`, so
+`72f8316a` is the baseline (26 commits after it; 5 touch hwrt/rayquery). Ranked:
+1. **`501763b` wave32 guarded-uniform fix — optional, not the ghosting fix
+   (verified plan, a-foxhound).** Premise corrected: our tree ALREADY takes an exact
+   wave32 path for the shader the commit names. `c2caea83` (ours, 2026-11-28,
+   `WidenMode::SafeSingleWave`) names `CS_GenerateShaderBinOffsets`
+   (`#8dd8d739047fe557`) and records 269 overlapping shader-bin intervals -> 0 over
+   ~900 compute shaders in two full runs; the ladder tries widen before the
+   approximate rung for single-wave64 compute (`emit/mod.rs:1050-1064`,
+   `VICTORY_SAFE_SINGLE_WAVE` KEYED `shader_cache.rs:105`; approximate rung
+   `emit/mod.rs:1169/:1176`). So `501763b` buys a cheaper (no widen barriers),
+   more general exact form — it removes the `lower.rs:10549-10560` refusal
+   ("a first-lane read where not every lane runs", off `VICTORY_FIRSTLANE_OWN`
+   shortcut `:10551`) — for this class of guarded-uniform first-lane shaders.
+   First check before any port: rig run with `VICTORY_WAVE_WHY=1`, grep the shader
+   hash's form line; "wave-wide branches" means SafeSingleWave is doing the job.
+   If ghosting persists today with SafeSingleWave on, the cause is not this fallback
+   and `501763b` will not fix it. Port subset a+b+c only:
+   a. guarded pure-VALU chains + `uniform_raw` + `guarded_firstlanes` +
+      `dead_when_guard_false` — `analysis.rs`: thread `p`/`waterfall_reads`
+      through `:111`; branch test `:154` (`all(|a| matches!(a, Atom::Uniform(_)))`
+      -> fork's match with `Atom::Lane(v) => uniform_cmps.contains(&v)`; our
+      `Atom` `structure.rs:37`, `bools.support :139`/`meet :272` exist);
+      `branches_around :177`; `lane_uniform :459` (signature + `(same,
+      guarded_uniform, guarded_firstlanes)`, replace the guards skip `:540` with
+      the fork's guarded-VALU/guarded-firstlane branch: same-block guard,
+      `g == gx || !st.bools.meet(&[(g,true),(gx,false)])`, single-dword VGPR dst,
+      no dpp/sdwa/mbcnt/cmpx/cmp/lane); add `is_uniform_srv_source` and
+      `dead_when_guard_false` beside it. `lower.rs`: fields after `:538`; compute
+      once beside the `:1804-1812` call; `get()` top `:3041` returns
+      `uniform_raw[v]`; `write_placed() :5481` captures the pre-select `x` before
+      the select and clears/restores `use_uniform_raw` around it; `valu() :9303`/
+      `valu_op :9513` set `make_raw` when a written VGPR is `guarded_uniform`;
+      `v_readfirstlane_b32 :10528` fork arm BEFORE the generic one and before
+      `:10551`. Keep our SRV arm stricter than the fork: gate it additionally on
+      our `!wrote_before && !blind && !cache.glc` (`analysis.rs:644-650`).
+   b. `is_uniform_srv_source` — an unguarded read-only SRV load at a uniform
+      address is wave-uniform (the commit's shader needed it).
+   c. scalar-only `v_cmp_*` fixpoint in `lane_regions` (`analysis.rs:84/:91`,
+      after regions are built, as `wave32.rs:55`): GFX10 has no scalar FP compare,
+      so uniform float tests are `v_cmp_*` + `s_and_b64 vcc, exec`; proving their
+      branch atoms uniform preserves all-lane exchange blocks.
+   d. EXCLUDED: the rayquery cross-query Near+Far hit attributes / guarded old-dst
+      VGPR forwarding / `rq_merge_phis` — a separate fix, not this path.
+   Tests (harness matches: `wave64_tests.rs:101-133` `lowered(native,p,wide,
+   host_wave)`): `guarded_uniform_firstlane_in_divergent_branch_lowers_exact_and_
+   runs_on_wave32` (synthetic lane-63 read, divergent branch, v_cmpx/s_and_saveexec
+   guard, guarded chain, guarded store; dxil.dll validation; asserts lowered()
+   plus 2*s1+63+lane); `scalar_only_fp_compare_keeps_all_lanes_for_wave64_exchange`
+   (`v_cmp_le_f32 s[2:3]` + `s_and_b64 vcc,exec` + `s_cbranch_vccnz`; 63 with
+   s0=1.0, 0 with -1.0); unit case `all == [true,true,true]` for the scalar
+   encoding in `lower.rs` tests; the cached `#8dd8` fixture env-gated
+   (`#[ignore = "wants the cached containers"]`, never a silent skip).
+   Sabotage: (i) drop guarded-chain tracking -> test 1 `Err("a first-lane read
+   where not every lane runs")`; (ii) `dead_when_guard_false` -> false -> red;
+   (iii) drop the `uniform_raw` capture -> red at the readfirstlane arm; (iv)
+   revert the `Atom::Lane` match -> test 2 + unit red; (v)
+   `is_uniform_srv_source` -> false on an SRV variant -> red.
+   Risk: a wrong guard-implication/liveness result miscompiles instead of
+   refusing; keep `dead_when_guard_false`'s reader rules verbatim (same block,
+   pure scalar ALU, or guarded op whose guard implies g; no barrier/sendmsg/
+   branch/EXEC write), run the full wave64 suite plus `1d15a44`-style A/Bs.
+   Plumbing: `all_lane_blocks` call sites `lower.rs:1496/:1592/:1650/:1819/:2426/
+   :5640/:5892/:10349`, `lds.rs:2530/:2552/:3271/:3289/:3681`, `mod.rs:1753`,
+   `wave64_tests` `:670/:861/:1005/:1185/:1323/:3022`; any source edit moves
+   `VICTORY_TRANSLATOR` and invalidates the shader cache. No new switch upstream;
+   if one is added it goes into KEYED (`shader_cache.rs:67`, 47 -> 48) with the
+   coverage/ELSEWHERE test.
+2. **`5485daf` rayquery lifting (verified plan, a-leila)** — `expand_ptr_vals`
+   follows v_mov/s_mov only for explicit reads, never implicit old-dst overwrites;
+   SAT-disjoint `is_only_implicit_or_disjoint_outside`; DeadZero live-outs keep
+   the pre-loop VGPR. Source `/home/sanjxz/vic-research/dakisback2` `5485daf`,
+   unchanged at HEAD `f8d48a9`; our `rayquery.rs`/`structure.rs` regions are
+   byte-identical to its parent, so it applies as a port, not a rewrite. Ordered
+   hunks (ours; apply bottom-up — shifts above H5 are +5/+10/+141/+7/+3): H6
+   `rayquery.rs:5879-5884` add `ui.reads.iter().any(|&(reg, rv)| rv == v &&
+   is_explicit_read(ui, reg))` + comment (standalone, +7); H3 `:4638-4643` and H4
+   `:4684-4689` pass `(ir, st, header, ...)` and push `(v, DeadZero, vgpr_hp)`
+   with `vgpr_hp` `Some(hp)` only when `ir.def_phi`'s phi reg is `Reg::V(_)`; H5
+   replace doc+fn `:4922-4963` (42 lines) with `5485daf:rayquery.rs:4882-5064`
+   (183 lines) renamed `is_only_implicit_or_disjoint_outside`; H7 `:6875`
+   `DeadZero => init_phi.and_then(|hp| self.i32_of(hp).ok()).unwrap_or(zero)`;
+   H8 `:7306/:7309` destructure `init_phi`, merged = zero for `IterOverflowZero`
+   or `DeadZero` with no `init_phi`, else phi(rq_v@done, init_v@entry) (`:7296`
+   unchanged). H3-H5 need row 3 first; H7/H8 are inert until H3/H4 produce
+   `Some`. Tests: D1 expansion `5485daf:rayquery.rs:7722-7750` (sabotage H6's
+   explicit-read guard -> red); D2 disjoint `:7751-7785` plus an added
+   `st.reach[1] = Bool::TRUE` second call to force the `sat_under_atoms` path
+   (sabotage: `sat_under_atoms` -> true -> the st2 assert red). Sibling tests:
+   the new fn / `expand_ptr_vals` / `IrIndex` go `pub(in crate::emit)` (precedent
+   `emit/intersect.rs:39`) or test inline at the file end. Dumps: only `f22a`
+   (5 bvh sites) can exercise it (d9978 zero bvh ops, dd24 none documented), and
+   all 14 RQ programs already lift (`hdr.md:230-231`), so expect 14/14 + valid,
+   not a count change; the observable is a DXIL A/B, or a lift delta only if H6
+   mis-expanded here. No switch/KEYED change. No pure test for H7/H8 (the fork
+   has none either; needs a synthetic Template-B query with a DeadZero VGPR
+   live-out).
+3. **`5485daf` BDD memoization (verified plan, a-leila)** — exact
+   `sat_under_atoms` (memoized O(|BDD|) ROBDD satisfiability under fixed atoms)
+   and `implies_atom`, both pure `impl Bools`. Do this row first: it is purely
+   additive — `meet`/`meet_seen`/`MAX_MEET` are untouched — and row 2's H5 calls
+   it at compile time. Copy verbatim `5485daf:structure.rs:250-359` (110 lines)
+   into `structure.rs` after `:281` (between `meet_seen` and the `:283` doc);
+   append the deep-diamond test `5485daf:structure.rs:2322-2354` before the
+   closing brace at `structure.rs:2016`. `implies_atom`'s only 5485daf caller is
+   the LDS single-thread check (`lower/wave.rs:561`), not part of this port;
+   public via `pub mod structure`, so landing it uncalled is dead-code clean.
+   Sabotage: `sat_under_atoms` body -> `meet_seen` -> the `{phi:true}` assert
+   goes red (meet exhausts MAX_MEET on the 22-layer diamond and calls it
+   satisfiable); ignoring `fixed_vars` -> red; dropping the `!` or swapping lo/hi
+   at `v == target_v` in `implies_atom` -> the implication asserts red. Shared
+   API exists here: `Bools{nodes,ids}`, `Meets`, `meet_seen` (:279), `node` (:133).
+4. **`b475d6c` SM6 remap — IMPLEMENTED, verified, uncommitted (a-leila,
+   2026-12-02).** cs_5_1 -> cs_6_0; `gs_matched` and both group barriers gone;
+   `found` hoisted outside the bound lanes; `record_stats` is a 5th root constant
+   (`num32BitConstants=5`, `hwrt.rs:1466/:1476`; dispatch `:3831-3833/:3853`,
+   same `STATS[2]` gate `<=5 || %600`); missing-key `InterlockedAdd(4,...)` +
+   `Store2` gated; end is `WaveActiveCountBits(found)` + `WaveIsFirstLane()`
+   under `record_stats != 0` (`:1566-1573`); `not_ready` word-16 atomic kept as
+   before and currently unobserved (the log reads only words[0..4]) — left
+   ungated; decide from a live capture. The 5th constant was chosen over
+   repurposing `stamp` (per-TLAS LRU mark written `:1528`, read back `:1118`);
+   1/3/5 root constants already pass the same API (`indirect.rs:1783`,
+   `ambient.rs:894`, `host/upcheck.rs:193`). Test asserts cs_6_0,
+   `WaveActiveCountBits(found)`, no `gs_matched` and no group barrier
+   (`:4716-4722`). Evidence: `cargo xwin check -p victory-gpu --lib` green;
+   xwin clippy `--all-targets` and `--all-features` green; `wine
+   victory_gpu-*.exe hwrt::tests` 19 passed 0 failed; sabotage `(uint)found`
+   turned `:4719` red; extracted HLSL compiles with dxc `-T cs_6_0` under both
+   `-HV 2018` and default.
+5. **`b475d6c` batched postbuild — IMPLEMENTED, verified, uncommitted
+   (a-leila).** `emit_postbuild_batch(items)` (`hwrt.rs:4034-4152`): collect
+   entries, then one UAV->COPY_SOURCE / COPY_SOURCE->UAV pair per <=4096-slot
+   chunk at 16-byte pb offsets; `told` kept per item so the `postbuild_answer`/
+   WriteBufferImmediate Size branch is unchanged; pool.postbuild 4096 -> 65536
+   (`:2105`, `SLOTS = 65536/16` `:4101`); wave caller batches the whole wave
+   (`:2806-2822`), TLAS caller wraps its single item (`:3941-3945`). No unit
+   test (the fork has none); the check is a live BLAS wave / card time. Row 6
+   (`is_uav_dirty`/`note_uav_clean`) deliberately not ported.
+6. Optional: `b475d6c` skips hwrt UAV barriers when no UAV write since the last
+   (`is_uav_dirty`/`note_uav_clean`); we have only `VICTORY_UAV_FOLD`
+   (`list.rs:1177`). Port only if hwrt shows in `VICTORY_CARD_TIME`.
+Already ours: `501763b`'s rayquery half, `6b0d6b7` (pure split), `1266f92`
+(diagnostics only). Falsifiers: synthetic tests for rows 2/3; rows 4/5 are now
+landed and their check is a live RTAS capture and card time.
+
+### R16. GitLab fork sweep — new items beyond our tree (a-mandy, 2026-12-02)
+The sweep's "ours" column was checked in the GitLab fork (`main 4244768f`), not
+this checkout (`perf/parity 6ae4b202`); both headline translator "gaps" are already
+here — fixed-trip pixel loops (`emit/lower.rs:14757-14776`, `lower/trips.rs:13`;
+commits 1d536280/04ad9975) and cube arrays (`emit/lower/cube_array.rs`; bb81cda3).
+Also present: PLANE_SAME (`texture.rs:250`), PLANE_PIN fast path (`:1840-1841`),
+FAULT_ASK (`watch.rs:2078-2081`), async BURY_ASIDE (`host.rs:1106-1147`, test
+`:1213`), SMALL_COPY (`safecopy.rs:32,455`), THIN_THREADS (`list/thin.rs:492-500`),
+STATIC_SAMPLERS (`pipeline/library.rs:358-365`), CARD_BATCH (`host.rs:4465`),
+RANGE_MEMO (`shadow.rs:3892`). Ranked new items — every number below is the fork's
+own, on an RTX 5090 eGPU under GE-Proton11-15, not reproduced here; re-check each
+landing before porting:
+1. **WINE_MAP + WRITE_TRACK** (fork `6b246e0`/`16b3517`/`4d727e6`). Measured
+   (RTX 5090 eGPU/GE-Proton11-15, build 739ee3c): +6.5% fps, p95 -8.3%, picture
+   unchanged; WRITE_TRACK separately protect 367 -> 94, faults 369 -> 80 a frame,
+   preparing 33.2 -> 27.9 ms, copies not rising. Premise corrections (a-mandy, our
+   tree): the title show/hide is **not** `inplace.rs`/`port.rs` — it is
+   `victory-hle/src/modules/xmem.rs` (`show_as` :3051, `unmap` :3203, `split`
+   :3033, `one_placeholder` :2294, `title_virtual_free` :3965); `inplace.rs:1172`
+   is a memory-classification check; `watch.rs:2078` is `fault_asks()`; the guard
+   sites are `placeholder` :2509, `is_view` :3457, `readable_view` :4193; and no
+   `wincount.rs` port is needed — the counter already exists (`MAPPING` :1756,
+   `map_costs` :1766, `counted` :1796, printed in the `M` line under
+   `VICTORY_DSTORAGE_LOG`). What it does: rewrites the HLE memory imports, not NT
+   syscalls — a placeholder reservation becomes `MEM_RESERVE`
+   (`XMemVirtualAlloc:370/:404-414`), the section gets a host fd via
+   `wine_server_handle_to_fd`, `show_as` does libc `mmap(MAP_FIXED|MAP_SHARED)` at
+   the title's address plus `VirtualAlloc(MEM_COMMIT)`, `unmap` does
+   `VirtualFree(MEM_DECOMMIT)`; libc is located through /proc and its dynsym
+   because Wine's syscall dispatch only lets libc issue syscalls. It lives in
+   victory-hle because that is where the handles and XMem implementations are; the
+   GPU crate gets `title_view_space` notifications. WINE_MAP lands alone (~560
+   non-test lines + xmem hooks); WRITE_TRACK is a separate ~1,400-line layer
+   (`linux_abi.rs` 1,250; userfaultfd WP_ASYNC + PAGEMAP_SCAN). Prerequisites
+   verified on the CachyOS runner: ntdll exports `wine_server_handle_to_fd`,
+   `wine --version` = wine-11.0, syscall-user-dispatch strings present; kernel
+   7.3.6 has USERFAULTFD/RWP/PAGEMAP and `vm.unprivileged_userfaultfd=0` still
+   allows UFFD_USER_MODE_ONLY; vkd3d 3.1.0 is irrelevant. Minimal slice: (a) GPU
+   view book near `watch.rs:4528` + the three checks + the `inplace.rs:1172`
+   inert hook; (b) `wine_map.rs` WINE_MAP-only, `mod wine_map;` after
+   `pub mod xmem;` (`mod.rs:51`); (c) the xmem hooks, `Section fd`, show/hide
+   books. A/B `VICTORY_WINE_MAP=1`, soft/lazy views off, `VICTORY_DSTORAGE_LOG`;
+   3 runs/arm, 60 s after warm-up. Falsifier: `MAPPING[11]/[12]` unchanged -> the
+   direct branch never ran; if `copy_mb`/refresh jump, the classification is wrong
+   (Belobug #478) — do not ship. Success: map calls fall from 3,000-5,500/s toward
+   ~13/s, p50 +6.5%, p95 -8.3%, picture unchanged; map_n falling with flat fps is
+   "no gain on this build". Size ~1,100 lines, mostly tests. map/unmap is CPU-side
+   so the win is not GPU-specific, but wine-11.0 differs from GE-Proton11-15 —
+   `probe()` passing is the gate and the magnitude must be re-measured here.
+2. **PACKED_STORE (exact port plan, a-leila)** — upstream `033c372c`, fork
+   `d8f9274`; fork helper `lower.rs:7513-7555`, store `:14090-14110`, test
+   `dxil_tests.rs:43-62`; on by default there. One word assembled from bit fields
+   and stored to all four channels must be `textureStore.i32`; through `.f32` an
+   R9G9B9E5 word whose bits read as NaN came out 0 on NVIDIA = black splotches.
+   Ours always converts four regs and emits `.f32`; insert after the counter
+   branch `:12793-12831`, before `let mut vals` at `:12833` (roadmap's old
+   `:12833-12864` was the float store that follows). Insert
+   `fn packed_word(&self, inst, reg) -> Option<Value>` after `is_counter`
+   (ours `:3322-3340`): read the store's four data VGPRs, chase up to 8 chained
+   `v_mov_b32` copies back to one SSA `Value`, all four must agree, and its
+   unique writer must be one of `v_or_b32`, `v_or3_b32`, `v_lshl_or_b32`,
+   `v_and_or_b32`, `v_bfi_b32`, `v_perm_b32`, `v_alignbit_b32`. Hunk: if
+   `!*d16 && packed_store_on() && let Some(word) = self.packed_word(inst, reg)`,
+   emit `textureStore.i32` with `(kind | 0x1000 | rov, 0x405)` — the four-channel
+   UINT tuple, not the float `props` `0x409` — with `i32_of(word)` x4 and dmask
+   `0xF`, and bypass `scrub_nan` (`:12856-12860`), which would corrupt a
+   NaN-reading word. Switch beside `sampled_marks_on` (`:985-1008`):
+   `VICTORY_PACKED_STORE=0` off, default on, plus the `PACKED_STORE_HERE` test
+   thread-local. `shader_cache.rs:67` KEYED 47 -> 48 (add
+   `"VICTORY_PACKED_STORE"` near `:104`); the coverage test fails without it and
+   `translation_fingerprint` picks it up automatically. Tests in `lower/tests.rs`
+   (helpers `lower_with` :370, `root` :509, `INSPECT_OFFSETS` :10-13): packed
+   word 0x7F800001 -> exactly one `dx.op.textureStore.i32`, zero `.f32`, hook
+   taken; negatives each 0 i32 / 1 f32 — switch off, `first_only` (one channel
+   differs), `moved` (word moved in, not assembled), and a d16 store
+   (`0x8002_0300`) that catches dropping `!*d16` (the fork's test omits it). GPU
+   readback test after `size_tests.rs:307-341`: `View::UintTextureUav(1,1)` +
+   `View::Texture(1,1)` must read back 0x7F800001 (through the old float store
+   NVIDIA returned 0). Sabotage: remove the hunk / flip the default -> main;
+   drop the four-way equality -> `first_only`; drop the ASSEMBLY filter ->
+   `moved`; drop copy chasing -> main; drop `!*d16` -> d16; omit KEYED ->
+   coverage; force the float store -> readback. Risk: the recognizer is
+   type-blind — a genuine float value assembled by one of the seven ops and
+   broadcast to all four channels goes out as UINT against a possibly float
+   view (bits land identically; D3D12 typed-UAV mismatch is undefined and the
+   debug layer may flag it). The fork ships it on after fixing visible
+   splotches; the switch is the escape hatch. The counter branch returns first
+   and `dmask != 0xF` errors there, so only non-d16 4-channel stores reach the
+   check; the number of stores emitted is unchanged, only the intrinsic. Our
+   KEYED is 47 entries, not the fork's 49.
+3. **ANTI_FLICKER** (SlaktarnVI `dd0bd32`; verified, a-foxhound). The 1x1
+   R8G8B8A8_UNORM stand-in writes 0x80 to all four channels (`descriptor/host.rs:511`,
+   doc `:490-497`) — alpha 0.5, which flips alpha-tested foliage and makes distant
+   trees flicker. Port: a pure `neutral_fill(opaque: bool) -> u32` returning
+   `0xFF80_8080` (RGB 0x80, alpha 1) or `0x8080_8080`, filled into the 256-byte
+   buffer by a 64-iteration dword loop, gated by `VICTORY_NEUTRAL_OPAQUE` (on
+   unless "0", `crate::toggled!` as at :11668); reword the docs to RGB/alpha.
+   No consumer reads the value (`copystat.rs:1173` mentions the switch in a stats
+   description only); not a translation input, no KEYED/cache change, no play
+   default. **IMPLEMENTED (a-shader-rt):** `neutral_fill(opaque)` in
+   `descriptor/host.rs` (0xFF80_8080 / 0x8080_8080), 64-dword fill of the
+   256-byte stand-in gated by `VICTORY_NEUTRAL_OPAQUE`, docs reworded to
+   RGB/alpha. Test `the_neutral_stand_in_is_opaque` passes under Wine (1
+   passed); sabotage the true arm to `0x8080_8080` -> red (`left: 2155905152,
+   right: 4286611584`); windows-target xwin clippy/check green. No fps claim.
+4. **TWIN_BIAS** (mandy `1bb188cf5`/`de66085aa`, GitLab `3efc135`; verified plan,
+   a-mandy; `VICTORY_TWIN_BIAS=1`, off otherwise). Unaligned 16-byte twins keep
+   the bytes before them (`from = start & !15`, bias 0..12, multiple of 4) instead
+   of going null; the shader adds the bias to every raw offset. Premise: the
+   measured claim is the counter (165-726 null twins/frame -> 0 on an RX 6800, up
+   to ~1,100 biased); the distant-trees fix is inferred, not visually confirmed.
+   Under vkd3d-proton `move_raw` fails, so every unaligned twin is null here —
+   this is a live visual fix for Proton, not just AMD.
+   Host (`descriptor/host.rs`): `TWINS[3]` -> `[4]` :6684; thread-local
+   `TWIN_BIAS` + `take_twin_bias`/`with_twin_bias`/`settle_twin` after :6685;
+   replace the two inline null branches at :6852/:6976; `make_at` :5390 writes
+   the biased stride word before `stand_in`/`put` (the `de66085aa` publish-order
+   fix; do not keep the current `write_stride` at :5399 after `put`/`twin_made`);
+   `make_listed` :5429/:5449; fast path
+   :6112; clear at `make_twinned` :7212. `descriptor.rs:970-981` counter line;
+   `shader_cache.rs:67` 47 -> 48 + the name at :114 (KEYED).
+   Translator: `emit/shader.rs:36-37` `VIEW_BIAS_SHIFT=24`/`VIEW_BIAS_MASK`;
+   `twin_bias_on()` after :321; `emit/lower.rs` fields :482/:1788, `raw_twin`
+   :8886, `twin_bias_of`/`twin_handle`/`add_bias` after :8914, `handle` arms
+   :8768-8869, every raw load/store/atomic through `buffer_op` (full list in
+   a-mandy's report; incl. `emit/intersect.rs:519`), constant decision :7975,
+   `cbuffer_dword` :8132, `slot_stride` :9084, straddle clamp :13814,
+   `emit/descriptor_data.rs:445`. **Do not copy the GitLab `settle_twin`
+   verbatim: its `staged(false,1)` predates our `beside(twin)` fix (:6693,
+   comment :6686-6692) and would regress the off path to null for every unaligned
+   list-view twin.** Off stays byte-identical (guard the straddle clamp and bias
+   reads with `twin_bias_on()`); bias values are descriptor data, so one
+   translation serves 0/4/8/12. Tests: host packing, the lower switch test
+   (`lower/tests.rs:370` style), GPU `emit/twin_bias_tests.rs` (assert `ran > 0`,
+   no silent skip), mandy's sentinel/wrap and `listed_raw_tests`; sabotage each.
+   A/B: the `raw twins ...` INFO line — off L=unaligned, on L->0 for
+   `by % 4 == 0` with B rising; sub-dword twins stay null by design. Publish
+   order and the `0xFFFF_FFE0` sentinel clamp (port the code, not the message's
+   `0xFFFF_FFF0`) are the correctness-critical parts. ~100 core lines.
+5. PAGE_ASK (VIctory-Neo): 17 -> 3 ms title fault time a frame, ~20 lines, but
+   their own notes say do not port now (mandy measured no gain); our FAULT_ASK is
+   the other fault fix and already default.
+6. **TEXTURE_LOOK_MS (verified, a-mandy; revictory `draw.rs:7413-7443`,
+   :7464-7483, branch :3390-3405; GPL-3.0-or-later)**. Ours computes the cap in
+   frames: `draw.rs:4331-4340` `most = (4000 / took).clamp(16, 256)` where `took`
+   is ms since the previous pass — the pass runs several times a frame, so `most`
+   is almost always 256 frames (9.5 s at 27 fps; the revictory comment records
+   13-18 s at 14-20 fps). The wait metric is not in `texture.rs`: `SERVED`
+   (`descriptor/host.rs:2758`, `note_served` :2551-2570; printed
+   `host.rs:16612-16627`), frames-since-write with a max. Revictory makes the cap
+   time-based: `look_ms` reads `VICTORY_TEXTURE_LOOK_MS` (>0 ms; else
+   `LOOK_CAP_MS=1000` when `VICTORY_TEXTURE_LOOK_CAP` is on, default), then
+   `most = (ms / frame_ms).clamp(1, 256)` with a mean-ms/frame helper
+   (`frame_ms`, absent here). Port ≈45-50 lines because `frame_ms` must be added;
+   opt-in `VICTORY_TEXTURE_LOOK_MS` first, default-on LOOK_CAP only after an A/B.
+   It is a behaviour change, not just a metric (their data: nine in ten waited
+   slots' last look found memory, and looks are cheap, ~1,000/frame with 1-3 ms
+   of uploads). Falsifier: with `LOOK_MS=1000` (or LOOK_CAP on), `SERVED[5]`
+   max/mean unchanged, or texture-pass time rises without waits falling -> the
+   look cadence was not binding (notices bring memory) and it buys nothing;
+   grey-stand-in latency is the visual check. The Looked/Noticed histogram
+   (`texlate.rs`) is optional extra; `SERVED` already gives the frames side.
+7. **View-notice cluster 3/4 (verified in our tree, a-mandy; ~60-80 lines)**.
+   Both bugs are present, confined to the `PAGE_WRITTEN` path. (3) Dropped
+   notices: `page_written` (`descriptor/host.rs:1053`) clears all ranges at
+   `MOST = 1 << 15` (:1058, :1070-1073) and never revisits them. (4) First heap
+   wins: `texture_slots_page_written` (:4027) does `mem::take` (:4028), so the
+   first `HostHeap` consumes every notice (one heap per shader-visible view heap,
+   `descriptor.rs:144-154`); the `REMAPPED` path already has the correct per-heap
+   cursor (`remap_cursor` :290, `refresh_remapped` :3944-3990, `RemapQueue`
+   :1082-1195). Unified fix: make `PAGE_WRITTEN` a `Mutex<RemapQueue>` (record
+   instead of push/clear), add `page_cursor: Mutex<u64>` to `HostHeap` beside
+   `remap_cursor` (:290, init :3483), and in `texture_slots_page_written` take
+   `snapshot(*cursor)`; `None` (the heap lagged past evicted ranges) -> full
+   rescan via `placed.by_slot.keys()` as `refresh_remapped` does (:3950-3962);
+   set the cursor to latest; `PAGE_WRITES[1]` counts evicted ranges.
+   `BAKE_PAGE_WRITTEN` (:1028, :4053) may keep `mem::take` (bakes only). Tests:
+   two heaps, one `page_written`, both `texture_slots_remapped` must make their
+   slots due (sabotage: restore `mem::take` -> second heap fails); overflow past
+   MOST then a slot in a dropped range must rescan (sabotage: remove the `None`
+   branch -> slot not due). Falsifier: `({dropped} dropped)` at
+   `host.rs:16778` must be >0 for row 3, and row 4 needs >1 view heap with
+   `PAGE_WRITES[0] > 0`.
+8. **NAN_SCRUB_STORE_INF** (mandy `b8bd37111`, fork `4c970aa`; verified,
+   a-foxhound). **Premise correction:** the translator default is off
+   (`lower.rs:143-148`, bitwise scrub :4297-4318), but `play.rs:119` sets
+   `VICTORY_NAN_SCRUB=1` for `victory play` (`run` does not), so both bugs are
+   reachable on the default play path. (a) Every image store is scrubbed as a
+   float (:12851-12854, `textureStore.f32` :12864), so an integer/mask word whose
+   bits read as NaN stores 0; ours is broader still (abs >= 0x7F800000 zeroes
+   every payload and 0xFFFFFFFF). (b) `IUGE >= inf` zeroes +/-infinity at the
+   colour exports (:14384/:14394) and float stores, so an overflowed 16-bit
+   channel turns green/blue and the sun disc goes black. Port: `nan_scrub_bits()`
+   and `nan_scrub_holds_infinity()` after :148, `HALF_MAX = 0x477F_E000`; extend
+   `scrub_nan` (:4301-4306) to hold an infinity at HALF_MAX of its sign; add
+   `scrub_nan_bits` (scrub only 0x7FFFFFFF, 0x7FC00000 +/- and infinities) and
+   change :12853 to it; KEYED 47 -> 49 with the names after `VICTORY_NAN_SCRUB`
+   (`shader_cache.rs:67`, :89). The fork's test is `emit/size_tests.rs` (+108,
+   hardware and WARP; we have that file, `mod.rs:124`). Both switches default
+   off, so no default changes until an A/B sets them; the one-line alternative is
+   `play.rs:119` -> "0" (brings back the black blobs the scrub was added for).
+   **IMPLEMENTED (a-shader-rt, 2026-12-02):** `nan_scrub_bits()`,
+   `nan_scrub_holds_infinity()`, `TEST_NAN_SCRUB*` and
+   `const HALF_MAX: u32 = 0x477F_E000` in `lower.rs`; `scrub_nan` holds an
+   infinity at HALF_MAX of its sign; `scrub_nan_bits` scrubs only 0x7FFFFFFF,
+   0x7FC00000 of either sign and the two infinities and falls back to
+   `scrub_nan` when `VICTORY_NAN_SCRUB_BITS` is off; the image-store loop at
+   :12851 calls it; KEYED 47 -> 49 with the names after `VICTORY_NAN_SCRUB`
+   (`shader_cache.rs`); the fork test is ported to `size_tests.rs` (+108).
+   Evidence: `cargo test -p victory-shader --lib` 346 passed / 0 failed / 2
+   ignored; the two scrub tests 2 passed; holds branch sabotaged -> red at
+   `tests.rs:1422`; bits switch sabotaged off -> red at `:1447`; xwin
+   clippy/check for both crates green. Caveats: (a) the fork distinguishes
+   `floats.contains_key` from unknown bits per channel; ours calls
+   `scrub_nan_bits` for all four channels (with the off fallback) and the
+   ported cases still map correctly — keep unless the fork's per-channel split
+   is wanted; (b) the ported GPU test passes under Wine but vacuously (`no SM
+   6.6 warp/hardware device`), so the shader builds but the bit readbacks need
+   a Windows rig/WARP; (c) a stale build-script artifact had baked a foreign
+   `CARGO_MANIFEST_DIR`, so `cargo clean -p victory-shader` was run for the
+   windows target and host (4.3 + 2.6 GiB; all lanes rebuild, no source
+   touched). Unverified in a run here; `is_nan_f32` exists at :4479.
+Outside the four buckets, the largest measured numbers in the notes:
+- **ALIAS_CAST +16.1% / ALIAS_DIRECT +15.5%** (session G, RTX 5090; fork
+  `cfb8ed2`; verified plan, a-xmem). ALIAS_DIRECT exists here off
+  `texture.rs:461-474` (one texture->texture copy); ALIAS_CAST removes the alias
+  copy entirely: the R32_UINT/SINT host copy is created through
+  `ID3D12Device10::CreateCommittedResource3` with R9G9B9E5 among its castable
+  formats, and the placed R9G9B9E5 view gets an SRV on that resource. Device
+  gate: Device10 + EnhancedBarriers + RelaxedFormatCasting; vkd3d-proton
+  implements CR3 with a mutable-format compatibility list and reports both TRUE
+  (`vkd3d/resource.c:313-370`, `device.c:9549`), so Proton is not a blocker.
+  Port: fork `texture.rs:426-560` -> ours near `direct()` :468-478 (+1228 lines,
+  ~700 of tests); `HostTexture.castable_r9g9b9e5` + creation branch after the
+  alias_rt return, before the plain creation `resource.rs:5040` (+156); `fits`
+  `descriptor/host.rs:6994` gains the castable early-true and `make_twinned`
+  :7207 the cast path before `host_copy` (+374); serial invalidation in
+  `HostHeap`/`make_listed`; `draw_writes_texture` guard at bind :2929, read skip
+  :7868, mirror-skip :4790, table key :6113 (+279); host.rs +2 diagnostics line.
+  Expected here: the ALIAS island is ~8.4 ms/frame (`texture.rs:463-465`, card
+  stamp :641) against 149/208/588 ms frames = 1.4-5.6%, not the fork's 16.1%
+  (different scene/machine). **Zero-code first: read the ALIAS island on the
+  card-time line in the heavy scene; if ~8 ms, port default-off and A/B
+  `VICTORY_ALIAS_CAST=1`; if near zero, skip.** Falsifier: ALIAS island flat,
+  `supported=false`, changed light/probe values, or flat frame time. Risk: SRV
+  creation is void-returning, so a bad cast descriptor is a device-removal risk;
+  GPU value tests are the guard. No shader-cache KEYED change (DXIL unchanged).
+- **PAIRED_FOR — restore the two dropped reflection passes (verified plan,
+  a-xmem; not an eyes/strips fix).** Fork `59176ed` on main (`718d9145`, merge
+  `15f27b2`); re-author from mechanism (GPL lineage, ideas only). Premise
+  corrections: (i) the fork's glowing eyes/red-green glass strips were fixed by
+  `VICTORY_ALIAS_TARGETS=0` alone (`NEXT-SESSIONS-AND-BATCH.md:67`), and our
+  alias targets already default off (`crates/victory-gpu/src/alias_rt.rs:49`,
+  opt-in `v=="1"`), so expect "reflections more complete", not an eyes/strips
+  change; (ii) the +6.5% is one noisy RTX 5090 run at the boat (25.70 vs 24.13
+  fps, `PLAYTEST:303`; part-2 base noise +1.9%, part-2 vs part-1 +6.1%,
+  `:312-313`, so ~+4.6% over base2), and two enabled passes should add work —
+  expect ~0 on the 5070, maybe slightly slower. Real defect: both hashes sit in
+  `WIDE_SKIP_DEFAULT` (`crates/victory-shader/src/emit/lower/analysis.rs:329-336`),
+  the wave-wide fallback is refused (`emit/mod.rs:830`), so their dispatches are
+  dropped (runtime "dropped N draws or dispatches" `host.rs:16831`).
+  `71883e40620a567a` = `CS_TemporalResolve2_Opaque_FrameStatistics` (30
+  branches, LDS read/read2/write/write2/add/or); `34992f2b65a789a5` = the other
+  reflection pass (41 branches). Each console wave64 runs as two host wave32
+  lanes per thread. Phase A only (fork `59176ed`, ~1,470 core + ~650 Linux
+  tests): new `emit/lower/paired.rs` (~945 ref lines: `accesses_lds`,
+  `supports_paired_lds`, `paired_lds`, `swap_lanes/both/put_lanes/launched`,
+  `paired_inst/mirror/paired_cross`, `paired_section_inst/paired_wave_shape`,
+  f64 half-tree joins, `paired_named/parse_paired_for`). `lower.rs` hooks
+  bottom-up: `:14880` strict joins, `:14543` refuse a twin branch not
+  all-Uniform, `:10504` `v_writelane` `lane&63`, `:9187` refuse LanePhi
+  per-lane descriptors, `:6869` group wait true, `:6393` paired LDS (title
+  bounds, first-thread init), `:5661` `cs.threads`, `:5386/:5312/:5277` both
+  lanes + waveAny/AllTrue, `:4768` `console_lane` `twin.is_none()`, `:4751`
+  lane+32 upper, `:4694` `wave_base` xchg+first-lane+64, `:4095` ballot both
+  waves into `xy.1`, `:4075` whole, `:2601-2688` run both lanes (`block_phis`),
+  `:1895`/`:1575`/`:1440` fields (`half_meet = !paired`; new CS arm
+  `waves=product/64`, `threads=[32*waves,1,1]`, LDS+1 for `waves>1`), `:768`
+  `PAIRED`/`with_paired_lanes`, `:667` `twin/upper/lds_last/lane_scalars` +
+  `LaneState`, `:36` module. `emit/mod.rs:739` `paired_form()` attempt (checks:
+  no spill, threads 0<..<=1024 %64, no entry back-edge, LDS+4<=32 KiB, every
+  LDS op supported, `group_sync()!=0`; `structure_wide` widening non-Uniform
+  branches; `io::raise`; `resource::track`; `take_needs`/`set_needs`;
+  `WAVE64-PAIRED` lines under `VICTORY_WAVE_WHY`). `bitcode.rs:95-105`
+  `FpExt=8`; `shader_cache.rs:67` `VICTORY_PAIRED_FOR` 47 -> 48 (Phase A KEYED);
+  `translate.rs:777` wrap the offline emit in `with_program`; tests
+  `paired_lower_tests.rs` +549 Linux, `paired_tests.rs` +486 Windows
+  type-check, `lds_loop_tests::tile` -> `pub(super)`. Split: B `6ad84ee`
+  exactness (+~716) not needed for these two; C `8ff0d5b` per-program key (+99,
+  recommended, seam `variant_key` `shader_cache.rs:396`); D `2485198`
+  WAVE_BASE_FLAT (+233, independent). Tests (`TEST_PAIRED_FOR = Some(Ok)` so a
+  silent skip fails): unnamed bytes identical with the switch unset; named
+  fixture `wave Some(32)`; lane-varying branch both paths; ballot/reduction at
+  lane 40/37; LDS bounds past-end reads 0; LDS order sync; `v_readlane 101` ->
+  host lane 5; refusal `ds_add_rtn`; sabotage each once. Risk: wave-value
+  combination is silent corruption; our `half_meet`/`pairs`/`uav_ord` must be
+  gated (verify no `wave_size=64`). A/B: `VICTORY_WAVE_WHY=1` must print
+  `WAVE64-PAIRED ... wave Some(32)` for both hashes, nothing refused; switch
+  off byte-identical (two base runs, fork noise 1.9%); switch on changes only
+  those two DXILs and only reflection content; fps ~flat. Port A (+C),
+  named-only, translator default off, `play.rs` after the picture A/B.
+  `VICTORY_HEAP=mi` (+4.9%) is within noise; the Hydra detail settings are a
+  play choice (draws -34%, preparing 37-44 -> 19-25 ms, with pop-in). Nothing
+  new for d9978 or the relay fetch: the notes contain no d9978 run; R6 group
+  pack remains the only d9978 lever in the roadmap.
+
+## Heavy-frame backlog (instrumentation first, then decide)
+1. Direct-dispatch launch size: `VICTORY_GPU_TIMING`/`VICTORY_GPU_TIMES` diagnostics
+   build, `draw.rs:5098` dispatch XxYxZ, `op_text` draw.rs:5542-5547. Known from the
+   2026-12-01 dumps (a-shader-rt): group 8x8x1 / 64 threads; a full 2560x1440 launch
+   would be 57,600 groups, while indirect records peak at 465/663; native loop bounds
+   17 and eq-2, the emitted 4096 `LOOP_LIMIT` is never reached; one barrier
+   (`s_barrier` — the "2 barriers" count was call+declare). The 0.08 ms / 449 ms
+   anomaly is resolved: different run, menu pipeline; d9978's row is 445.17 ms per
+   binding. Residual question: dispatch vs post-dispatch wait inside that binding
+   window. IMPLEMENTED, verified, uncommitted (a-sync, 2026-12-02):
+   `DISPATCH_END = 14` after `FULL_WAIT` (:38), `KINDS` 15, NAMES tail "end of a
+   dispatch" (:43), test assert `DISPATCH_END == KINDS-1` (:272); the stamp is
+   inserted at `draw.rs:5130` immediately after the
+   `unsafe { list.list.Dispatch(x, y, z) }` at :5129. Release-safe
+   (`card_stamp_for` `host.rs:12215-12222` has no `#[cfg]`). Evidence:
+   `cargo xwin check --locked -p victory-gpu --all-targets
+   --target x86_64-pc-windows-msvc` EXIT=0 (log
+   `/home/sanjxz/vic-static/cardtime-xwin-check.log`); the `#[test]` is only
+   type-checked on this host, no run claimed. Every other `.Dispatch(` site
+   (52 hits, 21 files) classified: title direct = draw.rs:5129 (now stamped;
+   DISPATCH at :5096); title indirect goes through ExecuteIndirect and is
+   already stamped INDIRECT_DISPATCH/INDIRECT_DRAW :7207; our clamps, card
+   steps, internal passes, replay and tests are deliberately unstamped
+   (list-level stamps CLAMPS :6926, CARD_STEPS :1826). Missing the draw.rs
+   insert would leave an unused const — clippy `-D warnings` catches it, the
+   card_time test does not. One run with `VICTORY_CARD_TIME=1
+   VICTORY_CARD_TIME_EVERY=1`, then read `card time of a timed frame by kind`:
+   `dispatches X ms (N1)` vs `end of a dispatch Y ms (N2)`. Rule: the d9978
+   by-pipeline value Z ~445 ms with global Y ~0 and N1 == N2 -> the dispatch owns
+   the row, H4 dies, target H1/H2/H3; large Y -> a post-dispatch wait or
+   un-stamped segment work; Z << 445 -> the bind row was inflated elsewhere.
+   Caveats: the by-pipeline map is keyed by pipeline alone
+   (`card_time.rs:79,171-173`), so the d9978 row is labelled "dispatches", its ms
+   is X+Y and its count is twice the dispatch count — the split exists only on
+   the global by-kind line. Both stamps share `MOST = 4096` slots (one reserved
+   for the close stamp): 2,047 dispatches keep both, the 2,048th's end stamp is
+   refused and the tail is charged to the last kind — N2 < N1 means truncation,
+   distrust the tail (d9978's list is one dispatch, so it should not bind).
+   Cost: one extra EndQuery per dispatch on timed frames only. Launch dims need
+   the diag build: `--profile diag --features diagnostics`
+   + `VICTORY_GPU_TIMING=1`, grep `slow list command.*dispatch` for
+   `dispatch {x}x{y}x{z}` (~10x frame cost, dims unaffected).
+2. Indirect groups: clamp-shader UAV dump (`indirect.rs:81-225`); `ran_indirect`
+   `draw.rs:7252` identifies the kind; mesh aggregate cannot test d9978.
+3. Per-lane depth: `VICTORY_SHADER_LOOP_LIMIT=64` (`emit/mod.rs:163-171`).
+4. Tooling: xmem PR #134 `VICTORY_LIVE` (per-pass skip/census + A/B turns) is a
+   measuring aid toward attributing the 445 ms dispatch; ours has `VICTORY_AB` but no
+   skip-by-name.
+5. ec982a `CS_DepthCopy` is 11.2 ms typical but has no census/DXIL dump in
+   `/home/sanjxz/vic-static`; measure before drawing conclusions.
+6. d9978 gather reorder (H2; plan verified, a-shader-rt). A post-lowering bitcode
+   pass (`emit/bitcode/opt.rs`, pass bits + `optimise` :458, run from
+   `emit/shader.rs:832`) moves the trio's contiguous read-only run (handle chain +
+   three `textureGather` + extractvalues, dump `%2596..%2620`) to just after the
+   quartet's extractvalues at dump :2825, so the driver can issue four gathers and
+   use a partial wait instead of issuing the trio behind a full `vmcnt(0)`. Rule:
+   move only `Attr::ReadOnly`/`Effect::Pure` instructions; stop at any write,
+   store, atomic or `dx.op.barrier`; every operand must dominate the new site
+   (`%7` at dump:80, `%2420`/`%2413`, `%2430` do); DXIL SSA has no
+   destination-old-value reads. EXEC: the trio follows the 0x1284 restore, so its
+   guard equals the quartet's; never move the `s[24:31]` triples across
+   `s_cbranch_execz` 0x14dc. Do not reorder the native ISA (a full wait after the
+   trio would cover all four and delay the first consumer). Offline validation:
+   `victory translate` on
+   `/home/sanjxz/vic-static/census-containers/d9978c76c746d809.dxbc` against the
+   baseline `__d9978c76c746d809_..._Cs.dxil` (92,084 B): 40 `textureGather` /
+   34 `sampleLevel` / 16 `textureLoad`, identical operands and uses; only call
+   positions move. Test: a synthetic `NativeProgram` in the `emit/mod.rs:2694-2703`
+   style asserting trio-before-consumer order and operand identity; sabotage
+   disables the pass -> red. Bound: 150 waves (115,200 wave32 warps, 16 warps/SM
+   at 115 VGPRs); static exposure 0.24 ms at G=10/L=400 (0.14 ms for the six
+   quartets actually present), so 445 ms would need ~744k cycles/group — the loop
+   trip count or throughput must explain it. Falsifier: reordered card time
+   unchanged or worse, or any picture difference -> H2 dead. Gate H2 on the
+   DISPATCH_END split in item 1: it only matters if the dispatch owns the row.
+Either outcome is still the title's work; R0a and the R1 translator forms are the
+near-term levers aimed at the same asset family.
+
+## Open-PR sweep notes (2026-12-02)
+- foxhound: 72 open PRs, `gh` access fine. Applied 381, 287, 404, 291, 276+327, 397,
+  387. Not applicable: 402/398 (ports of ours), 411/409/388 (our DXC fallback
+  `hlsl.rs:60-83`), 399/337 (already ours), 383 present-aside (FG only; part 1 already
+  ours `streamline.rs:2147-2176`).
+- VIctory-xmem: 41 open PRs. Applied #133 (R0b), #110 (R4). #3/#1 stability only; #109
+  already fixed; #44 skip (R7); #136 RADV-only (`VICTORY_PAGES`); #134 `VICTORY_LIVE`
+  is a measurement tool.
+- ReVIctory: 5 open PRs. #3 is **not applied here** (no `VICTORY_SECTION_MB`;
+  the earlier "Applied #3" was wrong) — it is the port-now item, plan above;
+  #7 is panel observability only; #4 (640x480), #5 (Series S host FidelityFX;
+  ours as `VICTORY_PC_FSR`, FSR3-FG gap), #6 (docs) — none speed up our 1440p
+  DLSS path.
+- Leila: 1 open PR (#5, launcher install dir, +1/-1) — nothing.
+- foxhound #379 unwatched differential uploads: not in this shot (82,204 ranges /
+  34.2 MB, avg 416 B — a 16 MiB whole-copy range cannot fit); check other scenes.
+  #357/#372/#395 are portable host-side wins but matter only when the card idles
+  behind the submitting thread — ours does not.
+- xmem #126 PAGES_CPU_QUIET: reads from the card 550 MiB/4.8 min -> 18 MiB, copy
+  10.9 -> 2.1 ms — corroborates the fetch target but is their page-residency model
+  (`um/residency.rs`), absent here.
+- SandBar-developer/VIctory-SandBar: 0 open PRs.
+- Our upstream could not be checked: `GraphQL: Could not resolve to a Repository with
+  the name 'trustno1-coder/VIctory-NVIDIA'` (DMCA-blocked, HTTP 451 since
+  2026-12-01T18:46:46Z). Fork PRs claiming to port our #1938/#1939 could not be
+  cross-checked directly.
+
+## Not worth doing (measured or contradicted)
+- SandBar RT / present smoothing / relay-ahead / SUBMIT_FRAMES when card-bound (their
+  docs: fps unchanged within noise; mandy: no gain when the card is the wall).
+- Memory pressure as the 445 ms cause (our VRAM correlation refuted).
+- Control-flow/bounds/texture translation inflation (offline DXIL 1:1 vs native ISA);
+  the separate exact-float-emulation term is R1a's open question.
+- Global `DONE` broadcast, guard_ahead, worker-count caching: cheap cleanups only.
+- ReVIctory cold GetWriteWatch skip: their 11.2 GB/12 ms -> 5.1-5.7 ms measured in RT
+  steady state on AMD; with hardware RT our arena traffic should be far lower —
+  measure at `timeline/hooks.rs:185` before porting.
+- Leila #4 working-set trim (`VICTORY_TRIM_BELOW_MB`): 6 GB more free RAM, fps
+  unchanged 27.4-27.6; paging remedy only.
+- a-sync's dead list: rehash runs (`host.rs:4511`; `card_batch:4463` already joins per
+  copy, <1 ms); land_capture (removes the fetch round-trip, not the bytes; neutral
+  under the bandwidth hypothesis); any submission-lock/relay_wait/land/recycle change
+  (measured neutral).
+- mandy addendum ruled out: #2688 double-buffered barrier halving (d9978's DXIL has
+  2 barriers total, `emit-d9978/dump-d9978c76c746d809.txt` — no effect); #3016 dynamic
+  slots (try 524,288 only if the "exhausted-table" counter `draw.rs:1654-1657` is
+  non-zero; run M had none); #2952/2981/2091/3002 already local or not applicable;
+  #2800/#2822 wall-time/startup only.
+- xmem checked-not-missing: #43 `USER_MEMORY_CARD` absent from our translator
+  (`memory_ready` gated on `SLOT_MEMORY`, `draw.rs:2970`); #13 early depth already
+  (`emit/mod.rs:219,243,1957`); #67 placed-before-copy twins already (`list.rs:1873`);
+  #31 no gain (22.6 -> 20.8 fps); #114 shutdown only; #26 audit/input; #68 FSR FG
+  already ours; #47 per-level GPU-written bookkeeping is correctness, not fps; #106
+  learned read-ahead only helps cold streaming on slow disks (NVMe resident scene: no
+  effect). xmem's `um/`, `pull.rs`, `gpuvm.rs`, `material_demand.rs`, `memory/card.rs`
+  are Linux/RADV-only; `jobs.rs` has no gap; `pipeline/variants.rs` only first-use
+  hitches.
+- vkd3d layer as the 15-17%: closed. Our own A/B (`VKD3D_CONFIG=no_descriptor_heap`,
+  `docs/linux-proton.md:298-303`) fixed the Xid 31 fault 4/4 with no measurable frame
+  loss, and our shaders are the exact SM 6.6 bindless pattern that path serves;
+  VKtory's controlled fork agrees copies/copy-back dominate. Do not spend a rig run
+  on the descriptor-heap direction.
+- Wholesale Vulkan backend port (VKtory/alseif0x): ~50k of victory-gpu's 94k lines
+  are D3D12-coupled; the reusable core is `draw.rs` State + mapping (~4-5k lines),
+  S2 port + S4 rewrite is 5-8k new lines; the fork's NVIDIA support is unfinished
+  (issues #168/#159/#161/#179/#158), and a wholesale backend gives up Windows-native
+  D3D12/Streamline/DLSS/FG in the same binary. Their own fork experiment also shows
+  removing copies alone did not raise fps.
+- AMD `IAmdExtD3DShaderIntrinsics_IntersectBvhNode` (vesper's RT path): vendor
+  extension with no NVIDIA equivalent, and their NVIDIA fallback (software node
+  tests) is behind our 14/14 full-loop DXR RayQuery lift. Running the title's 52
+  BVH-builder programs is equally moot — we build host BLAS/TLAS and already match
+  their 1536 MiB BVH cap (`hwrt.rs:833-867`).
+- a-shader-rt's exclusions: `VICTORY_INDIRECT_MERGE` merges nothing (5,109
+  executions a frame typical, 7,636 heavy; "0 could join"; ~60% arrive "after the
+  title changed their binding"); wave64 folding is dead (wave64 = 0 in all four
+  heavy programs; `docs/wave64-folded.md` 18.0 vs 18.3 ms); pipeline creation and
+  compile are clean in steady state (translations 0-9 ms, all cache hits, masked
+  twins lazy — the 36.6 s world-entry frame is the title's own load).
+
+## Licensing
+Our tree is GPL-3.0 (`LICENSE`). `foxhound` GPL-3.0-or-later, `revictory` and `leila`
+GPL-3.0-or-later/GPLv3, `mandy` GPLv3, `VIctory-SandBar` GPLv3. Ideas may be
+reimplemented; keep per-feature attribution comments and never copy code without
+them. **Title patch bytes (R0a) are game data — never commit; verify by length +
+BLAKE3 in the loader pattern.**
+
+## Watchlist new-fork wave (2026-12-02, in progress)
+PortWatch race ranks: VIctory-xmem 78.5%, ReVIctory 70.8%, mandy 69.5%, Leila
+68.8%, eikkapine/victory-amd 65.8%, foxhound 61%, Whiplash-NVIDIA 60.9%, vesper
+59.8% (RT on), NVIctory 41.4% (RT on). A Dec 1 DMCA wave removed VIctory-NVIDIA
+(ours; 60.6% last score, 782 testers) and many forks (~7,900 repos). Assigned:
+- eikkapine/victory-amd (race #5) — a-xmem: **done**. Single squashed commit
+  ("jaxe: Xbox Series compatibility layer", 2026-12-01, `a60ac13`, no history);
+  same VIctory lineage with `jaxe-*` crates, GPL-3.0-or-later; the "amd" name is
+  misleading (D3D12 on Windows, Proton on Linux). Barrier joining is the same
+  xmem item already in R5; new here only texture level store (R4, pop-in) and the
+  relay fetch guard (R2b item 2, stability). Part 2: static-sampler order,
+  water-tile wave32 fix, descriptor-store marking, heaps-at-submit, WC no-back,
+  in-place memory, Wine section handling, DSP and Agility staging are already
+  ours; its RT builder input readiness is covered by our BLAS shadow refresh
+  (`hwrt.rs:3493,:3552,:3670,:3757`).
+- monte-alt/vesper (race #8, RT on) — a-mandy: **done**. GPL-3.0, our architecture
+  renamed. RT via the title's own 52 BVH-builder programs plus AMD's
+  `IAmdExtD3DShaderIntrinsics_IntersectBvhNode` node test (`shader.rs:90-103`);
+  NVIDIA fallback is software node tests (`host.rs:1295-1305`) — behind our
+  14/14 full-loop DXR RayQuery lift, no port. Builder costs them ~40 ms card time;
+  RT-on 19.03 fps on RX 9070 XT. Transferable only: JOIN_PARTS=16 (R5), SEND_OWN
+  pre-warmed slab (R5), CleanCache (low: ~0.7 ms/frame here). Their
+  `VESPER_BVH_MAX_MB=1536` equals our BLAS cap (`hwrt.rs:833-867`).
+- n-romanovich/NVIctory (race #9, RT on) — a-foxhound: **done**. GPL-3.0-or-later,
+  HEAD `5a4f6d30`; NVIDIA-only fork with software RT only (no DXR/RayQuery/TraceRay
+  anywhere — its "RT" is the title's Wave32 compute). CPU/host-bound, not card-bound
+  (4x pixels for +7% time); most of its NVIDIA work is already ours. New here:
+  fault drain + prefetch, BCPack cap (R10). Reject its `VICTORY_FRAME_CLOCK`
+  (dilates title time). Its 2.3 fps table entry is our build `df2daaf`, scene/settings
+  differ — not comparable.
+- Whiplash-NVIDIA/AMD — a-mem: **done, RT-off**. The canonical account is gone; five
+  third-party mirrors are live (vishhhh999, ldx-007 `c6387c8`, MogroWang, ItsYusei99
+  `fc05f1c`, FullMetalMaster). No `hwrt` module; its docs call native DXR "not
+  practical"; play defaults to the ambient stand-in (`VICTORY_AMBIENT=0.8`). The
+  60.9% race figure is not RT-on; only profile deltas transfer (R12).
+- Leslie-d-a/VIctory-NVIDIA-HWRT — a-mem: 451 DMCA, but the content survives in our
+  own port (`hwrt.rs:15-18`, credits `61e389e0`+`5f55bca8`, original dakisback2) and
+  the author's reachable `dakisback2/VIctory-Nvidia-Linux` (GPL-3.0, pushed
+  2026-12-02: hwrt 3,467 lines, rayquery 8,698 lines, RTX 5080 + Proton-GE,
+  `VICTORY_HW_RT=1` default). Nothing to recover; only newer fixes to diff.
+- kc01-8/VIctoryNVIDIALINUX — a-mem: 451; survivors `victory-linux/victory-nvidia`
+  (RTX 5070 Ti/Proton-CachyOS, merged 53/67 of CreepyTobi's fork) and
+  BoyfriendOfMandy (above).
+- Slaktarn700/SlaktarnVI — a-mem: reachable, Linux+AMD only; RT works but slow with
+  picture problems. Its Proton patches and `VICTORY_BATCH_BUFFERS` are the
+  transferable parts (R12).
+- vktory6/VKtory (Vulkan backend, Linux/RADV) — a-sync: **done, watch only**.
+  GPL-3.0-or-later, HEAD `d59b4f8a`, "not ready to play"; replaces the D3D12 host
+  with greenfield/vkback (34.5k lines) + umem, title memory as dma-buf BOs at fixed
+  CPU addresses, DXIL via dxil-spirv. 17-23 fps on an RX 9070 XT (RADV) — different
+  scenes, not comparable to our 150/206/594 ms. Its controlled vkd3d-proton fork
+  (`victory/inplace`) placed 4,151 buffers/903 MB with 0 failures and a correct
+  picture, yet fps fell 15 -> 7.5 (inconclusive: 3-5 GB MemAvailable, 2,470 ranges
+  not umem) — the only controlled split of a D3D12-on-vkd3d frame, and it says the
+  layer is not the 80-85%: copies/copy-back are. Also found alseif0x/victory-vulkan
+  (pure-Rust Vulkan backend): calls winevulkan from the PE and imports host RAM with
+  `VK_EXT_external_memory_host` — 16 MiB in 2.67 ms, 2,097,152/2,097,152 dwords
+  verified in 4.68-6.20 ms, zero vkd3d-proton, 12 extensions under Proton — but it
+  covers host-importable memory only (no dma-buf, no VRAM placement), so it cannot
+  carry the title's GPU memory model. No Proton switch bypasses vkd3d for a D3D12
+  title.
+- **codeberg.org/TrustNo1-Coder/Darner — the live upstream** (renamed VIctory-NVIDIA:
+  `darner.exe`, `DARNER_*`, crates `darner-*`), GPL-3.0, HEAD `a7d321b` 2026-12-01,
+  history squashed at `02c89696`. Delta vs our perf/parity `6ae4b202`: 522 files,
+  +82,135/-14,155 (mostly the rename). Post-snapshot delta `02c89696..a7d321b` (19
+  commits, a-mandy): **no commit lowers the 445 ms dispatch**, and the park work is
+  present in effect here. Present: `0537154` texture park counted no room for card
+  copies (`pool.rs:1114-1141` subtracts `shadow::card_room_kept`; at the 80% line
+  with FG, 798 MB of copies' second side fell into PC memory, card 38 -> 113 ms,
+  14.8 -> 6.7 fps — our tree has `card_room_kept` `shadow.rs:483-498` but no park);
+  `463abe4` park percent — ours already sets `VICTORY_TEXTURE_ROOM_PERCENT` 80/86 +
+  `VICTORY_FRAMEGEN_ROOM_RESERVE=1` (`play.rs:534-535`, read
+  `resource.rs:3027/3064`), only the park parameter is absent; `a7d321b` FG-copy
+  half — our copies already run to 97 hundredths and keep their room
+  (`shadow.rs:648/682`). Absent, ranked: preload UI (`a7d321b`,
+  `apps/darner/src/preload_ui.rs:1-526`) makes every pipeline the title created, not
+  only those drawn — useful for reproducing the d9978 set; card ledger `e2675de`
+  (diagnostics; our `card_time.rs`/cardmeter already attribute); `f08e807` root-arg
+  skip (CPU-side, unmeasured — skip); `82aa862` NIS sharpen (off; adds a full-screen
+  pass after DLSS — do not port for R1a). Correctness: `d35ddd0` stand-in view
+  device-loss (~493 lines, `noneutral.rs`) — do not port blind; `853cf3c`
+  `VICTORY_KEEP_BUFFERS` (18 lines, fixes missing plants/shadows for one picture);
+  `c0bb8fb`/`cde612e` history only. Open PRs, all need code before an A/B: #54 DLSS
+  FG present on the sender thread (mean frame 38.7->38.2, 40.0->37.2, 39.9->38.4 ms;
+  frames >=10 ms 41->27%, 31->15%, 43->28%; flicker 116->65 per 1000); #58 FSR3 FG
+  rect read-back sized from motion vectors only (first FG frame failed E_INVALIDARG:
+  buffer 2,073,600 vs 4,285,440 B — correctness); #61 inplace/xmem `SEC_COMMIT`
+  (`DARNER_XMEM_SEC_COMMIT` off, memory placement).
+- **gitlab.com/BoyfriendOfMandy/victory-linux-nvidia** — working R1a `host_float`
+  port (see R1a) and the pipeline-library fix (R4); its notes carry a 45-fork sweep
+  (fixed-trip pixel loops for reflections, cube arrays, release build 17.0 vs 23.5
+  fps under Wine) and the 11 DMCA-deleted repos.
+- **gitlab FermataRest/NVIctory** — same hash as the GitHub clone; the BVH
+  straight-line lead (R4) is its only new item.
+- **gitlab kozmic-group/victory-nvidia-turing** — 8 GB Turing VRAM/submission
+  maintenance (`maintain_pools`, `trim_spare_chunks`, `texture_occupancy`,
+  `eviction_rank`, `texture_placement`, `local_over_budget`; commits `1c0d130`,
+  `37e8c74`); 20.4/24.8 rendered fps, CPU refreshes 22-32 -> 8-13 ms/frame;
+  indirect for our card-bound pass.
+- **github DesignWithTommy/i95-GTA6-PC-Launcher** — archive, not a fork; `vendor/`
+  keeps source for `vendor/nvidia` and `klbf`; a recovery source for DMCA'd repos,
+  no delta.
+- Checked, no lead: lawietryu4/victory-8gb-prs, Ahmet-Dedeler/VIctory-7900XTX,
+  SantaFromFinland/victory-amd-gift, Rtmaz/victory-fork,
+  worldwideraidersroblox/VIctory, Xbygone; GitLab search covered all
+  victory/nvictory names. GitHub upstream returns DMCA 403; Codeberg's search
+  endpoint refuses under load (direct API and clone worked).
+No finding enters the plan until it has repo file:line and a measured effect.
+
+## Sources
+- `/home/sanjxz/vic-research/foxhound` (survey + PR sweep).
+- `https://portwatch-vi.xyz/#watchlist` (race ranks, DMCA state, 2026-12-02).
+- Codeberg `TrustNo1-Coder/Darner` (`a7d321b`), GitLab
+  `BoyfriendOfMandy/victory-linux-nvidia` (`8ef3456`), `FermataRest/NVIctory`,
+  `kozmic-group/victory-nvidia-turing` (a-mandy, 2026-12-02).
+- `/home/sanjxz/vic-research/revictory` (survey + 5-PR sweep, HEAD `925ac0a`).
+- `/home/sanjxz/vic-research/xmem` (survey + 41-PR sweep, HEAD `f7f0360`).
+- `/home/sanjxz/vic-research/leila` (32-patch series on V engine `9300875`, HEAD `2cbc272`).
+- `/home/sanjxz/vic-research/mandy` (`d3d12/docs/findings.md`, `d3d12/docs/switches.md`).
+- `/home/sanjxz/vic-research/sandbar` (`docs/memory.md`, `docs/findings.md`, `README.md`).
+- `/home/sanjxz/vic-research/vesper` (`docs/ray-tracing.md`, `README.md`; GPL-3.0,
+  v0.9.1 `78f54f7`).
+- `/home/sanjxz/vic-research/nvictory` (HEAD `5a4f6d30`; software-RT sibling).
+- `/home/sanjxz/vic-research/eikkapine` (jaxe, `a60ac13`; xmem lineage re-badge).
+- vkd3d-proton README/CHANGELOG 3.1, issue #1922, `libs/vkd3d/command.c`;
+  TechPowerUp RX 9070 XT Windows-vs-Proton; Phoronix descriptor-heap/NVIDIA-595
+  pieces (a-sync).
+- Web (a-revictory): NVIDIA June 2026 path-tracing whitepaper
+  (`NVIDIA-RTX/Whitepapers/pt_performance_whitepaper`), NVIDIA RTX ray-tracing best
+  practices and practical-tips blogs, Microsoft DXR 1.1 post, HLSL `for` attribute
+  reference, vkd3d-proton 3.1 release notes.
+- `/home/sanjxz/vic-research/lowtide-vi` (structural twin-model reference; a-sync).
+- Our measurements: `/home/sanjxz/vic-static/run-notes-20261201.md`, `docs/hdr.md`,
+  `docs/findings.md`.

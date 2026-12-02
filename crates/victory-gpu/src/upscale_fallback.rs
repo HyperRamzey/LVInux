@@ -12,11 +12,8 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::core::s;
 
 use crate::host::Host;
 use crate::streamline::{COLOUR, OUTPUT, Upscale};
@@ -59,25 +56,24 @@ unsafe impl Send for Pass {}
 static PASS: Mutex<Option<Pass>> = Mutex::new(None);
 static RAN: AtomicU64 = AtomicU64::new(0);
 
-fn compile() -> windows::core::Result<ID3DBlob> {
-    let mut code: Option<ID3DBlob> = None;
-    // SAFETY: the source and names live through the call.
-    unsafe {
-        D3DCompile(SOURCE.as_ptr().cast(), SOURCE.len(), s!("upscale_fallback"), None, None, s!("cs"), s!("cs_5_1"), 0, 0, &mut code, None)?;
-    }
-    code.ok_or_else(windows::core::Error::empty)
+fn compile() -> windows::core::Result<Vec<u8>> {
+    // Through `crate::hlsl`, not `D3DCompile` alone: Wine's builtin compiler
+    // drops the source's `[RootSignature]`, so the code held none and
+    // `CreateRootSignature` failed under Proton. The fallback keeps it (and
+    // compiles with DXC where the system compiler refuses).
+    crate::hlsl::compile_for("upscale_fallback", SOURCE, "cs", "cs_5_1")
 }
 
 impl Pass {
     fn new(host: &Host) -> windows::core::Result<Pass> {
         let cs = compile()?;
-        // SAFETY: the blob's own bytes, alive through the calls.
+        // SAFETY: the code's own bytes, alive through the calls.
         unsafe {
-            let bytes = std::slice::from_raw_parts(cs.GetBufferPointer().cast::<u8>(), cs.GetBufferSize());
+            let bytes = cs.as_slice();
             let root: ID3D12RootSignature = host.device.CreateRootSignature(0, bytes)?;
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
-                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs.GetBufferPointer(), BytecodeLength: cs.GetBufferSize() },
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
                 ..Default::default()
             };
             let pso = host.device.CreateComputePipelineState(&desc)?;

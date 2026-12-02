@@ -1823,6 +1823,7 @@ impl Host {
                 copied.push((to.clone(), *dst, *dst + op.len));
             }
         }
+        own.list.card_stamp(crate::card_time::CARD_STEPS);
         #[cfg(feature = "diagnostics")]
         own.list.note_op(|| {
             format!(
