@@ -1,6 +1,6 @@
-# Live performance watch for a VIctory run, in a window of its own (play-rig.ps1 -Watch opens it), read-only:
-# the newest play log in %LOCALAPPDATA%\victory\logs, Windows' commit, the game's processes, nvidia-smi. It waits
-# for victory.exe, reports every -ReportEvery seconds (rendered fps, stalls, memory, GPU), alerts at once on low
+# Live performance watch for a LVInux run, in a window of its own (play-rig.ps1 -Watch opens it), read-only:
+# the newest play log in %LOCALAPPDATA%\lvinux\logs, Windows' commit, the game's processes, nvidia-smi. It waits
+# for lvinux.exe, reports every -ReportEvery seconds (rendered fps, stalls, memory, GPU), alerts at once on low
 # commit, out-of-memory, errors in the log, stalls and GPU heat, and ends with a line for the whole run.
 #
 #   .\scripts\watch-rig.ps1                    until the game ends
@@ -12,9 +12,9 @@
 param([string]$StateFile = '', [int]$ReportEvery = 60, [int]$MaxMinutes = 0)
 $ErrorActionPreference = 'SilentlyContinue'
 try { (Get-Process -Id $PID).PriorityClass = 'BelowNormal' } catch { }
-$vhome = if ($env:VICTORY_HOME) { $env:VICTORY_HOME } else { Join-Path $env:LOCALAPPDATA 'victory' }
+$vhome = if ($env:LVINUX_HOME) { $env:LVINUX_HOME } else { Join-Path $env:LOCALAPPDATA 'lvinux' }
 $logsDir = Join-Path $vhome 'logs'
-$cacheDir = if ($env:VICTORY_CACHE_DIR) { $env:VICTORY_CACHE_DIR } else { Join-Path $vhome 'cache' }
+$cacheDir = if ($env:LVINUX_CACHE_DIR) { $env:LVINUX_CACHE_DIR } else { Join-Path $vhome 'cache' }
 $inv = [Globalization.CultureInfo]::InvariantCulture
 # Plain lines when the output is piped (a log, another program); coloured alerts in a console.
 function Emit([string]$s) {
@@ -46,7 +46,7 @@ function Save {
 function Pct($list, [double]$q) { $a = @($list | Sort-Object); if (-not $a.Count) { return $null }; $a[[math]::Min($a.Count - 1, [math]::Floor($q * $a.Count))] }
 function CacheMB { [math]::Round(((Get-ChildItem $cacheDir -Recurse -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum) / 1MB) }
 
-if ($fresh) { Emit 'watching: waiting for victory.exe (preload, then the game)' } else { Emit 'watch re-armed; carrying on' }
+if ($fresh) { Emit 'watching: waiting for lvinux.exe (preload, then the game)' } else { Emit 'watch re-armed; carrying on' }
 $deadline = if ($MaxMinutes -gt 0) { (Get-Date).AddMinutes($MaxMinutes) } else { [datetime]::MaxValue }
 $lastReport = Get-Date
 $win = New-Object System.Collections.Generic.List[double]     # in-game fps windows since the last report
@@ -58,11 +58,11 @@ $logical = [Environment]::ProcessorCount
 
 while ((Get-Date) -lt $deadline) {
     # --- processes
-    $procs = @(Get-Process victory -ErrorAction SilentlyContinue)
+    $procs = @(Get-Process lvinux -ErrorAction SilentlyContinue)
     foreach ($p in $procs) { if (-not $cmdOf.ContainsKey($p.Id)) { $cmdOf[$p.Id] = [string](Get-CimInstance Win32_Process -Filter "ProcessId=$($p.Id)").CommandLine } }
     $preloading = @($procs | Where-Object { $cmdOf[$_.Id] -match '\spreload\s' }).Count -gt 0
     if ($procs.Count) {
-        if (-not $s.GameSeen) { $s.GameSeen = $true; Emit "victory.exe started (pid $(($procs | ForEach-Object Id) -join ', '))" }
+        if (-not $s.GameSeen) { $s.GameSeen = $true; Emit "lvinux.exe started (pid $(($procs | ForEach-Object Id) -join ', '))" }
         $goneSince = $null
     } elseif ($s.GameSeen) {
         if (-not $goneSince) { $goneSince = Get-Date }
@@ -89,12 +89,12 @@ while ((Get-Date) -lt $deadline) {
     $wasPreloading = $preloading
 
     # --- the newest play log since the watch began
-    $newest = Get-ChildItem $logsDir -Filter 'victory-nvidia-play-*.log' | Where-Object { $_.LastWriteTime -ge $since } | Sort-Object LastWriteTime | Select-Object -Last 1
+    $newest = Get-ChildItem $logsDir -Filter 'lvinux-nvidia-play-*.log' | Where-Object { $_.LastWriteTime -ge $since } | Sort-Object LastWriteTime | Select-Object -Last 1
     if ($newest -and $newest.FullName -ne $s.Log) {
         if ($s.Log) { Emit "new run log $($newest.Name): the game restarted (warm-up restart or F1 menu)" }
         $s.Log = $newest.FullName; $s.Offset = 0; $s.Logs++; $partial = ''; $s.Suspended = $false
         $head = Get-Content -LiteralPath $newest.FullName -TotalCount 1
-        if ($head -match 'VICTORY_MENU_FRAMEGEN=(\d)') { $s.FgOn = $Matches[1] }
+        if ($head -match 'LVINUX_MENU_FRAMEGEN=(\d)') { $s.FgOn = $Matches[1] }
     }
     if ($s.Log -and (Test-Path -LiteralPath $s.Log)) {
         try {
@@ -134,8 +134,8 @@ while ((Get-Date) -lt $deadline) {
     if ($games.Count -and -not $preloading) {
         if (-not $logMovedAt) { $logMovedAt = Get-Date }
         $quiet = ((Get-Date) - $logMovedAt).TotalSeconds
-        # (A log set to warnings only, VICTORY_LOG=warn, is quiet anyway: no alert then.)
-        if ($quiet -ge 60 -and "$env:VICTORY_LOG" -notmatch '^\s*(warn|error)') { Alert 'quiet' ("the game's log has not moved for {0:N0} s: it may be frozen (if the picture is stuck too, close it and start again)" -f $quiet) 120 }
+        # (A log set to warnings only, LVINUX_LOG=warn, is quiet anyway: no alert then.)
+        if ($quiet -ge 60 -and "$env:LVINUX_LOG" -notmatch '^\s*(warn|error)') { Alert 'quiet' ("the game's log has not moved for {0:N0} s: it may be frozen (if the picture is stuck too, close it and start again)" -f $quiet) 120 }
         $stuck = @($games | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero -and -not $_.Responding })
         if ($stuck.Count) { $notResponding++ } else { $notResponding = 0 }
         if ($notResponding -eq 3) { Alert 'hung' 'Windows reports the game window as not responding (15 s so far)' 120 }

@@ -9,7 +9,7 @@ limit. See [Microsoft's page file guidance](https://learn.microsoft.com/en-us/tr
 ## Check the failure
 
 In Event Viewer, check **Windows Logs > System** for **Resource-Exhaustion-Detector,
-event 2004** near the exit. In the VIctory log, look for `memory allocation of`
+event 2004** near the exit. In the LVInux log, look for `memory allocation of`
 or `left to commit`. An application error with `0xc0000409` needs context:
 the allocation failure and the system event can identify a Rust out-of-memory
 abort. For GPU pressure, check **Dedicated GPU memory** and **Shared GPU memory**
@@ -29,14 +29,14 @@ and GPU memory readings so the effect can be checked.
 
 ## Optional file-backed CPU mirrors
 
-On Windows, `VICTORY_CARD_CPU_FILE=1` backs the CPU mirrors of two-sided GPU
+On Windows, `LVINUX_CARD_CPU_FILE=1` backs the CPU mirrors of two-sided GPU
 buffers with temporary files under the configured cache's `cpu-mirrors`
 directory. It is off by default. The files are unmapped and deleted when
 their owning mirrors go away, including when the process exits.
 
 The GPU still consumes submission-owned snapshots. No file mapping is
 imported into D3D12, and single-sided buffers keep their existing storage.
-This option needs `VICTORY_SEND_OWN=1` and the upload checker disabled; other
+This option needs `LVINUX_SEND_OWN=1` and the upload checker disabled; other
 configurations keep the existing allocation path. A failed file allocation
 warns once and falls back to ordinary private memory.
 
@@ -53,10 +53,10 @@ initial test small. The following command uses the title's upscaler and a
 F1 preferences can override launcher options.
 
 ```powershell
-.\target\release\victory.exe play 'D:\Games\MyDump\game_scarlett_master.exe' --series-s --dlss off --no-framegen-ready --fps 30
+.\target\release\lvinux.exe play 'D:\Games\MyDump\game_scarlett_master.exe' --series-s --dlss off --no-framegen-ready --fps 30
 ```
 
-On a card with 4 GB or less, also set `VICTORY_CARD_ROOM_FOR_TARGETS_MB=768`:
+On a card with 4 GB or less, also set `LVINUX_CARD_ROOM_FOR_TARGETS_MB=768`:
 the 3,072 MiB default is never released on Series S, where the targets stay
 under 1.5 GiB (see *On a 4 GB card* below).
 
@@ -67,8 +67,8 @@ reached the menu, then exited while loading the first scene. Windows logged
 event 2004 before the exit. The system commit limit was 32,686 MiB, with no
 active page file. A retry with two pipeline workers reached 32,647 MiB of
 system commit while 7,620 MiB of physical RAM was still available. Its next
-reported failure was a 2,228,240-byte allocation. Turning off `VICTORY_THIN`
-and setting `VICTORY_JOIN_PARTS=1` also reached the commit limit and exited.
+reported failure was a 2,228,240-byte allocation. Turning off `LVINUX_THIN`
+and setting `LVINUX_JOIN_PARTS=1` also reached the commit limit and exited.
 The last in-process report before the original exit showed approximately
 1,380 MiB of local GPU memory used against a 7,256 MiB budget.
 
@@ -97,8 +97,8 @@ gave these results during the opening cutscene:
 | DLSS Balanced, with its own cache | Black picture with subtitles despite successful DLSS dispatches |
 | Internal upscaler from #68, default 3,072 MiB target reserve | Black picture with subtitles |
 | Internal upscaler, 1,536 MiB target reserve | Black picture even after the unused target reserve went to zero |
-| Internal upscaler, 1,536 MiB target reserve, `VICTORY_THIN=0`, `VICTORY_JOIN_PARTS=1` | 3D street scene visible, with dark areas and the texture queue still waiting for room |
-| DLSS Balanced, 1,536 MiB target reserve, `VICTORY_THIN=0`, `VICTORY_JOIN_PARTS=1` | Black picture returned. DLSS dispatches continued to succeed |
+| Internal upscaler, 1,536 MiB target reserve, `LVINUX_THIN=0`, `LVINUX_JOIN_PARTS=1` | 3D street scene visible, with dark areas and the texture queue still waiting for room |
+| DLSS Balanced, 1,536 MiB target reserve, `LVINUX_THIN=0`, `LVINUX_JOIN_PARTS=1` | Black picture returned. DLSS dispatches continued to succeed |
 
 The internal-upscaler runs with the smaller reserve used the same build and
 save, with a cache that warmed between runs. Synchronous recording is a
@@ -117,8 +117,8 @@ setting changed but the two below.
 The targets hold 1,170 to 1,418 MB here, and the release test is
 `targets >= most / 2`. At the 3,072 MiB default half is 1,536 MiB, so the test
 never passes and the reserve stays at 1,654 to 1,902 MB of a 2,624 MB texture
-budget. With `VICTORY_CARD_ROOM_FOR_TARGETS_MB=768` and
-`VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS=8000` it reads 0 MB once the targets
+budget. With `LVINUX_CARD_ROOM_FOR_TARGETS_MB=768` and
+`LVINUX_CARD_ROOM_FOR_TARGETS_SETTLE_MS=8000` it reads 0 MB once the targets
 settle, and the line moves to the textures.
 
 That does not empty the queue on this card. About 19,500 slots waited either

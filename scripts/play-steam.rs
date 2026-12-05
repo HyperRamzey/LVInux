@@ -4,7 +4,7 @@
 //! cannot be picked there, and a game started outside Steam gets neither Steam's overlay nor
 //! Steam Input. Steam Input is what a Stadia controller needs: over Bluetooth it is a generic
 //! HID pad, not XInput, and Steam Input is what turns it into the virtual Xbox pad the title
-//! reads (`XInputGetState`, crates\victory-hle\src\modules\gameinput.rs).
+//! reads (`XInputGetState`, crates\lvinux-hle\src\modules\gameinput.rs).
 //!
 //! So this program is the script with a program's name: it starts Windows PowerShell with the
 //! `play-foxhound.ps1` beside it and hands on every argument it was given, which makes Steam's

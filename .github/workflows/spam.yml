@@ -99,7 +99,7 @@ jobs:
             await github.rest.issues.update({
               owner, repo, issue_number: issue.number,
               title: '[removed: spam]',
-              body: 'Removed automatically: this post looked like a download scam. Never download "PC port" files or "fixes" from links in issues or comments: the only download of this fork is victory.exe on its Releases page.',
+              body: 'Removed automatically: this post looked like a download scam. Never download "PC port" files or "fixes" from links in issues or comments: the only download of this fork is lvinux.exe on its Releases page.',
               state: 'closed', state_reason: 'not_planned',
             });
             await github.rest.issues.addLabels({ owner, repo, issue_number: issue.number, labels: ['spam'] });

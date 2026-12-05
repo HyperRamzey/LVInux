@@ -1,3 +1,5 @@
+cargo-features = ["unstable-editions"]
+
 [workspace]
 resolver = "3"
 members = ["crates/*", "apps/*", "xtask"]
@@ -6,22 +8,22 @@ exclude = ["tests/fixtures"]
 
 [workspace.package]
 version = "0.1.0"
-edition = "2024"
-rust-version = "1.89"
+edition = "future"
+rust-version = "1.95"
 license = "GPL-3.0-or-later"
 publish = false
 
 [workspace.dependencies]
 # Internal crates
-victory-core = { path = "crates/victory-core" }
-victory-pe = { path = "crates/victory-pe" }
-victory-loader = { path = "crates/victory-loader" }
-victory-hle = { path = "crates/victory-hle" }
-victory-gpu = { path = "crates/victory-gpu" }
-victory-shader = { path = "crates/victory-shader" }
-victory-formats = { path = "crates/victory-formats" }
-victory-pipeline = { path = "crates/victory-pipeline" }
-victory-game = { path = "crates/victory-game" }
+lvinux-core = { path = "crates/lvinux-core" }
+lvinux-pe = { path = "crates/lvinux-pe" }
+lvinux-loader = { path = "crates/lvinux-loader" }
+lvinux-hle = { path = "crates/lvinux-hle" }
+lvinux-gpu = { path = "crates/lvinux-gpu" }
+lvinux-shader = { path = "crates/lvinux-shader" }
+lvinux-formats = { path = "crates/lvinux-formats" }
+lvinux-pipeline = { path = "crates/lvinux-pipeline" }
+lvinux-game = { path = "crates/lvinux-game" }
 
 # External crates
 anyhow = "1.0.104"
@@ -78,7 +80,7 @@ lto = "fat"
 codegen-units = 1
 
 # The development build: release code generation plus the `diagnostics`
-# feature (`cargo build --profile diag -p victory --features diagnostics`),
+# feature (`cargo build --profile diag -p lvinux --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"

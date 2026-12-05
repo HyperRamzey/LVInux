@@ -1,17 +1,17 @@
-# VIctory on NVIDIA
+# LVInux
 
 > **Reporting a problem?** Please attach **both** logs from the run that went
 > wrong. Without them we can only guess. Paste `%LOCALAPPDATA%` into the address
-> bar of File Explorer for the default paths below. With `VICTORY_HOME` set,
-> look for `logs` there. `victory.exe config` shows the active `data_dir` for crash logs.
+> bar of File Explorer for the default paths below. With `LVINUX_HOME` set,
+> look for `logs` there. `lvinux.exe config` shows the active `data_dir` for crash logs.
 >
-> 1. **The play log**, in `%LOCALAPPDATA%\victory\logs\`: the newest
->    `victory-nvidia-play-<date>-<time>-<number>.log` (from `victory.exe`) or
->    `victory-nvidia-<date>-<time>.log` (from the script launcher). The window
+> 1. **The play log**, in `%LOCALAPPDATA%\lvinux\logs\`: the newest
+>    `lvinux-nvidia-play-<date>-<time>-<number>.log` (from `lvinux.exe`) or
+>    `lvinux-nvidia-<date>-<time>.log` (from the script launcher). The window
 >    shows its path at the start, on the line `Log: ...`.
-> 2. **The crash log**: `%LOCALAPPDATA%\VIctory\data\7952987A\crashes.log`, and,
->    if there is one from that run, the newest `victory-<date>-<time>-<number>.crash.log`
->    in `%LOCALAPPDATA%\VIctory\data\7952987A\temp\`.
+> 2. **The crash log**: `%LOCALAPPDATA%\LVInux\data\7952987A\crashes.log`, and,
+>    if there is one from that run, the newest `lvinux-<date>-<time>-<number>.crash.log`
+>    in `%LOCALAPPDATA%\LVInux\data\7952987A\temp\`.
 >
 > Also say which GPU, Windows version (10 or 11) and release you used.
 >
@@ -37,19 +37,19 @@
 - FSR 3 needs AMD's FidelityFX DLLs (`amd_fidelityfx_loader_dx12.dll` and
   `amd_fidelityfx_framegeneration_dx12.dll`, about 30 MB). They are AMD's and
   not part of this program. On a card without DLSS frame generation (or with
-  FSR 3 chosen in F1) the first start of `victory.exe` asks once whether to
+  FSR 3 chosen in F1) the first start of `lvinux.exe` asks once whether to
   download them from AMD's own GitHub (the FidelityFX SDK);
-  `victory.exe get-fsr` does it later, and `Get-AMD-FSR.cmd` does it for the
+  `lvinux.exe get-fsr` does it later, and `Get-AMD-FSR.cmd` does it for the
   script launcher. Each file is checked against the copy this fork was tested
   with, and only loaded with AMD's valid signature. A `fidelityfx` folder next
-  to `victory.exe`, or `VICTORY_FIDELITYFX_DIR`, works too.
+  to `lvinux.exe`, or `LVINUX_FIDELITYFX_DIR`, works too.
 
 ## Quick start: how to run it
 
 **The easy way: one file, nothing to build**
 
-1. Download `victory.exe` from the
-   [latest release](https://github.com/trustno1-coder/VIctory-NVIDIA/releases/latest).
+1. Download `lvinux.exe` from the
+   [latest release](https://github.com/HyperRamzey/LVInux/releases/latest).
 2. Put it into the folder of **your own dump** of the title's Xbox Series
    build v1.0.2.1, next to `game_scarlett_master.exe`.
 3. Double-click it. Windows may say the publisher is unknown (the file is not
@@ -65,12 +65,12 @@ bindings file keeps the gamepad pictures.
   and are not part of this program; say no and the game still runs, with its
   own upscaling and no frame generation.
 - Settings, saves, caches, logs and NVIDIA's and AMD's files are kept under
-  `%LOCALAPPDATA%\victory`. The one exception is on Windows 10. Its own Direct3D 12
+  `%LOCALAPPDATA%\lvinux`. The one exception is on Windows 10. Its own Direct3D 12
   stops at shader model 6.5, and the game's translated shaders need 6.6. Without
   6.6 the game shows a black screen and closes within seconds. So the first start
   there offers to fetch Microsoft's newer Direct3D 12 runtime (the D3D12 Agility
   SDK, `D3D12Core.dll`, about 22 MB from nuget.org). It goes into a `D3D12`
-  folder beside `victory.exe`. `victory.exe get-d3d12` does the same by hand,
+  folder beside `lvinux.exe`. `lvinux.exe get-d3d12` does the same by hand,
   `Get-D3D12.cmd` does it for a build of your own (into `target\release\D3D12`),
   and `scripts\play-foxhound.ps1` (with `play-nvidia.ps1` and `PLAY_FRAMEGEN.cmd`)
   runs it when that folder is missing and no device runs shader model 6.6.
@@ -80,29 +80,29 @@ bindings file keeps the gamepad pictures.
   at the version of its `D3D12Core.dll`. Before v2026.11.27.6 that version
   had to be 1.614, or Windows refused Direct3D 12 with `0x887E0003` (the
   fix in .4 and .5 did not take effect).
-- To use another drive, set `$env:VICTORY_HOME = 'E:\VIctory Data'` in
-  PowerShell, then run `.\victory.exe config` in that window to check the cache
-  and save directories. For future launches, run `setx VICTORY_HOME "E:\VIctory Data"`
+- To use another drive, set `$env:LVINUX_HOME = 'E:\LVInux Data'` in
+  PowerShell, then run `.\lvinux.exe config` in that window to check the cache
+  and save directories. For future launches, run `setx LVINUX_HOME "E:\LVInux Data"`
   and open a fresh terminal from Start. Use an absolute path outside the repository.
-  VIctory creates missing directories. Existing files stay in their original location.
+  LVInux creates missing directories. Existing files stay in their original location.
   To keep using existing saves, copy the `data` folder with the game closed or
-  point `VICTORY_DATA_DIR` at the existing folder.
-- `VICTORY_CACHE_DIR` and `VICTORY_DATA_DIR` each override the corresponding
-  `[paths]` entry in `victory.toml`. Those entries take precedence over the
-  `cache` and `data` defaults under `VICTORY_HOME`. The Pareto launcher uses
-  `cache-pareto` unless `VICTORY_CACHE_DIR` is set. GPU drivers and third-party
+  point `LVINUX_DATA_DIR` at the existing folder.
+- `LVINUX_CACHE_DIR` and `LVINUX_DATA_DIR` each override the corresponding
+  `[paths]` entry in `lvinux.toml`. Those entries take precedence over the
+  `cache` and `data` defaults under `LVINUX_HOME`. The Pareto launcher uses
+  `cache-pareto` unless `LVINUX_CACHE_DIR` is set. GPU drivers and third-party
   SDKs manage their own internal caches separately.
 - You need Windows 10 or 11, 32 GB of RAM or more, an SSD and an NVIDIA
   GeForce RTX card with a recent driver. This repository and its releases
   contain no game files.
 - **The first start of each new version makes every shader first.** A new
-  `victory.exe`, with DLSS frame generation on, runs at about 14 fps on its first
+  `lvinux.exe`, with DLSS frame generation on, runs at about 14 fps on its first
   start and normally from then on. So the first start translates and builds
   every shader before the game's first frame, says so on the console, and then
   plays at the usual frame rate. It takes a while, and it doesn't happen again
-  for that version (a mark is kept in `%LOCALAPPDATA%\victory\warmed`). The
+  for that version (a mark is kept in `%LOCALAPPDATA%\lvinux\warmed`). The
   older behaviour, play ten seconds and start the game again, is still there:
-  `--set VICTORY_WARMUP_RESTART=10`.
+  `--set LVINUX_WARMUP_RESTART=10`.
 - <a id="mfg-unlocker"></a>**RTX 20 and 30 cards: DLSS multi frame generation
   (MFG) works through the [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker)
   mod.** The fork supports loading it, but the mod is someone else's: it is not
@@ -112,23 +112,23 @@ bindings file keeps the gamepad pictures.
   restart. On, the next start
   downloads it by itself from the mod's own GitHub release (v1.7.2, about 5 MB,
   checked against the SHA-256 its author published) into
-  `%LOCALAPPDATA%\victory\mfg-unlocker`, and every start loads it. Nothing is
+  `%LOCALAPPDATA%\lvinux\mfg-unlocker`, and every start loads it. Nothing is
   renamed or copied. The script launcher loads it too
   (`scripts\play-foxhound.ps1`, and Steam through it): before, only
-  `victory play` did, so a start from the script carried the switch and no mod.
+  `lvinux play` did, so a start from the script carried the switch and no mod.
   What it unlocks is DLSS frame generation, so **DLSS has to be on and FRAME
   GENERATION at 2X or more**; with frame generation off, or FSR 3 picked, the
   mod is left out rather than loaded for nothing, and the start says so.
   Generated frames appear only in the game itself, with its window focused —
   not on the title screen or while loading. The start's notice then reads
   `FRAME GEN: DLSS, UNLOCKED BY A MOD`. On an RTX 20 or 30 the first start also asks once (No unless
-  you type y). `victory.exe get-mfg` downloads it by hand. The mod writes its own
-  `RTXMFG-...` logs and settings beside `victory.exe`, and Backspace opens its
+  you type y). `lvinux.exe get-mfg` downloads it by hand. The mod writes its own
+  `RTXMFG-...` logs and settings beside `lvinux.exe`, and Backspace opens its
   menu. The start's notice says "UNLOCKED BY A MOD" and the log says it was
   loaded. If the game crashes or frame generation fails, turn it off in F1 (or
-  add `VICTORY_MFG_UNLOCKER=` to `%LOCALAPPDATA%\victory\victory-settings.txt`).
+  add `LVINUX_MFG_UNLOCKER=` to `%LOCALAPPDATA%\lvinux\lvinux-settings.txt`).
   FSR 3 frame generation (2x) is the fully supported way on those cards. A
-  `winmm.dll` copy of the mod beside `victory.exe` still works too.
+  `winmm.dll` copy of the mod beside `lvinux.exe` still works too.
 - RTX 20 and 30 cards can also run
   [DLSS Enabler](https://www.nexusmods.com/site/mods/757) (not ours either;
   tried on an RTX 2080 with the script launcher): frame generation from 2x to
@@ -137,16 +137,16 @@ bindings file keeps the gamepad pictures.
 
 **Choosing a GPU on a PC with more than one**
 
-If VIctory picks a different GPU than you intended, open PowerShell in the
-folder containing `victory.exe`. Set `VICTORY_ADAPTER` and launch from the same
+If LVInux picks a different GPU than you intended, open PowerShell in the
+folder containing `lvinux.exe`. Set `LVINUX_ADAPTER` and launch from the same
 window.
 
 ```powershell
-$env:VICTORY_ADAPTER = 'RTX 5070 Ti'
-.\victory.exe
+$env:LVINUX_ADAPTER = 'RTX 5070 Ti'
+.\lvinux.exe
 ```
 
-Replace `RTX 5070 Ti` with a distinctive part of your GPU's name. VIctory
+Replace `RTX 5070 Ti` with a distinctive part of your GPU's name. LVInux
 uses the first hardware adapter whose name contains that text, ignoring case.
 If no name matches, it uses its default selection. Check the `adapter` field
 on the `host device on the card` line in the play log to see which GPU it chose.
@@ -158,12 +158,12 @@ In F1, **CONTROLS** selects Auto, Keyboard, Gamepad, or DualSense (Native). Save
 - **F1** brings up the settings menu (arrow keys + Enter, or mouse hover,
   left-click `<`/`>`/actions, right-click back/close, and scroll wheel): DLSS,
   frame generation, frame rate cap, `VEHICLE AUTO-CENTER`, and more.
-- For controller navigation in F1, set `VICTORY_MENU_PAD=menu` before
+- For controller navigation in F1, set `LVINUX_MENU_PAD=menu` before
   launch. Open F1 with the keyboard or a spare controller button mapped
   to F1 in your input software. On the physical pad in slot 0, D-pad
   up/down picks a row, left/right changes its value, A (Cross) activates it
   and B (Circle) goes back. Select **STATS PANEL (F3)** to toggle F3.
-- To also open or close F1 with L3+R3, use `VICTORY_MENU_PAD=1`. Press the
+- To also open or close F1 with L3+R3, use `LVINUX_MENU_PAD=1`. Press the
   two sticks within 250 ms of each other while they overlap. Release both
   to rearm. When the game uses that pad, both clicks reach it on their original samples,
   so this shortcut can also trigger a game binding. Use `menu` with a
@@ -187,28 +187,28 @@ In F1, **CONTROLS** selects Auto, Keyboard, Gamepad, or DualSense (Native). Save
   look-alike layout (Logitech and Nintendo pads get those makers' usual
   numbering, not tested here). A flight stick or a wheel is read as a pad
   too; if one moves the camera by itself, turn generic pads off (below). If
-  yours comes out wrong, run `victory.exe pads` in a command prompt and
+  yours comes out wrong, run `lvinux.exe pads` in a command prompt and
   press each button: it shows the number each one sends. Then add a line
-  `VICTORY_PAD_BUTTONS=` to `%LOCALAPPDATA%\victory\victory-settings.txt`,
+  `LVINUX_PAD_BUTTONS=` to `%LOCALAPPDATA%\lvinux\lvinux-settings.txt`,
   with the numbers for A,B,X,Y,LB,RB,LT,RT,View,Menu,LS,RS (A is the bottom
-  button). The default is `VICTORY_PAD_BUTTONS=3,2,4,1,5,6,7,8,9,10,11,12`.
-  `VICTORY_GENERIC_PADS=0` turns generic pads off (`VICTORY_DUALSENSE=0`
+  button). The default is `LVINUX_PAD_BUTTONS=3,2,4,1,5,6,7,8,9,10,11,12`.
+  `LVINUX_GENERIC_PADS=0` turns generic pads off (`LVINUX_DUALSENSE=0`
   turns off only the PlayStation pads).
 - **F8** toggles vehicle camera auto-center bypass live (bypassed by default;
-  `VICTORY_VEHICLE_AUTO_CENTER=1` or **F1 > VEHICLE AUTO-CENTER** re-enables it).
+  `LVINUX_VEHICLE_AUTO_CENTER=1` or **F1 > VEHICLE AUTO-CENTER** re-enables it).
 - **F9** manually toggles mouse cursor capture; **`[`** / **`]`** step mouse
   sensitivity down/up by 15%.
-- **Native 1:1 mouse aiming & keyboard controls** (`VICTORY_NATIVE_MOUSE=1` by
-  default; `=0` falls back to `VICTORY_MOUSE_CAPTURE`):
+- **Native 1:1 mouse aiming & keyboard controls** (`LVINUX_NATIVE_MOUSE=1` by
+  default; `=0` falls back to `LVINUX_MOUSE_CAPTURE`):
   - **Camera & menus**: raw mouse deltas drive 1:1 camera radians with native
     ADS/zoom scaling, and automatically release/restore the cursor on the Pause
     menu, Map, Shop/Modal UI, and the **F1** overlay (click back in to re-lock
     without firing or aiming).
-  - **World Map (`VICTORY_MENU_MOUSE=1` by default)**: drag with `LMB` (past
+  - **World Map (`LVINUX_MENU_MOUSE=1` by default)**: drag with `LMB` (past
     4 px threshold) or `MMB` for 1:1 cursor-anchored panning, `LMB` click =
     `A` (select / waypoint), `MMB` click = `X`, `RMB` = `B` (back), wheel =
     native cursor-pivot zoom in/out, `Mouse4`/`Mouse5` = `LB`/`RB` tabs.
-  - **In-game menus (`VICTORY_MENU_MOUSE=1` by default)**: hover mouse to
+  - **In-game menus (`LVINUX_MENU_MOUSE=1` by default)**: hover mouse to
     select menu items, `LMB` = `A` (select), `RMB` = `B` (back), scroll wheel =
     fast D-pad `Up` / `Down`, `Mouse4`/`Mouse5` = `LB` / `RB` tabs.
   - **On foot / aircraft**: `WASD` move/pitch, `LMB` = RT (fire), `RMB` = LT
@@ -217,17 +217,17 @@ In F1, **CONTROLS** selects Auto, Keyboard, Gamepad, or DualSense (Native). Save
     `Tab` = View, Arrow keys = D-pad (when no controller is attached, `IJKL` and
     `Z`/`C` also drive the stand-in right stick and triggers).
   - **Radial wheel (`Q`)**: moving the mouse selects sectors; scrolling the
-    mouse wheel cycles sub-slot items via `RT` / `LT` (`VICTORY_WHEEL_SCROLL_INVERT=1`
+    mouse wheel cycles sub-slot items via `RT` / `LT` (`LVINUX_WHEEL_SCROLL_INVERT=1`
     inverts wheel direction).
   - **Driving (non-aircraft vehicles)**: `W` = RT (throttle), `S` = LT
     (brake/reverse), `A`/`D` steer, `LShift`/`LCtrl` pitch forward/back
     (bikes/boats), `Space` = A, `E` = RB (handbrake), `F` = L3 (horn), `MMB` = R3
     (look behind), and when the radial wheel is closed `RMB` = LB / `LMB` = RB.
-  - **Tuning env vars**: `VICTORY_MOUSE_SENS` (default `0.0015`),
-    `VICTORY_MOUSE_INVERT_Y=1`, `VICTORY_WHEEL_SENS` (default `0.008`),
-    `VICTORY_WHEEL_SCROLL_INVERT=1`, `VICTORY_MAP_DRAG_SENS` (default `2.5`),
-    `VICTORY_MAP_DRAG_INVERT=1`, `VICTORY_MENU_MOUSE=0`,
-    `VICTORY_VEHICLE_AUTO_CENTER=1`, `VICTORY_NATIVE_MOUSE=0`. With native
+  - **Tuning env vars**: `LVINUX_MOUSE_SENS` (default `0.0015`),
+    `LVINUX_MOUSE_INVERT_Y=1`, `LVINUX_WHEEL_SENS` (default `0.008`),
+    `LVINUX_WHEEL_SCROLL_INVERT=1`, `LVINUX_MAP_DRAG_SENS` (default `2.5`),
+    `LVINUX_MAP_DRAG_INVERT=1`, `LVINUX_MENU_MOUSE=0`,
+    `LVINUX_VEHICLE_AUTO_CENTER=1`, `LVINUX_NATIVE_MOUSE=0`. With native
     aiming disabled, the existing **F1 > MOUSE AND KEYBOARD** mode uses the
     custom keys and sensitivity in `bindings.ini`.
 
@@ -238,8 +238,8 @@ Install [Rust](https://rustup.rs) and the
 with "Desktop development with C++", then in PowerShell:
 
 ```powershell
-git clone https://github.com/trustno1-coder/VIctory-NVIDIA
-cd VIctory-NVIDIA
+git clone https://github.com/HyperRamzey/LVInux.git
+cd LVInux
 .\Get-NVIDIA-DLSS.cmd
 powershell -ExecutionPolicy Bypass -File scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
 ```
@@ -285,7 +285,7 @@ on, so the launch options are the script's own.
    Switches the script takes through `-More` work here too, as `NAME=VALUE`
    (a hashtable cannot be written on a command line): several of them
    comma-separated, in one argument —
-   `-More VICTORY_GAMEPAD_LOG=1,VICTORY_AMBIENT=0.8`. `NAME=` unsets a switch.
+   `-More LVINUX_GAMEPAD_LOG=1,LVINUX_AMBIENT=0.8`. `NAME=` unsets a switch.
 
 4. Controllers: Steam, **Settings → Controller** — turn on **Steam Input for
    Xbox/PlayStation controllers** and **Generic Gamepad Configuration Support**
@@ -299,33 +299,33 @@ on, so the launch options are the script's own.
    and check under Settings → Controller that Steam lists it.
 
    If nothing answers in the game, start it once with
-   `... -More VICTORY_GAMEPAD_LOG=1`: the log
-   (`%LOCALAPPDATA%\victory\logs`, the file the console names on its `Log:`
+   `... -More LVINUX_GAMEPAD_LOG=1`: the log
+   (`%LOCALAPPDATA%\lvinux\logs`, the file the console names on its `Log:`
    line) then says, per pad slot, which XInput path answered and what the pad
    sent, or that no pad answered it at all.
 
-   **F1's MOUSE AND KEYBOARD (`VICTORY_MNK=1`) turns the pad reader off
+   **F1's MOUSE AND KEYBOARD (`LVINUX_MNK=1`) turns the pad reader off
    altogether** — the mouse and the keyboard stand in for the pad instead, and
    then neither the Stadia controller nor Steam Input's virtual pad is read.
    For a controller, switch MOUSE AND KEYBOARD off in F1 (the console line
    `mouse/keyboard on: ...` at the start says when it is on).
 
 - The whole chain is what Steam started (its PowerShell, the script,
-  `victory.exe`, the title), so Steam counts the game as running and keeps its
+  `lvinux.exe`, the title), so Steam counts the game as running and keeps its
   overlay and Steam Input on it until the game window closes.
 - The F1 menu's saved settings stay where the script keeps them
-  (`victory-settings.txt` in this folder), because this runs the same script.
-- **Release download instead:** if `victory.exe` sits in your dump's folder, add
+  (`lvinux-settings.txt` in this folder), because this runs the same script.
+- **Release download instead:** if `lvinux.exe` sits in your dump's folder, add
   *that* to Steam with no launch options — started with no arguments it plays
   the title beside it. Its switches are the built-in launcher's own, though,
-  and its F1 menu saves to `%LOCALAPPDATA%\victory\victory-settings.txt`.
+  and its F1 menu saves to `%LOCALAPPDATA%\lvinux\lvinux-settings.txt`.
 
 Options, requirements in full and the details are under
 [How to run it](#how-to-run-it).
 
-A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer
-that runs an Xbox Series title natively on Windows from files **you** supply,
-tuned for **NVIDIA RTX** cards.
+LVInux is a fork of [VIctory](https://github.com/Marvisak/VIctory), a
+compatibility layer that runs an Xbox Series title natively on Windows from
+files **you** supply, tuned for **NVIDIA RTX** cards.
 
 > **This repository contains no game files, code or assets.** You need your
 > own legally obtained copy of the title. It is not affiliated with or endorsed
@@ -407,7 +407,7 @@ speed, in the picture and in simply being able to play it:
 
 - **The F1 settings menu**, in every build: DLSS, frame generation, frame rate
   cap, console profile, picture size, the light estimates and the main speed
-  switches, saved to `victory-settings.txt` and applied at the next start
+  switches, saved to `lvinux-settings.txt` and applied at the next start
   ("SAVE AND RESTART NOW" does that for you, "SAVE AND CLOSE GAME" saves and
   closes the game; lines marked LIVE change at once).
 - **The F3 stats panel**, in every build: frame rate and frame time, frames
@@ -418,15 +418,15 @@ speed, in the picture and in simply being able to play it:
   (around boats, along shores, under bridges) and cost about 15 ms of the
   card a frame. They are left out there: no blocks and 30 fps instead of 25
   on the first boat ride (RTX 5070), with water that is darker and bluer.
-  WATER LIGHT in the menu (`VICTORY_WATER_LIGHT=1`) runs them again.
-  `--set VICTORY_WATER_VOLUME_PORTALS=1` separately enables an experimental
+  WATER LIGHT in the menu (`LVINUX_WATER_LIGHT=1`) runs them again.
+  `--set LVINUX_WATER_VOLUME_PORTALS=1` separately enables an experimental
   lowering for the volume-portals compute shader on 32-lane hosts. An explicit
-  `VICTORY_WAVE_WIDE` setting takes precedence.
+  `LVINUX_WAVE_WIDE` setting takes precedence.
 - **The screen stays on with a pad in hand.** The title's pad input arrives
   through GameInput's synthetic pad, which the system's activity timer never
   counts, so Windows turned the picture off mid-session on its display
   timeout. A display and sleep request is now held for the whole run
-  (`VICTORY_KEEP_AWAKE=0` leaves the power plan alone).
+  (`LVINUX_KEEP_AWAKE=0` leaves the power plan alone).
 - **One command to play**: the launcher builds the layer the first time and
   applies what the menu saved.
 - **`Get-NVIDIA-DLSS.cmd`**: the eight NVIDIA files that are loaded, about
@@ -448,6 +448,39 @@ compares on the card, the interface plane and the face network in its own
 form. The black-blob scrub, the graphics card picker and the ray-tracing
 builder path are in this repository's history, and come over as this base
 turns out to need them.
+
+### LVInux, and the December 2026 wave
+
+LVInux is the new name of this fork. The tree, history and credits are
+unchanged; the crates (`lvinux-*`), binaries (`lvinux.exe`), launchers and the
+switches (`LVINUX_*`) carry the name, and settings saved under the old name are
+not read.
+
+Pulled from the fork builds compared this December, and from the recent fixes
+already in the tree:
+
+- **Constant-table clamp, from the CNF-Larp builds.** Each translated program's
+  constant table now starts where its instructions end: on the hot raymarch
+  program (`ReconstructRaymarchClassifiedFull`, d9978) the table falls from
+  18,368 to **632 bytes per thread (29.06x)** and its container from 91,352 to
+  **64,744 bytes**, so its reads land in the post-code pool. The play profile
+  turns it on; `LVINUX_CODE_TABLE_AFTER=0` turns it off for an A/B. Four new
+  tests; removing the length guard turns two red.
+- **Texture detail drop, for 12 GB cards.** F1's **TEXTURE DETAIL** (or
+  `LVINUX_TEXTURE_DETAIL=1`/`2`) starts host copies of streamed textures one or
+  two mip levels below the level the title's view chose, cutting both the bytes
+  a copy reads and the VRAM it holds. Targets, volumes, MSAA, slice arrays and
+  one-level chains are never cut, and the log counts the MB not copied. Six
+  tests; sabotage turns five red.
+- **Per-program card time.** `LVINUX_CARD_TIME=1` stamps GPU time by work kind
+  (dispatch end included) - that is how d9978 was identified as the frame's
+  wall - and the start prints a one-line runner report.
+- **Already in this base:** the paired-program lowering (work in progress, off
+  by default), the NaN-scrub fixes in the shader translator, and the
+  DirectStorage slow-request histogram (default off).
+
+The comparison and the measurement behind each are in
+[docs/optimizations.md](docs/optimizations.md); the run matrix is its section 10.
 
 ### The base since 2026-11-26: foxhound
 
@@ -489,9 +522,14 @@ foxhound's own measurements, on an RTX 4070 SUPER, are in its README.
 
 What is known to be wrong:
 
-- **No ray tracing.** The title's own is off (`VICTORY_BVH_BUILDER=1`, or the
-  menu's RAY TRACING, turns it on: slow and with a broken picture on this
-  base). An estimate stands in for indirect light and reflections.
+- **Ray tracing runs, but it is the wall.** `LVINUX_HW_RT=1` keeps the title's
+  ray tracing on host DXR 1.1 acceleration structures (its own structure
+  builder is bypassed). In the measured 1440p frame it cost about 180 ms of GPU
+  time, dominated by one translated program, `ReconstructRaymarchClassifiedFull`
+  (~55 ms mean, 98 ms late, 124 ms max); bringing that frame under 33 ms is what
+  the current work targets. `LVINUX_BVH_BUILDER=1` runs the title's own builder
+  instead (slow, and with a broken picture on this base); with ray tracing off,
+  an estimate stands in for indirect light and reflections.
 - **Frame generation needs room in the card's memory.** The layer fills the
   card with textures up to its budget; with frame generation on from the start
   the launcher holds a fifth of the budget back (a little less while it is only
@@ -524,9 +562,9 @@ and later have this feature. GeForce GTX 10 series cards lack it even with the
 Agility SDK installed.
 
 ```powershell
-git clone https://github.com/trustno1-coder/VIctory-NVIDIA
-cd VIctory-NVIDIA
-copy victory.example.toml victory.toml      # then set game_dir to your dump's folder, outside this one
+git clone https://github.com/HyperRamzey/LVInux.git
+cd LVInux
+copy lvinux.example.toml lvinux.toml      # then set game_dir to your dump's folder, outside this one
 .\Get-NVIDIA-DLSS.cmd                        # once: NVIDIA's DLSS and frame generation files, about 70 MB
 .\Get-D3D12.cmd                              # once, Windows 10 only: Microsoft's newer Direct3D 12 runtime, about 22 MB
 scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
@@ -537,7 +575,7 @@ NVIDIA's files from
 [NVIDIA-RTX/Streamline](https://github.com/NVIDIA-RTX/Streamline) into
 `nvidia-sdk\` (git-ignored). They are NVIDIA's, under NVIDIA's licences, which
 are saved beside them; this repository does not carry them and may not. Nothing
-is downloaded unless you run that file; `VICTORY_STREAMLINE_DIR` names another
+is downloaded unless you run that file; `LVINUX_STREAMLINE_DIR` names another
 folder if you have the Streamline SDK already.
 
 `scripts\play-nvidia.ps1` is `scripts\play-foxhound.ps1` under the name this
@@ -552,20 +590,20 @@ fork has always had; its options:
 | `-SeriesS` | the Series S profile: 1280x720 inside, faster, softer |
 | `-Res 1080to1440` / `4k` | scene at 1080p upscaled by the title / the stock 3840x2160 output |
 | `-FrameGenReady` | frame generation made ready but off, so the F1 menu can switch it while playing (costs frame rate: ready, frames go through Streamline's swap chain; without it, a change in F1 takes effect at the next start) |
-| `-FgType auto` / `dlss` / `fsr` | which frame generation (see the top of this page); FSR 3's DLLs from `VICTORY_FIDELITYFX_DIR`, else `amd-sdk\FidelityFX\bin` here |
+| `-FgType auto` / `dlss` / `fsr` | which frame generation (see the top of this page); FSR 3's DLLs from `LVINUX_FIDELITYFX_DIR`, else `amd-sdk\FidelityFX\bin` here |
 | `-Preload` | every shader and the pipelines of earlier runs made before the game starts (once per build or driver; what is done is kept), with a progress window over the title's own splash screen: the step, how far it is, about how long is left, and Skip (or Esc) to start the game at once |
-| `-Splash <file or URL>` / `-NoPreloadWindow` | another picture behind the preload's window (a URL is fetched once into `%LOCALAPPDATA%\victory\splash`) / the preload's progress in the console only |
+| `-Splash <file or URL>` / `-NoPreloadWindow` | another picture behind the preload's window (a URL is fetched once into `%LOCALAPPDATA%\lvinux\splash`) / the preload's progress in the console only |
 | `-Build diag` | the diagnostics build (slower; captures, timelines, recording time in the F3 panel) |
-| `-More @{VICTORY_X='1'}`, `-More VICTORY_X=1` | add or override any switch (the second form where a hashtable cannot be written: Steam's launch options, `play-args.txt`) |
+| `-More @{LVINUX_X='1'}`, `-More LVINUX_X=1` | add or override any switch (the second form where a hashtable cannot be written: Steam's launch options, `play-args.txt`) |
 
-The script reads F1 settings from `victory-settings.txt` in `VICTORY_HOME`
+The script reads F1 settings from `lvinux-settings.txt` in `LVINUX_HOME`
 when set, or in the repository folder by default. Rename that file to restore
 the script defaults. To switch to full screen, start the game and run
 `.\scripts\fullscreen.ps1` in another window. Alt+Enter toggles borderless
 full screen; exclusive full screen isn't used. The launcher prints its
-log path at startup. Run `victory.exe config` to see the active save directory.
+log path at startup. Run `lvinux.exe config` to see the active save directory.
 
-`Play-MyRig.cmd` (`scripts\play-rig.ps1`) is a wrapper around `victory.exe play`
+`Play-MyRig.cmd` (`scripts\play-rig.ps1`) is a wrapper around `lvinux.exe play`
 that checks the PC first (commit room, a game process left behind, fast and slow
 cores, the card's memory) and picks the settings for it. Its `-Summary` turns a
 run's log into frame rate, stalls and memory numbers, so settings can be compared.
@@ -624,5 +662,5 @@ A tree of other people's work with a little on top; the history is kept.
 
 ## License
 
-GPL-3.0-or-later, as VIctory and foxhound. See [LICENSE](LICENSE); the one file
+GPL-3.0-or-later, as LVInux and foxhound. See [LICENSE](LICENSE); the one file
 that is not covered is named in [docs/asset-policy.md](docs/asset-policy.md).

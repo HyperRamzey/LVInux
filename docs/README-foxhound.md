@@ -26,11 +26,11 @@ own count, in the opening scenes unless noted.
 What is known to be wrong:
 
 - **No ray tracing.** The title traces its indirect light, reflections and lamp shadows in its own compute
-  shaders. They are off (`VICTORY_BVH_BUILDER=1` turns them on: about 3 fps and a broken picture today). An
+  shaders. They are off (`LVINUX_BVH_BUILDER=1` turns them on: about 3 fps and a broken picture today). An
   estimate stands in for indirect light and for reflections of opaque surfaces: rooms are lit, but reflections
   are blurry, and in cutscenes they can still show the sky's bright colour.
 - **Left out:** the heat-haze / in-scattering pass (it smears blocks of pixels, also on water) and the decal
-  heap's defragmentation (5.6 ms of GPU a frame). `VICTORY_LEAVE_OUT` names them.
+  heap's defragmentation (5.6 ms of GPU a frame). `LVINUX_LEAVE_OUT` names them.
 - **Hitches:** some single frames of 70-190 ms in cutscenes while the title streams.
 - **Frame rate:** the title runs at 30 fps. `-Fps 60` lets frames start every 1/60 s, but the layer itself costs
   about 33 ms a frame today, so it stays near 30. 60 fps is the goal.
@@ -55,15 +55,15 @@ What is known to be wrong:
 ```powershell
 git clone https://github.com/readmet3xt-lab/foxhound
 cd foxhound
-cargo build --release --locked -p victory
+cargo build --release --locked -p lvinux
 ```
 
 The diagnostics build (frame timelines, captures, GPU timing) is optional:
-`cargo build --locked --profile diag -p victory --features diagnostics`.
+`cargo build --locked --profile diag -p lvinux --features diagnostics`.
 
 ## Set up
 
-1. **Point it at your copy.** Copy `victory.example.toml` to `victory.toml` (git-ignored) and set `game_dir` to
+1. **Point it at your copy.** Copy `lvinux.example.toml` to `lvinux.toml` (git-ignored) and set `game_dir` to
    your dump's folder. Keep your files **outside** this repository; the tools refuse otherwise.
 
    ```toml
@@ -77,17 +77,17 @@ The diagnostics build (frame timelines, captures, GPU timing) is optional:
    at its `bin\x64` folder:
 
    ```powershell
-   [Environment]::SetEnvironmentVariable('VICTORY_STREAMLINE_DIR', 'D:\sdk\streamline-sdk-v2.14.16\bin\x64', 'User')
+   [Environment]::SetEnvironmentVariable('LVINUX_STREAMLINE_DIR', 'D:\sdk\streamline-sdk-v2.14.16\bin\x64', 'User')
    ```
 
-   Check it without the title: `target\release\victory.exe upscaler-check --device` (and `--present` for Frame
+   Check it without the title: `target\release\lvinux.exe upscaler-check --device` (and `--present` for Frame
    Generation). Details: [docs/dlss.md](docs/dlss.md). Without Streamline the launcher runs without DLSS.
 
 3. **Translate the shaders ahead** (a few minutes, once per new build of foxhound):
 
    ```powershell
-   $env:VICTORY_HOST_WAVE = '32'   # NVIDIA runs 32-lane waves; leave it out on AMD
-   target\release\victory.exe shaders
+   $env:LVINUX_HOST_WAVE = '32'   # NVIDIA runs 32-lane waves; leave it out on AMD
+   target\release\lvinux.exe shaders
    ```
 
 ## Run
@@ -104,47 +104,47 @@ The diagnostics build (frame timelines, captures, GPU timing) is optional:
 | `-SeriesS` | the Series S profile: 1280x720 inside, faster, softer |
 | `-Res 1080to1440` / `4k` | scene at 1080p upscaled by the title / the stock 3840x2160 output |
 | `-Build diag` | the diagnostics build |
-| `-More @{VICTORY_X='1'}` | add or override any switch |
+| `-More @{LVINUX_X='1'}` | add or override any switch |
 
 Full screen: start the game, then run `.\scripts\fullscreen.ps1` in another window (borderless, the size of the
 monitor the game is on).
 
-Logs go to `%LOCALAPPDATA%\victory\logs`, saves to `%LOCALAPPDATA%\victory\data`. Close the game window to quit.
+Logs go to `%LOCALAPPDATA%\lvinux\logs`, saves to `%LOCALAPPDATA%\lvinux\data`. Close the game window to quit.
 
 ### Warming up (once per build or driver)
 
 The first run of a build compiles pipelines while playing and stutters. Runs write down every pipeline the title
-makes (`VICTORY_PIPELINE_BOOK=1`, set by the launcher); afterwards make them all ahead:
+makes (`LVINUX_PIPELINE_BOOK=1`, set by the launcher); afterwards make them all ahead:
 
 ```powershell
-$env:VICTORY_HOST_WAVE = '32'
-target\release\victory.exe warm
+$env:LVINUX_HOST_WAVE = '32'
+target\release\lvinux.exe warm
 ```
 
 The NVIDIA driver keeps its compiled pipelines **per program path**: a build run from another folder starts cold.
 
 ## Switches worth knowing
 
-Every `VICTORY_...` switch is described in a comment where the code reads it. The launcher's full set is in
+Every `LVINUX_...` switch is described in a comment where the code reads it. The launcher's full set is in
 `scripts/play-foxhound.ps1`; these are the ones foxhound added or changed:
 
 | Switch | Launcher | What |
 |---|---|---|
-| `VICTORY_DLSS`, `VICTORY_DLSS_MODE` | `quality` | DLSS Super Resolution through the title's FidelityFX dispatch |
-| `VICTORY_FRAMEGEN` | off (`-FrameGen`) | DLSS Frame Generation, with the picture before the HUD tagged |
-| `VICTORY_NATIVE_1440P` | on | Series X renders and outputs 2560x1440 (image patched) |
-| `VICTORY_SOFT_VIEWS` | `copies` | the title's tiled-heap page mappings kept without Windows views: no freezes at scene cuts |
-| `VICTORY_WC_NO_BACK`, `_MIN_KB` | `1`, `1024` | shader writes into big write-combined copies are not copied back |
-| `VICTORY_GPU_RO_SKIP`, `_CHECK` | on (`0` off), off | subtracts GPU-read-only (`PAGE_GRAPHICS_*`) sub-ranges from shader UAV write declarations; `_CHECK=1` keeps full ranges and warns if a GPU compare sees any write in them |
-| `VICTORY_AMBIENT`, `VICTORY_AMBIENT_SPECULAR` | `0.8`, `1` | estimates of indirect light and of reflections (no ray tracing) |
-| `VICTORY_EARLY_DEPTH` | on | pixel programs keep the console's early depth test |
-| `VICTORY_PRELUDE_UPLOADS`, `VICTORY_SHOW_NEW_LATER`, `VICTORY_TABLED_REREAD` | on | texture upload order and slot changes (flicker, device losses) |
-| `VICTORY_SYNC_IN_PLACE`, `VICTORY_SPANS_QUICK`, `VICTORY_HEAP_SYNC_AT_SUBMIT` | on | cheaper descriptor-heap bookkeeping |
-| `VICTORY_PORT_CONSTANTS` | off | the title's constants heap read in place: less CPU, but on a 12 GB card the GPU then waits (slower overall) |
-| `VICTORY_SPARE_SCALE` | off | `--set VICTORY_SPARE_SCALE=1`: below 85% use and without memory pressure, cap empty texture blocks at 1/32 of the DXGI budget in whole 64 MiB blocks, with floors for the ripe target and eight staging blocks (up to 64); `0` keeps the old limit |
-| `VICTORY_FRAME_INTERVAL_MS` | off | experimental: the title's own 30 fps setting patched to a higher rate |
-| `VICTORY_FRAME_INTERVAL_DRAWS` | off | with `VICTORY_FRAME_INTERVAL_MS` or `_US`: that rate only for frames of at least this many draws (500: the world), the title's own 30 for the opening animation, videos and menus, which are made for 30 |
-| `VICTORY_BVH_BUILDER` | off | the title's ray tracing (slow, broken) |
+| `LVINUX_DLSS`, `LVINUX_DLSS_MODE` | `quality` | DLSS Super Resolution through the title's FidelityFX dispatch |
+| `LVINUX_FRAMEGEN` | off (`-FrameGen`) | DLSS Frame Generation, with the picture before the HUD tagged |
+| `LVINUX_NATIVE_1440P` | on | Series X renders and outputs 2560x1440 (image patched) |
+| `LVINUX_SOFT_VIEWS` | `copies` | the title's tiled-heap page mappings kept without Windows views: no freezes at scene cuts |
+| `LVINUX_WC_NO_BACK`, `_MIN_KB` | `1`, `1024` | shader writes into big write-combined copies are not copied back |
+| `LVINUX_GPU_RO_SKIP`, `_CHECK` | on (`0` off), off | subtracts GPU-read-only (`PAGE_GRAPHICS_*`) sub-ranges from shader UAV write declarations; `_CHECK=1` keeps full ranges and warns if a GPU compare sees any write in them |
+| `LVINUX_AMBIENT`, `LVINUX_AMBIENT_SPECULAR` | `0.8`, `1` | estimates of indirect light and of reflections (no ray tracing) |
+| `LVINUX_EARLY_DEPTH` | on | pixel programs keep the console's early depth test |
+| `LVINUX_PRELUDE_UPLOADS`, `LVINUX_SHOW_NEW_LATER`, `LVINUX_TABLED_REREAD` | on | texture upload order and slot changes (flicker, device losses) |
+| `LVINUX_SYNC_IN_PLACE`, `LVINUX_SPANS_QUICK`, `LVINUX_HEAP_SYNC_AT_SUBMIT` | on | cheaper descriptor-heap bookkeeping |
+| `LVINUX_PORT_CONSTANTS` | off | the title's constants heap read in place: less CPU, but on a 12 GB card the GPU then waits (slower overall) |
+| `LVINUX_SPARE_SCALE` | off | `--set LVINUX_SPARE_SCALE=1`: below 85% use and without memory pressure, cap empty texture blocks at 1/32 of the DXGI budget in whole 64 MiB blocks, with floors for the ripe target and eight staging blocks (up to 64); `0` keeps the old limit |
+| `LVINUX_FRAME_INTERVAL_MS` | off | experimental: the title's own 30 fps setting patched to a higher rate |
+| `LVINUX_FRAME_INTERVAL_DRAWS` | off | with `LVINUX_FRAME_INTERVAL_MS` or `_US`: that rate only for frames of at least this many draws (500: the world), the title's own 30 for the opening animation, videos and menus, which are made for 30 |
+| `LVINUX_BVH_BUILDER` | off | the title's ray tracing (slow, broken) |
 
 ## How it works, and the findings
 
@@ -186,5 +186,5 @@ commit and its author.
 
 ## License
 
-GPL-3.0-or-later, as VIctory. See [LICENSE](LICENSE); the one file that is not covered is named in
+GPL-3.0-or-later, as LVInux. See [LICENSE](LICENSE); the one file that is not covered is named in
 [docs/asset-policy.md](docs/asset-policy.md).

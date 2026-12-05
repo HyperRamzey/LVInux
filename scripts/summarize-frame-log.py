@@ -1,4 +1,4 @@
-"""Summarize VIctory diagnostic frame samples without printing raw log lines."""
+"""Summarize LVInux diagnostic frame samples without printing raw log lines."""
 
 import argparse
 from bisect import bisect_left

@@ -1,10 +1,10 @@
 # Known stops, by address
 
-When the game stops, `%LOCALAPPDATA%\VIctory\data\7952987A\crashes.log` gets an
+When the game stops, `%LOCALAPPDATA%\LVInux\data\7952987A\crashes.log` gets an
 entry like this one:
 
 ```
-VIctory: unhandled exception 0x80000003 at victory-image-b99f876b74d4a77f.dll+0x2219650
+LVInux: unhandled exception 0x80000003 at lvinux-image-b99f876b74d4a77f.dll+0x2219650
 ```
 
 The part after `+` is where in the game the stop happened. `b99f876b…` is the
@@ -22,10 +22,10 @@ that.
   `r8 = rsi = 0x10000`.
 - **What it is:** the Series S game stops when its scene is DLAA's 1920x1080
   (CONSOLE: SERIES S with DLSS at DLAA, or SERIES S PICTURE: 1920X1080 (DLAA)).
-- **What to do:** edit `%LOCALAPPDATA%\victory\victory-settings.txt`:
-  - change `VICTORY_MENU_S_RES=1080` to `720`. On Series S that line sets the
-    DLSS mode, so changing `VICTORY_MENU_DLSS` alone is not enough;
-  - or change `VICTORY_MENU_CONSOLE=series-s` to `series-x`. Series X runs DLAA;
+- **What to do:** edit `%LOCALAPPDATA%\lvinux\lvinux-settings.txt`:
+  - change `LVINUX_MENU_S_RES=1080` to `720`. On Series S that line sets the
+    DLSS mode, so changing `LVINUX_MENU_DLSS` alone is not enough;
+  - or change `LVINUX_MENU_CONSOLE=series-s` to `series-x`. Series X runs DLAA;
   - or delete the file.
 - **Fix:** #750. **Reports:** #707, #710, #969, #1130, #1152, #1210, #1228.
 
@@ -45,7 +45,7 @@ that.
   `appdata0.rpf` gives.
 - **What to do:**
   - Keep `game_scarlett_master.exe` in the folder that holds the package's
-    archives. VIctory maps the game's `G:` drive to the executable's folder. In
+    archives. LVInux maps the game's `G:` drive to the executable's folder. In
     #1255 the executables were at the root and the package one folder deeper,
     so the game's lookup of `G:\appdata0.rpf` missed.
   - Check the archives are there under their own names: a download's second
@@ -89,12 +89,12 @@ that.
 - **What it is:** the game crashes on purpose when its main loop's heartbeat
   has not changed for 30 one-second ticks (#1428 found the loop). It shows what
   stalled, not why.
-- **What to do:** if it happens on the first start after a new `victory.exe`,
+- **What to do:** if it happens on the first start after a new `lvinux.exe`,
   the shaders are most likely being made again. Run F1, PRELOAD SHADERS (or
-  `victory.exe play --preload`) once. The maintainer follows these stalls in
+  `lvinux.exe play --preload`) once. The maintainer follows these stalls in
   #628, and #846 and #990 hold more of them. To see what the stall turns into,
   a diagnostics build can keep the game going through it:
-  `--set VICTORY_POKE=71b6340:1` sets the watchdog's quit flag (#1428).
+  `--set LVINUX_POKE=71b6340:1` sets the watchdog's quit flag (#1428).
 - **Reports:** #628, #846, #990, #1031, #1100, #1180, #1221, #1419.
 
 ## `+0x3e42541`: after the title screen

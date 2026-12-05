@@ -1,4 +1,4 @@
-# One-click GTA VI on trustno1-coder/VIctory-NVIDIA (foxhound base): DLSS Super Resolution and frame
+# One-click GTA VI on LVInux (foxhound base): DLSS Super Resolution and frame
 # generation (DLSS's on RTX 40 and later, AMD's FSR 3 on the cards before it).
 # PLAY_FRAMEGEN.cmd runs this. What it does, in order:
 #   1. finds the game folder (game_dir.txt in the repository folder, else a search of every drive)
@@ -23,8 +23,8 @@ param(
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
 
-# 标题管线哈希：前者负责人脸网格重定位，后者负责热浪/折射。
-# 默认启动为了性能会同时跳过两者；FaceMeshFix 只保留热浪跳过。
+# 标题管线哈希：前者是贴花堆整理（不是人脸），后者是热浪/折射。
+# 默认启动两者都运行；-FaceMeshFix 现在只说明它不再需要。
 $FACE_MESH_RELOCATION_HASH = '02384a60fda6f2d0'
 $HEAT_HAZE_HASH = '731a39171b568298'
 
@@ -64,11 +64,11 @@ switch ($Mode) {
     '6' { $opts = @{ Dlss = 'performance'; FrameGen = $true; Fps = 1000 }; $what = 'EXTREME: Series X 2560x1440, DLSS Performance, frame generation 2x, no cap, big pools, High priority' }
 }
 $sl = Join-Path $repo 'nvidia-sdk\Streamline\bin\x64'
-$victory = Join-Path $repo 'target\release\victory.exe'
+$lvinux = Join-Path $repo 'target\release\lvinux.exe'
 $fx = Join-Path $repo 'amd-sdk\FidelityFX\bin'
 
 # DLSS frame generation is RTX 40 and later; before it the layer falls back to AMD's FSR 3 (2x at most),
-# which needs AMD's own DLLs. The same test the layer makes (victory-gpu, streamline::dlss_framegen_card).
+# which needs AMD's own DLLs. The same test the layer makes (lvinux-gpu, streamline::dlss_framegen_card).
 function Test-DlssFrameGenCard([string]$name) {
     if (-not $name) { return $false }
     $u = $name.ToUpperInvariant()
@@ -81,10 +81,10 @@ $gpuName = (Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue 
 # because play-foxhound.ps1 reads that same file over anything passed to it.
 $fgType = 'auto'
 if ($env:GTA6_FG_TYPE -in 'auto', 'dlss', 'fsr') { $fgType = $env:GTA6_FG_TYPE }
-$menuFile = Join-Path $repo 'victory-settings.txt'
+$menuFile = Join-Path $repo 'lvinux-settings.txt'
 if (Test-Path -LiteralPath $menuFile) {
     foreach ($line in Get-Content -LiteralPath $menuFile) {
-        if ($line -match '^\s*VICTORY_MENU_FG_TYPE\s*=\s*(\w*)' -and $Matches[1] -in 'auto', 'dlss', 'fsr') { $fgType = $Matches[1] }
+        if ($line -match '^\s*LVINUX_MENU_FG_TYPE\s*=\s*(\w*)' -and $Matches[1] -in 'auto', 'dlss', 'fsr') { $fgType = $Matches[1] }
     }
 }
 # AMD's files are wanted when FSR 3 was chosen outright, or when auto has no DLSS frame generation to use.
@@ -116,22 +116,22 @@ if ($Check) {
     Write-Host "DLSS:    $(if (Test-Path (Join-Path $sl 'sl.interposer.dll')) { 'present' } else { 'not yet (downloaded at first start)' })"
     Write-Host "GPU:     $(if ($gpuName) { $gpuName } else { 'no NVIDIA card found' })"
     Write-Host "FSR 3:   $fsrText"
-    Write-Host "built:   $(if (Test-Path $victory) { 'yes' } else { 'no (built at first start)' })"
+    Write-Host "built:   $(if (Test-Path $lvinux) { 'yes' } else { 'no (built at first start)' })"
     Write-Host "HAGS:    $hagsText"
     exit 0
 }
-if (Get-Process victory -ErrorAction SilentlyContinue) { Write-Host 'The game is already running. Close it first.'; exit 1 }
+if (Get-Process lvinux -ErrorAction SilentlyContinue) { Write-Host 'The game is already running. Close it first.'; exit 1 }
 
 # 2. Saves backup, verified file by file.
 if (-not $NoBackup) {
     # Ask the runner in the same working directory as play-foxhound so path overrides
-    # and victory.toml select the same saves for backup and play.
+    # and lvinux.toml select the same saves for backup and play.
     Push-Location $repo
     $encoding = [Console]::OutputEncoding
     try {
         [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-        $config = if (Test-Path $victory) { & $victory config }
-                  else { cargo run --quiet --locked --release -p victory -- config }
+        $config = if (Test-Path $lvinux) { & $lvinux config }
+                  else { cargo run --quiet --locked --release -p lvinux -- config }
         $dataLine = $config | Select-String '^data_dir\s+: (.+)$'
         if ($LASTEXITCODE -ne 0 -or -not $dataLine) { throw 'Could not determine the save directory for backup.' }
         $src = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath(
@@ -141,7 +141,7 @@ if (-not $NoBackup) {
         Pop-Location
     }
     if (Test-Path -LiteralPath $src) {
-        $root = if (Test-Path 'D:\') { 'D:\victory-save-backups' } else { Join-Path $env:USERPROFILE 'victory-save-backups' }
+        $root = if (Test-Path 'D:\') { 'D:\lvinux-save-backups' } else { Join-Path $env:USERPROFILE 'lvinux-save-backups' }
         $dst = Join-Path $root ('7952987A-{0:yyyyMMdd-HHmmss}-before-nvidia' -f (Get-Date))
         New-Item -ItemType Directory -Force $root | Out-Null
         Copy-Item -LiteralPath $src -Destination $dst -Recurse -Force
@@ -181,25 +181,24 @@ if ($opts.FrameGen -and $needsFsr -and -not $hasFsr) {
 }
 if ($hagsOff) { Write-Host 'Hardware-accelerated GPU scheduling is off: frame generation will not work until it is on.' }
 
-# 4. Start (play-foxhound.ps1 builds target\release\victory.exe the first time).
-if (-not (Test-Path $victory)) { Write-Host 'First start: building the layer, a few minutes ...' }
+# 4. Start (play-foxhound.ps1 builds target\release\lvinux.exe the first time).
+if (-not (Test-Path $lvinux)) { Write-Host 'First start: building the layer, a few minutes ...' }
 Write-Host "Starting GTA VI: $what"
 Write-Host 'In the game: F1 settings menu, F3 stats panel. Keep this window open while playing.'
-$env:VICTORY_GAME_DIR = $GameDir
+$env:LVINUX_GAME_DIR = $GameDir
 $ErrorActionPreference = 'Continue'
 # foxhound reads these but play-foxhound.ps1 does not set them: AnyXboxX's worker pools for 16/24+ logical CPUs
 # (measured on an RTX 4070 SUPER: heavy scenes +22-29 %) and Vice-Tay's placed order. GTA6_NO_TUNE=1: leave them out.
 $cpus = [Environment]::ProcessorCount
-$more = @{ VICTORY_PLACED_ORDER = '1' }
-if ($cpus -ge 24) { $more.VICTORY_THIN_THREADS = '12'; $more.VICTORY_UNDER_THREADS = '8'; $more.VICTORY_LAND_THREADS = '8' }
-elseif ($cpus -ge 16) { $more.VICTORY_THIN_THREADS = '12'; $more.VICTORY_UNDER_THREADS = '8'; $more.VICTORY_LAND_THREADS = '6' }
+$more = @{ LVINUX_PLACED_ORDER = '1' }
+if ($cpus -ge 24) { $more.LVINUX_THIN_THREADS = '12'; $more.LVINUX_UNDER_THREADS = '8'; $more.LVINUX_LAND_THREADS = '8' }
+elseif ($cpus -ge 16) { $more.LVINUX_THIN_THREADS = '12'; $more.LVINUX_UNDER_THREADS = '8'; $more.LVINUX_LAND_THREADS = '6' }
 # Extreme: the landing pool sat full at 8 (x6.1-6.6 of 8 in AnyXboxX's heavy scenes), one more pipeline worker.
-if (($Mode -in @('5', '6')) -and $cpus -ge 24) { $more.VICTORY_LAND_THREADS = '12'; $more.VICTORY_PIPELINE_WORKERS = '4' }
+if (($Mode -in @('5', '6')) -and $cpus -ge 24) { $more.LVINUX_LAND_THREADS = '12'; $more.LVINUX_PIPELINE_WORKERS = '4' }
 if ($env:GTA6_NO_TUNE -eq '1') { $more = @{}; Write-Host 'GTA6_NO_TUNE=1: foxhound defaults (no pool or placed-order tuning).' }
 else { Write-Host ("Tuning for {0} logical CPUs: {1}" -f $cpus, (($more.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' ')) }
 if ($FaceMeshFix) {
-    $more.VICTORY_LEAVE_OUT = $HEAT_HAZE_HASH
-    Write-Host "Face mesh relocation enabled (kept $FACE_MESH_RELOCATION_HASH; heat haze remains skipped)."
+    Write-Host "-FaceMeshFix is no longer needed: the decal heap's defragmentation ($FACE_MESH_RELOCATION_HASH, not a face pass) and the heat haze run by default."
 }
 $opts.More = $more
 # RTX 50 cards do multi frame generation: 4x there (the layer asks the driver and gives no more than it does).
@@ -219,7 +218,7 @@ if ($Mode -in @('5', '6')) {
         param($r)
         $end = (Get-Date).AddMinutes(15)
         while ((Get-Date) -lt $end) {
-            $p = Get-Process victory -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$r*" }
+            $p = Get-Process lvinux -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$r*" }
             if ($p) { $p | ForEach-Object { $_.PriorityClass = 'High' }; break }
             Start-Sleep -Seconds 2
         }

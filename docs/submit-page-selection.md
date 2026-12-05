@@ -25,21 +25,21 @@ The first comparison had lower preparation time and fewer slow frames at a simil
 
 ### Log excerpts
 
-From `victory-nvidia-play-20261129-220506-27500.log`:
+From `lvinux-nvidia-play-20261129-220506-27500.log`:
 
 ```text
-2026-11-29T22:08:34.442302Z  INFO victory_gpu::frame_times: frame times: 11 frames, median 82.3 ms, p95 175.0, p99 175.0, longest 175.0; 11 over 50 ms, 3 over 100 ms
+2026-11-29T22:08:34.442302Z  INFO lvinux_gpu::frame_times: frame times: 11 frames, median 82.3 ms, p95 175.0, p99 175.0, longest 175.0; 11 over 50 ms, 3 over 100 ms
 ```
 
-From `victory-nvidia-play-20261130-122453-10076.log`:
+From `lvinux-nvidia-play-20261130-122453-10076.log`:
 
 ```text
-2026-11-30T12:27:06.509444Z  INFO victory_gpu::frame_times: frame times: 10 frames, median 85.4 ms, p95 189.8, p99 189.8, longest 189.8; 10 over 50 ms, 4 over 100 ms
-2026-11-30T12:28:17.398208Z  INFO victory_gpu::frame_times: frame times: 13 frames, median 74.6 ms, p95 99.6, p99 129.4, longest 129.4; 13 over 50 ms, 1 over 100 ms
+2026-11-30T12:27:06.509444Z  INFO lvinux_gpu::frame_times: frame times: 10 frames, median 85.4 ms, p95 189.8, p99 189.8, longest 189.8; 10 over 50 ms, 4 over 100 ms
+2026-11-30T12:28:17.398208Z  INFO lvinux_gpu::frame_times: frame times: 13 frames, median 74.6 ms, p95 99.6, p99 129.4, longest 129.4; 13 over 50 ms, 1 over 100 ms
 ```
 
 ## Repeating the comparison
 
-Use the same save, route, graphics settings and warmed shader cache. Record slow-frame counts, window p99, GPU idle time during submit, refresh bytes and refresh time. Start a fresh process with `VICTORY_SUBMIT_DIRTY_PAGES=0` to isolate the effect of serial page selection while keeping the relay change active. The `by page selection` counter counts references discarded in full. A shortened range still counts as a candidate.
+Use the same save, route, graphics settings and warmed shader cache. Record slow-frame counts, window p99, GPU idle time during submit, refresh bytes and refresh time. Start a fresh process with `LVINUX_SUBMIT_DIRTY_PAGES=0` to isolate the effect of serial page selection while keeping the relay change active. The `by page selection` counter counts references discarded in full. A shortened range still counts as a candidate.
 
 A later local experiment parallelised page selection. Black texture flicker was reported during that experiment. This PR uses the earlier serial implementation and its session 10076 measurements. The cause of the visual issue remains unverified.

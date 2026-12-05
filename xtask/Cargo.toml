@@ -1,3 +1,5 @@
+cargo-features = ["unstable-editions"]
+
 [package]
 name = "xtask"
 description = "Repository maintenance: asset-policy enforcement and git hooks."

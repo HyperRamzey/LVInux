@@ -1,8 +1,8 @@
 use std::{fs::File, io::Write, os::windows::fs::FileExt, time::Instant};
-#[path = "../../crates/victory-hle/src/modules/dstorage/native_dstorage.rs"]
+#[path = "../../crates/lvinux-hle/src/modules/dstorage/native_dstorage.rs"]
 mod native_dstorage;
 fn main() {
-    let path=std::env::temp_dir().join(format!("victory-ds-fault-{}",std::process::id()));
+    let path=std::env::temp_dir().join(format!("lvinux-ds-fault-{}",std::process::id()));
     let data: Vec<u8>=(0..1_000_000u32).map(|x| ((x*17+(x>>9))&255) as u8).collect();
     File::create(&path).unwrap().write_all(&data).unwrap();
     let file=File::open(&path).unwrap();

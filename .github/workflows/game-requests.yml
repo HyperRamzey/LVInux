@@ -103,7 +103,7 @@ jobs:
               await github.graphql('mutation($id: ID!, $title: String!, $body: String!) { updateDiscussion(input: {discussionId: $id, title: $title, body: $body}) { discussion { id } } }',
                 { id: d.node_id, title: 'Removed: asked where to get the game', body: 'Removed: this post asked where to get the game or its files.' });
               await reply(`Hi ${who}, ${why}\n\nThis discussion is closed and locked. If you already have your own copy and ` +
-                'VIctory has a problem with it, please open an issue with your logs.');
+                'LVInux has a problem with it, please open an issue with your logs.');
               await github.graphql('mutation($id: ID!) { closeDiscussion(input: {discussionId: $id, reason: OUTDATED}) { discussion { id } } }',
                 { id: d.node_id });
               try {
@@ -128,7 +128,7 @@ jobs:
               body: 'Removed: this post asked where to get the game or its files.' });
             await github.rest.issues.createComment({
               owner, repo, issue_number,
-              body: `Hi ${who}, ${why}\n\nThis issue is closed and locked. If you already have your own copy and VIctory has ` +
+              body: `Hi ${who}, ${why}\n\nThis issue is closed and locked. If you already have your own copy and LVInux has ` +
                 'a problem with it, please open a new issue with your logs.',
             });
             await github.rest.issues.update({ owner, repo, issue_number, state: 'closed', state_reason: 'not_planned' });

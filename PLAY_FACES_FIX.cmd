@@ -1,6 +1,7 @@
 @echo off
 setlocal
-rem GTA VI with DLSS frame generation and facial mesh relocation enabled.
+rem GTA VI, as the normal launcher: the decal heap's defragmentation, not a face
+rem pass, and the heat haze run by default; this name is kept for old shortcuts.
 rem Usage: PLAY_FACES_FIX.cmd [mode 1-6], default mode 1.
 set "PS1=%~dp0scripts\play-gta6-framegen.ps1"
 set "PSH=powershell"
