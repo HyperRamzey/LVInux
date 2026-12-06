@@ -2258,6 +2258,7 @@ fn whole_wave_f64_sum_and_cvt_f32_f64() {
 
     let cases: &[(f64, f32)] = &[(1.25, 5.0), (-0.75, -3.0)];
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
     for (label, warp) in [("hardware", false), ("warp", true)] {
         let Ok(host) = Host::new(warp) else {
             continue;
@@ -2271,6 +2272,7 @@ fn whole_wave_f64_sum_and_cvt_f32_f64() {
             }
             Err(e) => panic!("{label}: compute_pipeline failed: {e}"),
         };
+        ran += 1;
         for &(x, want) in cases {
             let b = x.to_bits();
             let inputs = [b as u32, (b >> 32) as u32, 0, 0];
@@ -2303,6 +2305,10 @@ fn whole_wave_f64_sum_and_cvt_f32_f64() {
             );
         }
     }
+    assert!(
+        ran > 0,
+        "neither a hardware nor a WARP SM 6.6 device ran the wave f64 case"
+    );
 }
 
 /// Whether the hardware adapter is an AMD RDNA card's: what the translator
@@ -2614,11 +2620,13 @@ fn typed_d16_table_uav_roundtrip_uint_sint_and_float() {
         ("R16G16B16A16_FLOAT @0", DXGI_FORMAT_R16G16B16A16_FLOAT, 8, &float_bits, 0u32),
     ];
 
+    let mut ran = 0;
     for (backend, warp) in [("hardware", false), ("warp", true)] {
         let Ok(host) = Host::new(warp) else { continue };
         let (root, pso) = host
             .compute_pipeline(&shader)
             .unwrap_or_else(|e| panic!("{backend}: compute_pipeline failed: {e}"));
+        ran += 1;
         for &(label, format, stride_word, input, base_slot) in &cases {
             let mut views = Vec::new();
             let mut strides = Vec::new();
@@ -2667,6 +2675,10 @@ fn typed_d16_table_uav_roundtrip_uint_sint_and_float() {
             );
         }
     }
+    assert!(
+        ran > 0,
+        "neither a hardware nor a WARP SM 6.6 device ran the typed d16 table case"
+    );
 }
 
 /// Non-`d16` typed loads (`buffer_load_format_x`) are used by
@@ -2749,11 +2761,13 @@ fn typed_non_d16_table_load_preserves_integer_bits() {
         ),
     ];
 
+    let mut ran = 0;
     for (backend, warp) in [("hardware", false), ("warp", true)] {
         let Ok(host) = Host::new(warp) else { continue };
         let (root, pso) = host
             .compute_pipeline(&shader)
             .unwrap_or_else(|e| panic!("{backend}: compute_pipeline failed: {e}"));
+        ran += 1;
         for &(label, format, elem_bytes, input, want) in &cases {
             let views = [
                 View::Buffer {
@@ -2783,6 +2797,10 @@ fn typed_non_d16_table_load_preserves_integer_bits() {
             assert_eq!(out[0], want, "{backend} {label}: buffer_load_format_x mismatch");
         }
     }
+    assert!(
+        ran > 0,
+        "neither a hardware nor a WARP SM 6.6 device ran the non-d16 typed table case"
+    );
 }
 
 #[test]

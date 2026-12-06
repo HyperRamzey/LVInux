@@ -241,15 +241,17 @@ fn a_ray_query_program_declares_inline_ray_tracing() {
 }
 
 #[test]
+#[ignore = "needs dxil.dll and a WARP device with DXR 1.1"]
 fn a_ray_query_program_validates_and_makes_a_pipeline_on_warp() {
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_FEATURE_D3D12_OPTIONS5, D3D12_FEATURE_DATA_D3D12_OPTIONS5, D3D12_RAYTRACING_TIER_1_1,
     };
     let mut cs = ray_query_program();
-    match validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        Ok(mut v) => v.validate(&mut cs.dxil).expect("dxil.dll accepts the RayQuery program"),
-        Err(e) => eprintln!("no dxil.dll ({e}): not validated"),
-    }
+    // A rig-gated test fails when its rig is missing: an `eprintln!` here let the test
+    // pass without ever validating the program its name promises to validate.
+    let mut v = validator::Validator::load(validator::Validator::default_path().as_deref())
+        .expect("dxil.dll (the ignored validation test needs the validator)");
+    v.validate(&mut cs.dxil).expect("dxil.dll accepts the RayQuery program");
     let host = super::host::Host::new(true).expect("WARP");
     let mut o5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
     // SAFETY: the query writes the structure of the given size.
@@ -262,10 +264,7 @@ fn a_ray_query_program_validates_and_makes_a_pipeline_on_warp() {
     }
     .is_ok()
         && o5.RaytracingTier.0 >= D3D12_RAYTRACING_TIER_1_1.0;
-    if !tier {
-        eprintln!("WARP without DXR 1.1 here: pipeline not made");
-        return;
-    }
+    assert!(tier, "the ignored pipeline test needs a WARP with DXR 1.1");
     host.compute_pipeline(&cs).expect("a compute pipeline with the structure as root SRV t230");
 }
 
@@ -274,13 +273,14 @@ fn a_ray_query_program_validates_and_makes_a_pipeline_on_warp() {
 #[test]
 #[ignore = "reads a local shader cache of the title (LVINUX_KNOWN_SHADERS)"]
 fn the_local_shader_cache_lifts_its_ray_queries() {
-    let Some(path) = std::env::var_os("LVINUX_KNOWN_SHADERS") else {
-        eprintln!("LVINUX_KNOWN_SHADERS not set: skipped");
-        return;
-    };
+    // Ignored by default: run by hand with the cache named. Then a missing cache, a
+    // missing validator or an empty lift is a failure, not a green skip.
+    let path = std::env::var_os("LVINUX_KNOWN_SHADERS")
+        .expect("LVINUX_KNOWN_SHADERS (the ignored cache test reads it)");
     let bytes = std::fs::read(&path).expect("the shader cache");
     let _g = HwRt::on(true);
-    let mut v = validator::Validator::load(validator::Validator::default_path().as_deref()).ok();
+    let mut v = validator::Validator::load(validator::Validator::default_path().as_deref())
+        .expect("dxil.dll (the ignored cache test validates every lifted program)");
     let (mut programs, mut whole, mut partly, mut none, mut failed, mut invalid) = (0, 0, 0, 0, 0, 0);
     let (mut found, mut lifted) = ([0u32; 2], [0u32; 2]);
     let mut reasons: std::collections::BTreeMap<String, u32> = Default::default();
@@ -324,7 +324,6 @@ fn the_local_shader_cache_lifts_its_ray_queries() {
                 }
                 eprintln!("{short} lifted {n} of {m} (bvh64 {}/{}, bvh32 {}/{}) {:?}", rq.lifted[0], rq.found[0], rq.lifted[1], rq.found[1], rq.why);
                 if n > 0
-                    && let Some(v) = v.as_mut()
                     && let Err(e) = v.validate(&mut hs.dxil)
                 {
                     invalid += 1;
@@ -344,5 +343,10 @@ fn the_local_shader_cache_lifts_its_ray_queries() {
     for (why, n) in &reasons {
         eprintln!("  {n:5} {why}");
     }
+    assert!(programs > 0, "the cache holds no ray-tracing program");
+    assert!(
+        lifted[0] + lifted[1] > 0,
+        "the cache's ray-tracing programs lifted no traversal loop"
+    );
     assert_eq!(invalid, 0, "every lifted program validates");
 }

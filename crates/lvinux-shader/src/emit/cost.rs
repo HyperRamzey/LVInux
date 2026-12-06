@@ -2,7 +2,7 @@
 //! host (the `LVINUX_RDNA_FLOAT` rewrites of [`super::rdna`] are the ones
 //! that apply only on the console's own kind of hardware). Each rewrite is exact (the program stores the same bits
 //! with it as without) and on unless its switch is `0`; every switch is read
-//! by the translation, so each is part of [`super::translation_fingerprint`]
+//! by the translation, so each is part of `lvinux-gpu`'s `shader_cache::KEYED`
 //! (`build.rs` lists the `LVINUX_*` names in this crate's source).
 //!
 //! | Switch | Rewrite |

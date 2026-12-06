@@ -386,7 +386,7 @@ function Update-PreloadWindow($sync, [string]$Line) {
             if ($sync.StateFile) { try { Set-Content -LiteralPath $sync.StateFile -Value "shaders=$n" -Encoding ascii } catch { } }
             break
         }
-        '^(\d+) shaders in the cache, \d+ s$' {
+        '^(\d+) shaders in the cache, file \d+ of \d+ \(' {
             $n = [int]$Matches[1]; $sync.Done = $n
             if ($n -gt [int]$sync.Total) { $sync.Total = 0 }   # more than last time: no telling how many more
             break

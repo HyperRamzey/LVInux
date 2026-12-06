@@ -248,6 +248,8 @@ struct Sl {
     get_feature_function: abi::SlGetFeatureFunction,
     get_new_frame_token: abi::SlGetNewFrameToken,
     set_d3d_device: abi::SlSetD3DDevice,
+    /// Optional: an interposer without it still loads ([`feature_loaded`]).
+    set_feature_loaded: Option<abi::SlSetFeatureLoaded>,
     shutdown: abi::SlShutdown,
 }
 
@@ -270,6 +272,7 @@ struct Functions {
     dlssg_set_options: Option<abi::SlDlssgSetOptions>,
     dlssg_get_state: Option<abi::SlDlssgGetState>,
     reflex_set_options: Option<abi::SlReflexSetOptions>,
+    reflex_sleep: Option<abi::SlReflexSleep>,
     pcl_set_marker: Option<abi::SlPclSetMarker>,
 }
 
@@ -462,7 +465,10 @@ pub fn init(asked: &Asked) -> Available {
             "FSR 3 frame generation stays off: it needs DLSS for the upscaling, which is off, or this card or these files do not give; without it the title stops at the start"
         );
     }
-    let fsr_framegen = asked.fsr_framegen && available.dlss && fsr::init(&asked.fidelityfx_dir);
+    // The guard, not just `available.dlss`: DLAA runs DLSS at the picture's size, and
+    // FSR 3 frame generation needs DLSS upscaling (see `fsr_needs_dlss`).
+    let fsr_framegen =
+        asked.fsr_framegen && available.dlss && !fsr_needs_dlss && fsr::init(&asked.fidelityfx_dir);
     let _ = FACTS.set(Facts {
         adapter: default_adapter().map(|a| a.0).unwrap_or_default(),
         no_dlss,
@@ -1179,6 +1185,12 @@ fn load(path: &Path) -> Result<Sl, String> {
             unsafe { std::mem::transmute::<*const c_void, $t>(find($name)?) }
         };
     }
+    // Optional: not every interposer exports it, and a missing export must
+    // not fail the load (`feature_loaded` warns once instead).
+    let set_feature_loaded = find(c"slSetFeatureLoaded").ok().map(|f| {
+        // SAFETY: the export of that name has the header's signature.
+        unsafe { std::mem::transmute::<*const c_void, abi::SlSetFeatureLoaded>(f) }
+    });
     Ok(Sl {
         init: get!(c"slInit", abi::SlInit),
         is_feature_supported: get!(c"slIsFeatureSupported", abi::SlIsFeatureSupported),
@@ -1193,6 +1205,7 @@ fn load(path: &Path) -> Result<Sl, String> {
         get_feature_function: get!(c"slGetFeatureFunction", abi::SlGetFeatureFunction),
         get_new_frame_token: get!(c"slGetNewFrameToken", abi::SlGetNewFrameToken),
         set_d3d_device: get!(c"slSetD3DDevice", abi::SlSetD3DDevice),
+        set_feature_loaded,
         shutdown: get!(c"slShutdown", abi::SlShutdown),
         _library: library,
     })
@@ -1284,6 +1297,7 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         functions.dlssg_set_options = f!(abi::FEATURE_DLSS_G, c"slDLSSGSetOptions", abi::SlDlssgSetOptions);
         functions.dlssg_get_state = f!(abi::FEATURE_DLSS_G, c"slDLSSGGetState", abi::SlDlssgGetState);
         functions.reflex_set_options = f!(abi::FEATURE_REFLEX, c"slReflexSetOptions", abi::SlReflexSetOptions);
+        functions.reflex_sleep = f!(abi::FEATURE_REFLEX, c"slReflexSleep", abi::SlReflexSleep);
         functions.pcl_set_marker = f!(abi::FEATURE_PCL, c"slPCLSetMarker", abi::SlPclSetMarker);
         log_version(sl, abi::FEATURE_DLSS_G, "DLSS Frame Generation");
         log_version(sl, abi::FEATURE_REFLEX, "Reflex");
@@ -1292,13 +1306,13 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
             && functions.reflex_set_options.is_some()
             && functions.pcl_set_marker.is_some();
         if have {
-            // Only while frame generation is on: ready but off, Reflex's
-            // pacing put our submitting thread to sleep in the present
-            // (about a sixth of its time), with the card idle behind it.
-            if framegen_times() != 0 {
-                set_reflex(&functions, true);
-                calls().reflex_on = true;
-            }
+            // The guide asks for one `slReflexSetOptions` call even with
+            // Reflex off: it initializes the feature. Off is today's default;
+            // the first present with frame generation on switches it on
+            // (`set_reflex`). Left on while generation was off, its pacing put
+            // our submitting thread to sleep in the present (about a sixth of
+            // its time), with the card idle behind it: 25.0 vs 26.8 fps.
+            set_reflex(&functions, false);
             queue = proxied_queue(sl, device);
         }
         FG_READY.store(have && queue.is_some(), Release);
@@ -1324,6 +1338,63 @@ fn set_reflex(functions: &Functions, on: bool) {
     // SAFETY: filled options.
     let code = unsafe { reflex(&options) };
     tracing::info!(on, code, result = abi::result_name(code), "Streamline: Reflex low latency (needed by frame generation, only while it is on)");
+}
+
+/// `slSetFeatureLoaded`: tells Streamline whether `feature` is loaded (the
+/// core export of `sl_core_api.h`, not a per-feature function). The host
+/// calls it around the swap chain it makes natively while DLSS Frame
+/// Generation is off and Streamline's proxy put back when it is on
+/// ([`abi::FEATURE_DLSS_G`], `kFeatureDLSS_G = 1000` in `sl_core_types.h`).
+/// The header says no other DXGI/D3D/Vulkan call may run in parallel: call it
+/// on a quiet pipeline. Nothing when the interposer has no such export; a
+/// warning once when absent or when it answers non-zero.
+#[allow(dead_code)] // the host's swap-chain recreate calls it (host lane)
+pub(crate) fn feature_loaded(feature: u32, loaded: bool) {
+    let Some(set) = SL.get().and_then(|sl| sl.set_feature_loaded) else {
+        once!(warn, feature, loaded, "Streamline: slSetFeatureLoaded is not there; the feature is left as it is");
+        return;
+    };
+    // SAFETY: the header's signature, after the device is made.
+    let code = unsafe { set(feature, loaded) };
+    if code != 0 {
+        once!(warn, feature, loaded, code, result = abi::result_name(code), "Streamline: slSetFeatureLoaded failed; the feature is left as it is");
+    }
+}
+
+/// The PCL markers callers outside this crate send, re-exported because
+/// [`abi`] is private: HLE's gameinput sampling sends
+/// [`CONTROLLER_INPUT_SAMPLE`] on the frame it sampled; [`TRIGGER_FLASH`]
+/// has no sender yet.
+pub use abi::{CONTROLLER_INPUT_SAMPLE, TRIGGER_FLASH};
+
+/// `slPCLSetMarker`: one PCL latency marker for title frame `frame` (HLE's
+/// gameinput sampling sends [`CONTROLLER_INPUT_SAMPLE`]). The caller names
+/// the frame, not a token: `sl::FrameToken` is Streamline's opaque handle,
+/// made here through `slGetNewFrameToken` — thread safe, and the same call
+/// [`present_begins`] makes for its markers — so nothing outside the crate
+/// names [`abi::FrameToken`]. `frame` is the title's frame counter
+/// (`crate::frames_begun`, the `frame` [`present_begins`] receives), cut to
+/// the token index as there. Nothing when Streamline or its PCL function is
+/// not there, or when it gives no token: a warning once.
+#[allow(dead_code)] // HLE's gameinput sampling calls it (HLE lane)
+pub fn pcl_marker(marker: u32, frame: u64) {
+    let Some((sl, set)) = SL
+        .get()
+        .zip(FUNCTIONS.get())
+        .and_then(|(sl, functions)| functions.pcl_set_marker.map(|set| (sl, set)))
+    else {
+        once!(warn, marker, frame, "Streamline: slPCLSetMarker is not there; the marker is left out");
+        return;
+    };
+    let Some(token) = frame_token(sl, frame as u32) else {
+        once!(warn, marker, frame, "Streamline: slPCLSetMarker: no frame token; the marker is left out");
+        return;
+    };
+    // SAFETY: a marker for a token of ours, made just above.
+    let code = unsafe { set(marker, token) };
+    if code != 0 {
+        once!(warn, marker, frame, code, result = abi::result_name(code), "Streamline: slPCLSetMarker failed; the marker is left out");
+    }
 }
 
 fn log_version(sl: &Sl, feature: u32, name: &str) {
@@ -2613,6 +2684,29 @@ pub(crate) struct Presenting {
 /// since the last present, and the present is not a movie plane).
 pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Option<Presenting> {
     if !FG_READY.load(Acquire) || !SWAP_CHAIN_PROXIED.load(Acquire) {
+        // PCL markers are latency statistics from the title's input to its
+        // present: sent even when frame generation is not ready. Nothing
+        // happens when Streamline gave us no marker function (no PCL feature,
+        // or no device yet), so a start without it is unchanged.
+        if let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get())
+            && let Some(marker) = functions.pcl_set_marker
+            && let Some(token) = frame_token(sl, frame as u32)
+        {
+            let began = std::time::Instant::now();
+            let mut calls = calls();
+            // SAFETY: markers for a token of ours.
+            unsafe {
+                if calls.simulating != Some(frame as u32) {
+                    marker(abi::SIMULATION_START, token);
+                }
+                marker(abi::SIMULATION_END, token);
+                marker(abi::RENDER_SUBMIT_START, token);
+                marker(abi::RENDER_SUBMIT_END, token);
+            }
+            calls.simulating = None;
+            drop(calls);
+            spent(T_MARKERS, began);
+        }
         return None;
     }
     // The tagged textures' states are those the submissions before this
@@ -2775,6 +2869,25 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
         options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
         options.color_width = planes.size[0];
         options.color_height = planes.size[1];
+        // What frame generation expects of the card's memory: asked once,
+        // with `eRequestVRAMEstimate` set (the flag is too expensive to leave
+        // at every present), then cleared again for the calls below.
+        if on
+            && let Some(get_state) = functions.dlssg_get_state
+            && VRAM_ESTIMATE.swap(false, Relaxed)
+        {
+            options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF | abi::DLSSG_REQUEST_VRAM_ESTIMATE;
+            let mut state = abi::DlssgState::default();
+            // SAFETY: a structure to fill, with the options that ask the estimate.
+            let code = unsafe { get_state(&viewport, &mut state, &options) };
+            tracing::info!(
+                code,
+                result = abi::result_name(code),
+                vram_mb = state.estimated_vram_usage_in_bytes >> 20,
+                "DLSS Frame Generation: the card memory it expects (asked once)"
+            );
+            options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+        }
         let (generated, clamped_from) = dlssg_generated_frames(on, wanted, || {
             functions.dlssg_get_state.map_or(1, |get_state| {
                 let mut state = abi::DlssgState::default();
@@ -2922,6 +3035,9 @@ static FG_WANTED: AtomicU32 = AtomicU32::new(u32::MAX);
 const FG_DISABLED: u64 = u64::MAX;
 const FG_AWAITING_SAMPLE: u64 = u64::MAX - 1;
 static FG_PER: AtomicU64 = AtomicU64::new(FG_DISABLED);
+/// Whether frame generation's one-time VRAM estimate is still to be asked
+/// (`DLSSGFlags::eRequestVRAMEstimate`; too expensive at every present).
+static VRAM_ESTIMATE: AtomicBool = AtomicBool::new(true);
 
 fn framegen_wanted() -> u32 {
     match FG_WANTED.load(Relaxed) {
@@ -2993,10 +3109,12 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
     // SAFETY: a marker for this frame's token.
     unsafe { marker(abi::PRESENT_END, token) };
     let mut calls = calls();
-    if let Some(next) = frame_token(sl, frame.wrapping_add(1)) {
+    let next_index = frame.wrapping_add(1);
+    let next = frame_token(sl, next_index);
+    if let Some(next) = next {
         // SAFETY: as above, for the next frame.
         unsafe { marker(abi::SIMULATION_START, next) };
-        calls.simulating = Some(frame.wrapping_add(1));
+        calls.simulating = Some(next_index);
     }
     spent(T_MARKERS, began);
     if calls.framegen_on {
@@ -3064,6 +3182,28 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
         }
     }
     spent(T_AFTER, began);
+    // Reflex's pacing sleep, on the token just named (the frame about to
+    // render, never further ahead): `LVINUX_REFLEX_SLEEP=1`, off by default.
+    // Left on, Low Latency measured 25.0 vs 26.8 fps with generation off.
+    drop(calls);
+    if let Some(next) = next
+        && let Some(sleep) = functions.reflex_sleep
+        && reflex_sleep_frame(frame, crate::asked_for!("LVINUX_REFLEX_SLEEP")) == Some(next_index)
+    {
+        // SAFETY: a token of ours.
+        let code = unsafe { sleep(next) };
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if code != 0 && !SAID.swap(true, Relaxed) {
+            tracing::warn!(code, result = abi::result_name(code), "Streamline: slReflexSleep was not taken");
+        }
+    }
+}
+
+/// The frame whose token [`present_ends`] hands Reflex's pacing sleep: the
+/// next one, the same `SIMULATION_START` names. `None` unless asked: the
+/// sleep is off by default (see there).
+fn reflex_sleep_frame(frame: u32, asked: bool) -> Option<u32> {
+    asked.then(|| frame.wrapping_add(1))
 }
 
 /// Presents in a row in which DLSS Frame Generation, on and asked for 2 or more frames,
@@ -3587,6 +3727,20 @@ mod tests {
         // Another answer from the driver is news.
         assert!(say_dynamic_mfg_failure("RSYNC: setDynamicMFGParams failed with status 2"));
         assert!(say_dynamic_mfg_failure("some other line"));
+    }
+
+    #[test]
+    fn reflex_sleep_is_off_unless_asked_and_names_the_token_one_past_the_present() {
+        assert_eq!(reflex_sleep_frame(41, false), None, "no switch, no sleep");
+        assert_eq!(reflex_sleep_frame(41, true), Some(42));
+        // Never ahead of the fence: the token is the frame about to render,
+        // at most one past the presented one.
+        for frame in [0, 1, 7, 1_000, u32::MAX - 1, u32::MAX] {
+            let index = reflex_sleep_frame(frame, true).unwrap();
+            assert_eq!(index, frame.wrapping_add(1));
+            assert!(index <= frame.wrapping_add(1));
+        }
+        assert_eq!(reflex_sleep_frame(u32::MAX, true), Some(0), "the counter wraps, as the tokens do");
     }
 
     #[test]

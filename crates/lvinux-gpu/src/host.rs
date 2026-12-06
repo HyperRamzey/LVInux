@@ -5,7 +5,7 @@
 //! (unless `LVINUX_LATE_WAIT=1`, see [`late`]);
 //! overlap them with per-submission fences once more than clears run.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -1988,13 +1988,19 @@ fn create() -> anyhow::Result<Host> {
             .is_ok()
         {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host wave lanes");
-            lvinux_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
             // (RDNA has waves of 32 and 64, the vendor's older cards of 64 alone.)
             // `LVINUX_HOST_RDNA=1` takes any card for one, to time `LVINUX_RDNA_FLOAT`'s
-            // host-neutral bits (2, the legacy products) elsewhere.
-            let amd = crate::indirect::amd(&device);
-            let forced = std::env::var_os("LVINUX_HOST_RDNA").is_some_and(|v| v == "1");
-            lvinux_shader::emit::set_host_rdna(forced || amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
+            // host-neutral bits (2, the legacy products) elsewhere; `=0` turns it off on an
+            // AMD card. An explicit `LVINUX_HOST_WAVE` is what `translate`, `shaders` and
+            // `replay --retranslate` translated for and is left alone here.
+            let (wave, rdna) = host_waves(
+                std::env::var_os("LVINUX_HOST_WAVE").as_deref(),
+                std::env::var_os("LVINUX_HOST_RDNA").as_deref(),
+                (o1.WaveLaneCountMin, o1.WaveLaneCountMax),
+                crate::indirect::amd(&device),
+            );
+            lvinux_shader::emit::set_host_max_wave(wave);
+            lvinux_shader::emit::set_host_rdna(rdna);
         }
         // Every translated shader is SM 6.6: below it each pipeline is refused (E_INVALIDARG),
         // and the title falls over within seconds (Windows 10's own D3D12, 2026-11-27).
@@ -2026,6 +2032,10 @@ fn create() -> anyhow::Result<Host> {
                 })
                 .context("CreateCommandQueue(DIRECT)")?,
         };
+        // Frame generation's ask at the start (`LVINUX_FRAMEGEN_X`; the F1 menu's item
+        // changes it later): off makes the swap chain the plain DXGI one from the first
+        // present on (`Host::presenter`), not Streamline's proxy.
+        FRAMEGEN_OFF.store(crate::streamline::framegen_times() == 0, Ordering::Relaxed);
         let fence: ID3D12Fence = device
             .CreateFence(0, D3D12_FENCE_FLAG_NONE)
             .context("CreateFence")?;
@@ -2109,8 +2119,123 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
     }
 }
 
+/// What the translator is told of the host card: `LVINUX_HOST_WAVE` lanes a wave and whether
+/// it runs RDNA, or the card's own answer when the environment does not say. An explicit
+/// `LVINUX_HOST_RDNA=0` is off even on an AMD card; any other value is on for any card, as
+/// `apps/lvinux`'s `host_from_env` reads it for `translate`, `shaders` and
+/// `replay --retranslate`, whose translations this must not contradict.
+fn host_waves(
+    env_wave: Option<&std::ffi::OsStr>,
+    env_rdna: Option<&std::ffi::OsStr>,
+    card: (u32, u32),
+    amd: bool,
+) -> (u32, bool) {
+    let wave = env_wave.and_then(std::ffi::OsStr::to_str).and_then(|v| v.trim().parse().ok()).unwrap_or(card.1);
+    let rdna = match env_rdna.and_then(std::ffi::OsStr::to_str) {
+        Some(v) => v != "0",
+        None => amd && card == (32, 64),
+    };
+    (wave, rdna)
+}
+
 #[cfg(test)]
 mod tests {
+    /// An explicit `LVINUX_HOST_WAVE`/`LVINUX_HOST_RDNA` is the host the offline commands
+    /// translated for and is not recomputed from the card: `RDNA=0` turns the card's own
+    /// answer off, `=1` turns it on for any card.
+    #[test]
+    fn host_waves_honour_the_environment() {
+        use std::ffi::OsStr;
+        assert_eq!(super::host_waves(Some(OsStr::new("32")), Some(OsStr::new("0")), (32, 64), true), (32, false));
+        assert_eq!(super::host_waves(Some(OsStr::new("64")), Some(OsStr::new("1")), (32, 32), false), (64, true));
+        // Unset, the card's own answer: its widest wave, and RDNA only for a 32/64 AMD card.
+        assert_eq!(super::host_waves(None, None, (32, 64), true), (64, true));
+        assert_eq!(super::host_waves(None, None, (32, 32), false), (32, false));
+        // Any explicit RDNA value but `0` is on, as the offline commands read it.
+        assert_eq!(super::host_waves(None, Some(OsStr::new("junk")), (32, 32), false), (32, true));
+        // An unreadable wave takes the card's, as an absent one.
+        assert_eq!(super::host_waves(Some(OsStr::new("junk")), None, (16, 32), false), (32, false));
+    }
+
+    /// Frame generation's ask decides the chain's kind: the plain chain while it is
+    /// off, Streamline's proxy while it is on. Only a change of kind makes the chain
+    /// again (2X to 4X keeps it).
+    #[test]
+    fn the_frame_generation_ask_decides_the_swap_chain_kind() {
+        use super::chain_kind_differs;
+        assert!(chain_kind_differs(true, true), "off with a proxy: the plain chain is asked");
+        assert!(chain_kind_differs(false, false), "on with the plain chain: the proxy is asked");
+        assert!(!chain_kind_differs(true, false), "off with the plain chain: already as asked");
+        assert!(!chain_kind_differs(false, true), "on with the proxy: already as asked");
+    }
+
+    /// The menu's ask is noted off/on, and only a change of kind arms the chain made
+    /// again after the next present (the statics are this file's own).
+    #[test]
+    fn only_a_change_of_kind_arms_the_chain_again() {
+        use std::sync::atomic::Ordering;
+        super::FRAMEGEN_OFF.store(false, Ordering::Relaxed);
+        super::CHAIN_RECREATE.store(false, Ordering::Relaxed);
+        super::framegen_asked(4);
+        assert!(!super::CHAIN_RECREATE.load(Ordering::Relaxed), "2X to 4X keeps the chain");
+        super::framegen_asked(0);
+        assert!(super::CHAIN_RECREATE.load(Ordering::Relaxed), "on to off makes it again");
+        super::CHAIN_RECREATE.store(false, Ordering::Relaxed);
+        super::framegen_asked(0);
+        assert!(!super::CHAIN_RECREATE.load(Ordering::Relaxed), "the same ask keeps the chain");
+        super::framegen_asked(2);
+        assert!(super::CHAIN_RECREATE.load(Ordering::Relaxed), "off to on makes it again");
+        super::FRAMEGEN_OFF.store(false, Ordering::Relaxed);
+        super::CHAIN_RECREATE.store(false, Ordering::Relaxed);
+    }
+
+    /// A texture's staging buffer is not written again while a submission still copies from
+    /// it: the fence value each was last copied by, and when a CPU refresh must wait for it.
+    #[test]
+    fn a_staging_buffer_waits_for_the_submission_copying_from_it() {
+        let mut copied = super::StagingCopied::default();
+        assert_eq!(copied.through(7), 0, "nothing has copied from it");
+        assert!(!super::staging_wait_needed(0, 0), "nothing was copied from it: no wait");
+
+        copied.note(7, 5);
+        copied.note(8, 9);
+        assert_eq!(copied.through(7), 5);
+        assert_eq!(copied.through(9), 0);
+        // The submission that copies from it has not run: a wait. It has: none.
+        assert!(super::staging_wait_needed(copied.through(7), 4));
+        assert!(!super::staging_wait_needed(copied.through(7), 5));
+        assert!(!super::staging_wait_needed(copied.through(7), 6));
+        // A lost device's fences read `u64::MAX`: the wait runs, and names the loss.
+        assert!(super::staging_wait_needed(copied.through(7), u64::MAX));
+
+        // A younger submission raises the value; an older note does not lower it (a wait
+        // must never skip the submission that copied last).
+        copied.note(7, 6);
+        assert_eq!(copied.through(7), 6);
+        copied.note(7, 5);
+        assert_eq!(copied.through(7), 6);
+
+        // Pruned: what the fence has reached is forgotten, what is in the air is kept.
+        copied.prune(5);
+        assert_eq!(copied.through(7), 6);
+        assert_eq!(copied.through(8), 9);
+        copied.prune(9);
+        assert_eq!(copied.through(7), 0);
+        assert_eq!(copied.through(8), 0);
+        // The wait forgets a reached entry itself, but not a younger note it did not read.
+        copied.note(11, 4);
+        copied.forget(11, 4);
+        assert_eq!(copied.through(11), 0);
+        copied.note(11, 4);
+        copied.note(11, 6);
+        copied.forget(11, 4);
+        assert_eq!(copied.through(11), 6, "a younger note stays");
+        // And a lost device reaches nothing: no entry is pruned.
+        copied.note(7, 3);
+        copied.prune(u64::MAX);
+        assert_eq!(copied.through(7), 3);
+    }
+
     #[test]
     fn mapped_barrier_coalesces_concurrent_waiters() {
         use std::sync::{
@@ -4846,6 +4971,14 @@ struct Deferred {
     /// Title textures whose staging buffer the list's prelude detiles on the
     /// card before the list copies from it (`crate::gpudetile`).
     detiles: Vec<std::sync::Arc<crate::texture::Staging>>,
+    /// The addresses of the texture staging buffers this submission's card
+    /// work copies from (a texture upload recorded in the list, a detile, a
+    /// prelude copy): the submission notes each with the fence value it
+    /// signals, so a later CPU write of that memory waits for it
+    /// ([`StagingCopied`], [`note_staging_copies`]). A staging buffer that is
+    /// only checked at submission (its memory found unchanged) is not here:
+    /// nothing the card does reads it.
+    staging: Vec<usize>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
     /// Host objects the list's commands name (pipelines, root signatures,
@@ -4977,6 +5110,7 @@ impl Deferred {
         FG_SNAPSHOTS_HELD.fetch_sub(self.fg_snapshots.len() as u64, Ordering::Relaxed);
         self.fg_snapshots.clear();
         self.detiles.clear();
+        self.staging.clear();
         self.placed_written.clear();
         self.placed_cbv = None;
         self.held.clear();
@@ -4995,6 +5129,119 @@ impl Drop for Deferred {
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
     }
+}
+
+/// The fence value each texture staging buffer was last copied from, by its address
+/// ([`note_staging_copies`]): before the CPU writes one again, the submission that copies
+/// from it must have run ([`wait_staging_copy`]).
+///
+/// A [`crate::texture::Staging`] keeps its staging buffer as the copy source the card's
+/// texture uploads read (`texture.rs:2698`), and `refresh`/`detile` (`texture.rs:2309`,
+/// `:2726`) rewrite that mapped memory on the CPU. With a submission sent ahead ([`late`])
+/// its copy may still be reading the buffer when the next submission's refresh writes it;
+/// [`late_blocked`] covers title memory only. The key is the staging buffer's address;
+/// [`Deferred`] holds an `Arc` of every staging a list's card work copies from until the
+/// list is reset after its flight lands, so an address cannot be freed and reused while its
+/// entry is still in the air (and had it been, the stale entry could only over-wait: it is
+/// dropped when its fence is reached, never before).
+#[derive(Default)]
+struct StagingCopied {
+    /// Staging buffer address -> the fence value of the last submission that copies from it.
+    through: std::collections::HashMap<usize, u64>,
+}
+
+impl StagingCopied {
+    /// Notes that the submission whose fence value is `fence` copies from the staging buffer
+    /// at `key`. The newest value wins: an older note cannot lower it, so a wait never skips
+    /// a younger submission.
+    fn note(&mut self, key: usize, fence: u64) {
+        let through = self.through.entry(key).or_insert(0);
+        *through = (*through).max(fence);
+    }
+
+    /// The fence value of the last submission noted against `key`, or 0 if none has.
+    fn through(&self, key: usize) -> u64 {
+        self.through.get(&key).copied().unwrap_or(0)
+    }
+
+    /// Forgets `key` if it is still noted by `fence`: a younger note has raised it, and stays.
+    fn forget(&mut self, key: usize, fence: u64) {
+        if self.through.get(&key) == Some(&fence) {
+            self.through.remove(&key);
+        }
+    }
+
+    /// Forgets the entries whose submission the fence has reached (`completed`): the staging
+    /// buffer has since been written again (and noted again), or no list holds it any more.
+    fn prune(&mut self, completed: u64) {
+        self.through.retain(|_, &mut fence| !fence_reached(completed, fence));
+    }
+}
+
+/// [`StagingCopied`]: what the submissions in the air copy their textures from.
+static STAGING_COPIED: std::sync::LazyLock<std::sync::Mutex<StagingCopied>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// The fence value of the last submission that copies from the staging buffer at `key`, or 0
+/// if none has since it was last written.
+fn copied_through(key: usize) -> u64 {
+    STAGING_COPIED.lock().unwrap_or_else(|e| e.into_inner()).through(key)
+}
+
+/// Whether writing the staging buffer copied from by fence value `copied` must wait:
+/// something copied from it and the fence has not reached it. A lost device's fences read
+/// `u64::MAX`, which [`fence_reached`] answers false for, so the wait runs and names it.
+fn staging_wait_needed(copied: u64, completed: u64) -> bool {
+    copied != 0 && !fence_reached(completed, copied)
+}
+
+/// Notes, for the lists being sent, what their card work copies from: the fence value this
+/// submission signals ([`StagingCopied`]).
+fn note_staging_copies(runs: &[&HostList], fence: u64) {
+    let keys: Vec<usize> = runs.iter().flat_map(|list| list.deferred().staging.clone()).collect();
+    if keys.is_empty() {
+        return;
+    }
+    let mut copied = STAGING_COPIED.lock().unwrap_or_else(|e| e.into_inner());
+    for key in keys {
+        copied.note(key, fence);
+    }
+    // Bounded: an entry lives from the submission that copied to the fence value it
+    // signalled. Pruned rarely, so the map is a frame's worth of uploads, not a run's.
+    if copied.through.len() > 4096 {
+        // SAFETY: the host's fence, which lives as long as `Host`.
+        let completed = host().map_or(u64::MAX, |host| unsafe { host.fence.GetCompletedValue() });
+        copied.prune(completed);
+    }
+}
+
+/// Before a staging buffer's mapped memory is written again on the CPU: if a submission that
+/// copies from it is still in the air, wait for it ([`StagingCopied`]).
+///
+/// Called on the submitting thread, under the submission lock: `Host.event` is waited on
+/// only there (its `Send`/`Sync` comment), so this must not move into the workers of
+/// [`Batch::refresh_front_spans`].
+fn wait_staging_copy(staging: &std::sync::Arc<crate::texture::Staging>) {
+    let key = std::sync::Arc::as_ptr(staging) as usize;
+    let copied = copied_through(key);
+    if copied == 0 {
+        return;
+    }
+    let Some(host) = host() else {
+        return;
+    };
+    // SAFETY: the host's fence, which lives as long as `Host`.
+    let completed = unsafe { host.fence.GetCompletedValue() };
+    if !staging_wait_needed(copied, completed) {
+        // Reached: forgotten here, so a staging buffer copied once and written since costs
+        // no lock or fence read at later submissions. A later submission that copies from
+        // it notes it again before it is sent, so nothing slips through.
+        STAGING_COPIED.lock().unwrap_or_else(|e| e.into_inner()).forget(key, copied);
+        return;
+    }
+    // SAFETY: the submitting thread's own event: `Batch` runs inside `Host::submit`, which
+    // holds the submission lock, and `Host.event` is waited on only under it.
+    unsafe { wait_host_fence(&host.fence, copied, host.event, "a texture's staging buffer") };
 }
 
 /// Test bridge for the WARP test in `streamline`: a list keeps `snapshot`
@@ -10811,6 +11058,9 @@ impl Host {
             // Its fence value now, under the lock: what is sent later, by
             // any thread, signals a higher one.
             *submitted += 1;
+            // What the card will copy out of a staging buffer: a later CPU write of one
+            // waits for this value ([`StagingCopied`]).
+            note_staging_copies(runs, *submitted);
             let back = crate::picked::with(declared, &picked.written);
             let mut texture_back_ranges = Vec::new();
             for list in runs {
@@ -10902,6 +11152,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
             self.card_sent();
+            note_staging_copies(runs, *submitted);
             next("submit: noting what is in the air");
             if let Err(e) = signalled {
                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
@@ -10993,6 +11244,9 @@ impl Host {
             let _ = (i, started);
         }
         let _ = &firsts;
+        // Each group was waited for above, so none can still be in the air; noted anyway so
+        // every send path keeps the map true ([`StagingCopied`]).
+        note_staging_copies(runs, *submitted);
         let gpu = prepared.elapsed();
         SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
@@ -11616,7 +11870,11 @@ impl HostList {
         }
         FRESH_OPEN[2].fetch_add(1, Ordering::Relaxed);
         // SAFETY: our list, open; what went into it goes with the reset.
-        let _ = unsafe { self.list.Close() };
+        if let Err(e) = unsafe { self.list.Close() } {
+            // A Close that fails poisons the list: say so here, where the cause is, rather than
+            // only as the allocator's E_FAIL further on.
+            tracing::warn!(error = %e, "a host command list left open did not close");
+        }
         false
     }
 
@@ -13218,7 +13476,20 @@ impl HostList {
     /// from its staging buffer (`crate::gpudetile`): the list's prelude
     /// records the detiling at submission.
     pub(crate) fn detile_first(&self, staging: std::sync::Arc<crate::texture::Staging>) {
-        self.deferred().detiles.push(staging);
+        let key = std::sync::Arc::as_ptr(&staging) as usize;
+        let mut deferred = self.deferred();
+        deferred.staging.push(key);
+        deferred.detiles.push(staging);
+    }
+
+    /// The list's card work copies from `staging`, a texture's staging buffer
+    /// (a texture upload recorded in the list, `texture.rs:1504`): the
+    /// submission that sends the list notes its fence value, so a later CPU
+    /// write of that memory waits for it ([`wait_staging_copy`]). A list that
+    /// only checks a staging buffer at submission (its memory found unchanged)
+    /// does not call this: nothing the card does reads the buffer then.
+    pub(crate) fn note_staging_copy(&self, staging: &std::sync::Arc<crate::texture::Staging>) {
+        self.deferred().staging.push(std::sync::Arc::as_ptr(staging) as usize);
     }
 
     /// [`HostList::defer_texture`] of a texture whose upload the list's
@@ -13245,10 +13516,19 @@ impl HostList {
             return Vec::new();
         }
         batch.refresh_textures();
-        waiting
+        let recorded: Vec<(crate::texture::PreludeUpload, bool)> = waiting
             .into_iter()
             .filter_map(|upload| upload.finish_refresh().map(|first| (upload, first)))
-            .collect()
+            .collect();
+        // The prelude these are recorded on copies from their staging buffers: noted for
+        // this submission ([`note_staging_copies`]).
+        if !recorded.is_empty() {
+            let mut deferred = self.deferred();
+            for (upload, _) in &recorded {
+                deferred.staging.push(std::sync::Arc::as_ptr(&upload.staging()) as usize);
+            }
+        }
+        recorded
     }
 
     /// A copy source owned exclusively by this list until reset after its
@@ -14460,6 +14740,11 @@ impl Batch {
             &mut self.front_spans,
             &mut self.front_given,
         );
+        // Before any of them is written (some in the workers below): a submission sent
+        // ahead may still copy from one ([`wait_staging_copy`]). The wait is this thread's.
+        for staging in &due {
+            wait_staging_copy(staging);
+        }
         self.refresh_front_spans(&mut due, |staging| staging.memory().1, &|staging| staging.refresh());
     }
 
@@ -14726,6 +15011,12 @@ impl Batch {
     fn refresh_textures(&mut self) {
         if self.due.is_empty() {
             return;
+        }
+        // No staging buffer may be written while a submission sent ahead still copies from
+        // it ([`wait_staging_copy`]): here, on the submitting thread under the submission
+        // lock, before either branch writes. The workers below do not wait.
+        for staging in &self.due {
+            wait_staging_copy(staging);
         }
         if self.due.len() < 2 || !wide_textures() {
             self.due.drain(..).for_each(|staging| staging.refresh());
@@ -15305,7 +15596,6 @@ impl Host {
         crate::texback::take_read_back(self, size)
     }
 
-    /// A buffer in the upload heap, mapped for writing.
     /// A buffer of `size` bytes the card writes and we read (a read back),
     /// in the state copies into it need. One made before is given again when
     /// nobody else holds it: every holder keeps its buffer until the list
@@ -15667,6 +15957,8 @@ mod present_aside {
 
     /// What the thread copies into the back buffer before it presents (`LVINUX_PRESENT_QUEUE`).
     struct Copy {
+        /// The device the allocator and list are remade on if one fails.
+        device: ID3D12Device,
         queue: ID3D12CommandQueue,
         allocator: ID3D12CommandAllocator,
         list: ID3D12GraphicsCommandList,
@@ -15972,7 +16264,7 @@ mod present_aside {
             THREAD.store(made.is_ok(), std::sync::atomic::Ordering::Release);
         });
         if !THREAD.load(std::sync::atomic::Ordering::Acquire) {
-            present(&job, &mut Pace::default());
+            present(&mut job, &mut Pace::default());
             return;
         }
         let mut s = STATE.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -15985,7 +16277,7 @@ mod present_aside {
 
     /// The stand-in's bytes into the back buffer, on the swap chain's queue, once the main
     /// queue has drawn them.
-    fn copy_in(chain: &IDXGISwapChain3, c: &Copy) -> windows::core::Result<()> {
+    fn copy_in(chain: &IDXGISwapChain3, c: &mut Copy) -> windows::core::Result<()> {
         // SAFETY: the queue, its allocator and list are this thread's now; the stand-in is not
         // drawn into again before this present has returned.
         unsafe {
@@ -15996,28 +16288,49 @@ mod present_aside {
             if c.at > 1 {
                 c.ran.SetEventOnCompletion(c.at - 1, HANDLE::default())?;
             }
-            c.allocator.Reset()?;
-            c.list.Reset(&c.allocator, None)?;
-            let back: ID3D12Resource = chain.GetBuffer(chain.GetCurrentBackBufferIndex())?;
-            c.list.ResourceBarrier(&[
-                super::transition(&c.from, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                super::transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST),
-            ]);
-            c.list.CopyResource(&back, &c.from);
-            c.list.ResourceBarrier(&[
-                super::transition(&c.from, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT),
-                super::transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT),
-            ]);
-            c.list.Close()?;
-            c.queue.ExecuteCommandLists(&[Some(c.list.cast::<ID3D12CommandList>()?)]);
+            let recorded = (|| -> windows::core::Result<()> {
+                c.allocator.Reset()?;
+                c.list.Reset(&c.allocator, None)?;
+                let back: ID3D12Resource = chain.GetBuffer(chain.GetCurrentBackBufferIndex())?;
+                c.list.ResourceBarrier(&[
+                    super::transition(&c.from, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    super::transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST),
+                ]);
+                c.list.CopyResource(&back, &c.from);
+                c.list.ResourceBarrier(&[
+                    super::transition(&c.from, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT),
+                    super::transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT),
+                ]);
+                c.list.Close()?;
+                Ok(())
+            })();
+            if let Err(e) = &recorded {
+                // The list may be open, or closed into an invalid state (Close fails for good
+                // once it has): either way the allocator cannot be reset behind it. Close it
+                // best-effort and make a fresh pair, closed, for the next present, so one bad
+                // frame does not stop every later copy (the stand-in would freeze).
+                let _ = c.list.Close();
+                let fresh = c.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).and_then(|allocator| {
+                    let list: ID3D12GraphicsCommandList =
+                        c.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                    list.Close()?;
+                    Ok((allocator, list))
+                });
+                match fresh {
+                    Ok((allocator, list)) => (c.allocator, c.list) = (allocator, list),
+                    Err(again) => tracing::warn!(error = %again, copy = %e, "a present could not be copied and its list could not be made again"),
+                }
+            } else {
+                c.queue.ExecuteCommandLists(&[Some(c.list.cast::<ID3D12CommandList>()?)]);
+            }
+            recorded
         }
-        Ok(())
     }
 
     /// The present itself; whether one that may tear was refused (and made again without).
-    fn present(job: &Job, pace: &mut Pace) -> bool {
+    fn present(job: &mut Job, pace: &mut Pace) -> bool {
         let began = trace_to().map(|_| stamp());
-        if let Some(c) = &job.copy {
+        if let Some(c) = &mut job.copy {
             let copied = copy_in(&job.chain, c);
             if let Err(e) = &copied {
                 static SAID: std::sync::Once = std::sync::Once::new();
@@ -16073,7 +16386,7 @@ mod present_aside {
         crate::cores::keep_on_fast_cores("lvinux-present");
         let mut pace = Pace::default();
         loop {
-            let job = {
+            let mut job = {
                 let mut s = STATE.0.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
                     if let Some(job) = s.get_or_insert_with(State::default).job.take() {
@@ -16084,7 +16397,7 @@ mod present_aside {
             };
             let refused = {
                 let _showing = crate::timeline::span("the host's Present, on its own thread");
-                present(&job, &mut pace)
+                present(&mut job, &mut pace)
             };
             drop(job);
             let mut s = STATE.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -16100,6 +16413,8 @@ mod present_aside {
     /// buffers (`LVINUX_PRESENT_QUEUE=1`).
     pub(super) struct Own {
         pub(super) queue: ID3D12CommandQueue,
+        /// To make the list again after a failed copy.
+        device: ID3D12Device,
         allocator: ID3D12CommandAllocator,
         list: ID3D12GraphicsCommandList,
         ran: ID3D12Fence,
@@ -16124,6 +16439,7 @@ mod present_aside {
                 list.Close()?;
                 Ok(Own {
                     queue,
+                    device: device.clone(),
                     allocator,
                     list,
                     ran: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
@@ -16192,6 +16508,7 @@ mod present_aside {
                 tearing,
                 frame,
                 copy: Some(Copy {
+                    device: self.device.clone(),
                     queue: self.queue.clone(),
                     allocator: self.allocator.clone(),
                     list: self.list.clone(),
@@ -16214,6 +16531,45 @@ mod present_aside {
 /// multi-frame generation (up to 6X) presents multiple synthesized frames per
 /// engine frame.
 pub const BUFFERS: u32 = 8;
+
+/// Frame generation's ask as the run's presents see it: off (`LVINUX_FRAMEGEN_X=0`
+/// at the start, the F1 menu's item after), which decides the swap chain's kind —
+/// the plain DXGI chain while it is off, Streamline's proxy while it is on. DLSS
+/// Frame Generation's guide (§18) asks for exactly that: with the feature loaded
+/// and off, every present renders off-screen and is copied back for nothing
+/// (ready-but-off measured 14 vs 20 fps on a 5070 Ti; `docs/roadmap.md`, the
+/// feature-completeness matrix's `DLSS-G 2X` row).
+static FRAMEGEN_OFF: AtomicBool = AtomicBool::new(false);
+/// A swap chain of Streamline's proxy was made for frame generation: the proxy can
+/// be had again (`swap_chain_factory` answers), so from then on the ask alone
+/// decides the kind of chain a retry makes.
+static FRAMEGEN_PROXY_SEEN: AtomicBool = AtomicBool::new(false);
+/// The start's ask has reached the swap chain (once, after the first present: the
+/// first chain is made through the proxy, the only answer to whether frame
+/// generation is there at all).
+static FRAMEGEN_START_APPLIED: AtomicBool = AtomicBool::new(false);
+/// The ask changed while a chain was up: the chain is made again after the next
+/// present (`Host::present_placed`, never inside a present).
+static CHAIN_RECREATE: AtomicBool = AtomicBool::new(false);
+/// A chain made again for frame generation's ask failed and the failure was logged.
+static CHAIN_RECREATE_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// The F1 menu changed frame generation's ask ([`crate::streamline::set_framegen`]):
+/// note whether it is off now, and that the swap chain is to be made again after
+/// the next present when that changes its kind ([`Host::present_placed`]). A change
+/// of the frames shown alone (2X to 4X) keeps the chain.
+pub(crate) fn framegen_asked(times: u32) {
+    let off = times == 0;
+    if FRAMEGEN_OFF.swap(off, Ordering::AcqRel) != off {
+        CHAIN_RECREATE.store(true, Ordering::Release);
+    }
+}
+
+/// Whether the chain must be made again for the ask: the plain chain is asked
+/// while it is off, the proxy while it is on.
+fn chain_kind_differs(off: bool, proxied: bool) -> bool {
+    off == proxied
+}
 
 /// The swap chain and whether making or resizing it may be tried now: a
 /// desktop can become presentable again, and DXGI calls during an outage
@@ -17275,7 +17631,20 @@ impl Host {
         let mut presentation = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         let Presentation { presenter, retry } = &mut *presentation;
         if presenter.is_none() {
-            *presenter = match retry.attempt(Instant::now(), || self.presenter(width, height, format))? {
+            // The run's first chain is made through the proxy when there is one: that is
+            // the only answer to whether frame generation is there at all. Once it was
+            // seen, the ask decides (the start's ask is applied after the first present,
+            // `Host::present_placed`).
+            *presenter = match retry.attempt(Instant::now(), || {
+                let native = FRAMEGEN_OFF.load(Ordering::Relaxed) && FRAMEGEN_PROXY_SEEN.load(Ordering::Relaxed);
+                if native {
+                    // A remake that failed both ways left the feature as the fallback
+                    // wanted it (loaded for the proxy it could not make); the chain made
+                    // here is the plain one.
+                    crate::streamline::feature_loaded(crate::streamline::abi::FEATURE_DLSS_G, false);
+                }
+                self.presenter(width, height, format, native)
+            })? {
                 Ok(p) => Some(p),
                 Err(e) => {
                     tracing::warn!(error = %e, width, height, format = format.0, "no swap chain");
@@ -17664,15 +18033,25 @@ impl Host {
             #[cfg(all(windows, feature = "diagnostics"))]
             crate::timeline::title_thread();
             // Frame generation: the frame's markers, constants and tags.
-            let presenting = crate::streamline::present_begins(
-                frame,
-                crate::streamline::Planes {
-                    base: (texture, state_u32),
-                    overlay: overlay.filter(|_| composed),
-                    size: [width, height],
-                },
-                video,
-            );
+            // Its options and tags belong to Streamline's proxy chain; with the plain
+            // chain made while the ask is off (`Host::recreate_presenter`) the feature
+            // is unloaded too, and `slDLSSGSetOptions` must not be called (DLSS-G
+            // guide, §18). The proxy, FidelityFX's chain and a run without frame
+            // generation call it as before (its first branch sends the PCL markers
+            // alone).
+            let presenting = if FRAMEGEN_PROXY_SEEN.load(Ordering::Relaxed) && !p.proxied {
+                None
+            } else {
+                crate::streamline::present_begins(
+                    frame,
+                    crate::streamline::Planes {
+                        base: (texture, state_u32),
+                        overlay: overlay.filter(|_| composed),
+                        size: [width, height],
+                    },
+                    video,
+                )
+            };
             // Ready early, and nothing reads the frame's textures at the
             // call (no frame generation, no swap chain of Streamline's or
             // FidelityFX's, no presenting thread of `present_aside`): held
@@ -17686,11 +18065,38 @@ impl Host {
                     && !p.proxied
                     && !crate::streamline::fsr::live_swap_chain()
             });
+            let mut shown = false;
             match due {
                 Some(due) if pace::wake_at(due) => p.pace.hold(frame, due, now),
-                _ => p.show(frame, presenting, Some((&self.queue, &back))),
+                _ => {
+                    p.show(frame, presenting, Some((&self.queue, &back)));
+                    shown = true;
+                }
             }
             showing.end();
+            // The menu changed frame generation's ask while this frame was drawn
+            // (`framegen_asked`), or the start's ask has still to reach the chain (the
+            // first chain is made through the proxy, the only answer to whether frame
+            // generation is there): make the chain again as it needs, after the present
+            // and never inside one, once a frame was shown (a held present waits). The
+            // mutex goes back first: `recreate_presenter` takes it.
+            let remake = if !shown {
+                None
+            } else if crate::streamline::fsr::live_swap_chain() {
+                // FidelityFX owns the chain: the ask is not this chain's.
+                CHAIN_RECREATE.store(false, Ordering::Relaxed);
+                None
+            } else {
+                let start = !FRAMEGEN_START_APPLIED.swap(true, Ordering::AcqRel);
+                let off = FRAMEGEN_OFF.load(Ordering::Relaxed);
+                let armed = CHAIN_RECREATE.swap(false, Ordering::AcqRel);
+                let start_now = start && off && p.proxied && crate::streamline::framegen_live();
+                ((armed || start_now) && chain_kind_differs(off, p.proxied)).then_some(off)
+            };
+            if let Some(native) = remake {
+                drop(presentation);
+                self.recreate_presenter(width, height, format, native);
+            }
             #[cfg(feature = "diagnostics")]
             let black = probe.is_some_and(|b| crate::capture::black(&b));
             crate::sampled::wake_pending();
@@ -17716,6 +18122,59 @@ impl Host {
             p.show(frame, None, None);
         }
         None
+    }
+
+    /// Makes the swap chain again as frame generation's ask needs it: the plain DXGI
+    /// chain while it is off, Streamline's proxy while it is on. Called after the
+    /// present that changed the ask, never inside one ([`Host::present_placed`]).
+    ///
+    /// `slSetFeatureLoaded` wants a quiet pipeline (its header: no DXGI/D3D/Vulkan
+    /// call in parallel), so everything sent has run and the old chain is let go
+    /// first. A failure makes the chain again as it was — a toggle costs a hitch, not
+    /// the picture — and is logged once.
+    fn recreate_presenter(&self, width: u32, height: u32, format: DXGI_FORMAT, native: bool) {
+        settle_now(WHY_SYNC);
+        if present_aside::on() {
+            present_aside::wait();
+        }
+        let mut presentation = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        // A window's flip-model chain must be let go before another is made for it; the
+        // guide's order releases the back buffers and the chain before the feature call.
+        presentation.presenter = None;
+        // Unloaded before the plain chain, loaded before the proxy (the guide's order:
+        // the reverse of the switch-off when frame generation is asked on).
+        crate::streamline::feature_loaded(crate::streamline::abi::FEATURE_DLSS_G, !native);
+        let made = self.presenter(width, height, format, native).or_else(|e| {
+            if !CHAIN_RECREATE_FAILED.swap(true, Ordering::AcqRel) {
+                tracing::warn!(
+                    error = %e,
+                    native,
+                    "the swap chain could not be made again as frame generation's ask needs; it is made again as it was (logged once)"
+                );
+            }
+            // The feature state the fallback needs: loaded for the proxy, unloaded for
+            // the plain chain (the target's `native` says which).
+            crate::streamline::feature_loaded(crate::streamline::abi::FEATURE_DLSS_G, native);
+            self.presenter(width, height, format, !native)
+        });
+        match made {
+            Ok(p) => {
+                // The proxy asked for may not be there after all: `presenter` makes the
+                // plain chain when `swap_chain_factory` cannot answer (it clears
+                // `FG_READY` too), and the feature follows the chain in hand.
+                if !native && !p.proxied {
+                    crate::streamline::feature_loaded(crate::streamline::abi::FEATURE_DLSS_G, false);
+                }
+                // The chain is there again: a later outage may try at once.
+                presentation.retry = SwapChainRetry::default();
+                presentation.presenter = Some(p);
+                tracing::info!(native, "the swap chain was made again for frame generation's ask");
+            }
+            Err(e) => tracing::warn!(
+                error = %e,
+                "no swap chain after frame generation's ask changed; the next present makes one"
+            ),
+        }
     }
 
     /// Lets the swap chain and what presents with it go, once everything
@@ -17795,11 +18254,14 @@ impl Host {
         }
     }
 
+    /// The presenter for `width`×`height` in `format`; `native` makes the plain DXGI
+    /// chain rather than Streamline's proxy, for frame generation switched off.
     fn presenter(
         &self,
         width: u32,
         height: u32,
         format: DXGI_FORMAT,
+        native: bool,
     ) -> windows::core::Result<Presenter> {
         let hwnd = match title_window() {
             Some(hwnd) => hwnd,
@@ -17833,7 +18295,7 @@ impl Host {
             let mut own = None;
             // With frame generation, through Streamline's factory proxy and
             // on its queue proxy: the swap chain is its proxy.
-            let via_proxy = if fsr.is_some() { None } else { crate::streamline::swap_chain_factory(&factory) }.map(|(proxy, queue)| {
+            let via_proxy = if native || fsr.is_some() { None } else { crate::streamline::swap_chain_factory(&factory) }.map(|(proxy, queue)| {
                 proxy
                     .CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None)
                     .and_then(|s| s.cast::<IDXGISwapChain3>())
@@ -17844,6 +18306,9 @@ impl Host {
             let swap_chain = if let Some(swap_chain) = fsr { swap_chain } else { match via_proxy {
                 Some(Ok(swap_chain)) => {
                     crate::streamline::swap_chain_made(true, None);
+                    // The proxy is there: from now on the ask alone decides a retry's
+                    // kind (`Host::present_placed`).
+                    FRAMEGEN_PROXY_SEEN.store(true, Ordering::Relaxed);
                     streamlined = true;
                     swap_chain
                 }
@@ -17864,12 +18329,19 @@ impl Host {
                         Some(own) => factory.CreateSwapChainForHwnd(&own.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?,
                         None => {
                             let plain = factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?;
-                            let raw = plain.as_raw();
-                            let hooked = crate::streamline::present_hooked(plain);
-                            // (`present_hooked` hands back a proxy when it upgraded the swap
-                            // chain, and the swap chain itself when it did not.)
-                            streamlined = hooked.as_raw() != raw;
-                            hooked
+                            if native {
+                                // Frame generation's ask is off: the plain chain, with no
+                                // Streamline proxy in its presents (`present_hooked` is the
+                                // DLSS present hook, asked for by a switch of its own).
+                                plain
+                            } else {
+                                let raw = plain.as_raw();
+                                let hooked = crate::streamline::present_hooked(plain);
+                                // (`present_hooked` hands back a proxy when it upgraded the swap
+                                // chain, and the swap chain itself when it did not.)
+                                streamlined = hooked.as_raw() != raw;
+                                hooked
+                            }
                         }
                     }
                 }

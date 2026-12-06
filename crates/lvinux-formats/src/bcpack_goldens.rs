@@ -10,10 +10,32 @@ struct Case {
     hash: u64,
 }
 
-fn hex(text: &str) -> Vec<u8> {
-    text.as_bytes().chunks_exact(2).map(|pair| {
-        u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap()
-    }).collect()
+fn hex(label: &str, text: &str) -> Vec<u8> {
+    assert!(
+        text.len().is_multiple_of(2),
+        "{label}: odd hex length {}",
+        text.len()
+    );
+    text.as_bytes()
+        .chunks_exact(2)
+        .map(|pair| {
+            let digits = std::str::from_utf8(pair)
+                .unwrap_or_else(|_| panic!("{label}: non-UTF-8 hex digits"));
+            u8::from_str_radix(digits, 16).unwrap_or_else(|e| panic!("{label}: {e}"))
+        })
+        .collect()
+}
+
+#[test]
+#[should_panic(expected = "case: odd hex length 3")]
+fn hex_rejects_an_odd_length() {
+    let _ = hex("case", "abc");
+}
+
+#[test]
+#[should_panic(expected = "case: invalid digit found in string")]
+fn hex_rejects_a_non_hex_digit() {
+    let _ = hex("case", "zz");
 }
 
 fn fnv(bytes: &[u8]) -> u64 {
@@ -21,6 +43,83 @@ fn fnv(bytes: &[u8]) -> u64 {
         (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
     })
 }
+
+/// Golden cases whose expected bytes were produced through the pre-fix
+/// ascending BC6H mode 13/14 base-bit order. They are listed rather than
+/// regenerated: the fixture that produced them (Mandy #2567) is unavailable,
+/// so a corrected expectation cannot be derived independently. The production
+/// layout follows DirectXTex `ms_aDesc` and bcdec instead; see the
+/// `bc6_modes_13_and_14_pack_high_base_bits_most_significant_first` check.
+/// Each listed case must still differ from its pinned hash, so the list cannot
+/// silently go stale in the other direction.
+const STALE_BC6_BASE_ORDER: &[&str] = &[
+    "bc6-mode13-partition0",
+    "bc6-mode13-partition1",
+    "bc6-mode13-partition2",
+    "bc6-mode13-partition3",
+    "bc6-mode13-partition4",
+    "bc6-mode13-partition5",
+    "bc6-mode13-partition6",
+    "bc6-mode13-partition7",
+    "bc6-mode13-partition8",
+    "bc6-mode13-partition9",
+    "bc6-mode13-partition10",
+    "bc6-mode13-partition11",
+    "bc6-mode13-partition12",
+    "bc6-mode13-partition13",
+    "bc6-mode13-partition14",
+    "bc6-mode13-partition15",
+    "bc6-mode13-partition17",
+    "bc6-mode13-partition18",
+    "bc6-mode13-partition19",
+    "bc6-mode13-partition20",
+    "bc6-mode13-partition21",
+    "bc6-mode13-partition23",
+    "bc6-mode13-partition24",
+    "bc6-mode13-partition25",
+    "bc6-mode13-partition26",
+    "bc6-mode13-partition27",
+    "bc6-mode13-partition28",
+    "bc6-mode13-partition29",
+    "bc6-mode13-partition31",
+    "bc6-mode14-partition0",
+    "bc6-mode14-partition1",
+    "bc6-mode14-partition2",
+    "bc6-mode14-partition3",
+    "bc6-mode14-partition4",
+    "bc6-mode14-partition5",
+    "bc6-mode14-partition6",
+    "bc6-mode14-partition7",
+    "bc6-mode14-partition8",
+    "bc6-mode14-partition9",
+    "bc6-mode14-partition10",
+    "bc6-mode14-partition11",
+    "bc6-mode14-partition12",
+    "bc6-mode14-partition13",
+    "bc6-mode14-partition14",
+    "bc6-mode14-partition15",
+    "bc6-mode14-partition16",
+    "bc6-mode14-partition17",
+    "bc6-mode14-partition18",
+    "bc6-mode14-partition19",
+    "bc6-mode14-partition20",
+    "bc6-mode14-partition21",
+    "bc6-mode14-partition22",
+    "bc6-mode14-partition23",
+    "bc6-mode14-partition24",
+    "bc6-mode14-partition25",
+    "bc6-mode14-partition26",
+    "bc6-mode14-partition27",
+    "bc6-mode14-partition28",
+    "bc6-mode14-partition29",
+    "bc6-mode14-partition30",
+    "bc6-mode14-partition31",
+    "bc6-random-17",
+    "bc6-random-255",
+    "bc6-random-256",
+    "bc6-random-257",
+    "bc6-random-1024",
+];
 
 #[test]
 fn independent_synthetic_goldens() {
@@ -35,14 +134,27 @@ fn independent_synthetic_goldens() {
         include!("bcpack_goldens/bc7.rs"),
     ];
     let mut count = 0;
+    let mut stale = 0;
     for (bc, cases) in (1..=7).zip(groups) {
         for case in cases {
-            let packed = hex(case.packed);
+            let packed = hex(case.name, case.packed);
             let mut guarded = vec![0xa5; case.size + 32];
             let output = &mut guarded[16..16 + case.size];
             decode(bc, &packed, output, &tables).expect(case.name);
-            assert_eq!(fnv(output), case.hash, "{}", case.name);
+            let digest = fnv(output);
+            count += 1;
             assert!(guarded[..16].iter().chain(&guarded[16 + case.size..]).all(|&b| b == 0xa5));
+            if STALE_BC6_BASE_ORDER.contains(&case.name) {
+                stale += 1;
+                assert_ne!(
+                    digest,
+                    case.hash,
+                    "{} now matches its stale golden; re-derive and remove it from STALE_BC6_BASE_ORDER",
+                    case.name
+                );
+                continue;
+            }
+            assert_eq!(digest, case.hash, "{}", case.name);
             if case.name.ends_with("-request") {
                 for cut in [0, 1, packed.len() / 2] {
                     assert!(decode(bc, &packed[..cut], &mut guarded[16..16 + case.size], &tables).is_err(),
@@ -55,8 +167,8 @@ fn independent_synthetic_goldens() {
                 padded.push(0xff);
                 assert!(decode(bc, &padded, &mut guarded[16..16 + case.size], &tables).is_err());
             }
-            count += 1;
         }
     }
     assert_eq!(count, 1076);
+    assert_eq!(stale, STALE_BC6_BASE_ORDER.len());
 }

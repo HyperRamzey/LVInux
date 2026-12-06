@@ -37,7 +37,8 @@ function Test-GameDir([string]$d) {
 function Find-GameDir {
     $txt = Join-Path $repo 'game_dir.txt'
     if (Test-Path -LiteralPath $txt) {
-        $d = (Get-Content -LiteralPath $txt -Encoding UTF8 -TotalCount 1).Trim().Trim('"')
+        $first = Get-Content -LiteralPath $txt -Encoding UTF8 -TotalCount 1
+        $d = if ($null -ne $first) { $first.Trim().Trim('"') } else { '' }
         if (Test-GameDir $d) { return $d }
     }
     foreach ($drive in (Get-PSDrive -PSProvider FileSystem | Where-Object { $null -ne $_.Free })) {
@@ -81,7 +82,9 @@ $gpuName = (Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue 
 # because play-foxhound.ps1 reads that same file over anything passed to it.
 $fgType = 'auto'
 if ($env:GTA6_FG_TYPE -in 'auto', 'dlss', 'fsr') { $fgType = $env:GTA6_FG_TYPE }
-$menuFile = Join-Path $repo 'lvinux-settings.txt'
+# Same file play-foxhound.ps1 and lvinux play read: LVINUX_HOME when set.
+$menuDir = if ($env:LVINUX_HOME) { $env:LVINUX_HOME } else { $repo }
+$menuFile = Join-Path $menuDir 'lvinux-settings.txt'
 if (Test-Path -LiteralPath $menuFile) {
     foreach ($line in Get-Content -LiteralPath $menuFile) {
         if ($line -match '^\s*LVINUX_MENU_FG_TYPE\s*=\s*(\w*)' -and $Matches[1] -in 'auto', 'dlss', 'fsr') { $fgType = $Matches[1] }
@@ -226,3 +229,5 @@ if ($Mode -in @('5', '6')) {
     Write-Host 'Extreme: the game process goes to High priority once it starts.'
 }
 & (Join-Path $PSScriptRoot 'play-foxhound.ps1') -Exe $gameExe -Build release @opts
+# $ErrorActionPreference is Continue here: report the child's own exit code.
+exit $LASTEXITCODE

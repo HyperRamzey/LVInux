@@ -786,7 +786,7 @@ $playArgs = Get-PlayArgs $game $settings $doPreload
 Write-Host ''
 Write-Host 'Command' -ForegroundColor Cyan
 Write-Host ("  & '{0}' {1}" -f $runner, (($playArgs | ForEach-Object { if ($_ -match '[\s'']') { "'" + ($_ -replace "'", "''") + "'" } else { $_ } }) -join ' '))
-Write-Host '  (What the F1 menu saved in lvinux-settings.txt still goes over these options, as at every start.)'
+Write-Host '  (What the F1 menu saved in lvinux-settings.txt still goes over the mode, resolution and frame generation options; this run''s -Set switches go over the file, as at every start.)'
 
 if ($Check) { Save-State $state; return }
 

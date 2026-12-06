@@ -77,6 +77,10 @@ pub(super) fn tile(shared_light: bool) -> NativeProgram {
 }
 
 fn translate_tile(shared_light: bool) -> Result<HostShader, ShaderError> {
+    translate_tile_on(shared_light, 32)
+}
+
+fn translate_tile_on(shared_light: bool, host_wave: u32) -> Result<HostShader, ShaderError> {
     let native = tile(shared_light);
     // Exercise the existing widening policy for the 64-thread submerged kernel.
     // Only the selection digest is shared. The instructions and IO above are synthetic.
@@ -92,15 +96,43 @@ fn translate_tile(shared_light: bool) -> Result<HostShader, ShaderError> {
     let st = structure::structure(&p).unwrap();
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
     let io = io::raise(&p, &native).unwrap();
-    let previous = lower::TEST_HOST_WAVE.replace(Some(32));
-    let shader = emit(&c, &native, &p, &st, &io, &res);
-    lower::TEST_HOST_WAVE.set(previous);
-    shader
+    // (the opt-in write-only shortcut stays off: this program must lower through the LDS
+    // analysis, whatever `LVINUX_LDS_WRITE_ONLY_OK` holds in the environment)
+    super::lds::with_test_write_only_ok(false, || {
+        let previous = lower::TEST_HOST_WAVE.replace(Some(host_wave));
+        let shader = emit(&c, &native, &p, &st, &io, &res);
+        lower::TEST_HOST_WAVE.set(previous);
+        shader
+    })
 }
 
 #[test]
 fn split_wave_lds_loop() {
-    translate_tile(true).expect("translate the LDS loop on a wave32 host");
+    let split = translate_tile(true).expect("translate the LDS loop on a wave32 host");
+    // On a 64-lane host the console wave is one host wave and nothing has to cross
+    // between halves; on a 32-lane host the accepted wide form must lower the loop
+    // through the split-wave bookkeeping. Identical DXIL means that bookkeeping was
+    // silently dropped and the console wave was run as two independent host waves.
+    let whole = translate_tile_on(true, 64).expect("translate the LDS loop on a wave64 host");
+    assert_ne!(
+        split.dxil, whole.dxil,
+        "a wave32 host must lower the wave64 LDS loop through the split-wave form"
+    );
+    // The loop is really in the emitted program: the same tile without the shared-light
+    // round loop must lower to different code. Equal DXIL here means the LDS loop was
+    // dropped from the shader (the miscompile the GPU oracle above would catch).
+    let plain = translate_tile_on(false, 32).expect("translate the tile without the LDS loop");
+    assert_ne!(
+        split.dxil, plain.dxil,
+        "the shared-light LDS loop must be in the emitted program"
+    );
+    // The host wave is part of the output, not just the fixture: the rounds each lane
+    // takes come from the lane number, so the wave-32 form must carry the extra split
+    // bookkeeping rather than translate identically to the wave-64 form.
+    assert!(
+        split.dxil.len() > plain.dxil.len(),
+        "the split-wave form must be larger than the loop-free tile"
+    );
 }
 
 #[cfg(windows)]

@@ -1906,6 +1906,7 @@ fn a_frame_is_recorded_and_replayed() {
     assert!(folder.join("replay.png").exists() && folder.join("replay-unchanged.png").exists());
     if debug {
         let q = device.cast::<ID3D12InfoQueue>().unwrap();
+        let mut bad = Vec::new();
         // SAFETY: plain queries; messages read into buffers of their size.
         unsafe {
             for i in 0..q.GetNumStoredMessages() {
@@ -1918,14 +1919,20 @@ fn a_frame_is_recorded_and_replayed() {
                 {
                     let text =
                         std::slice::from_raw_parts((*m).pDescription, (*m).DescriptionByteLength);
-                    println!(
+                    bad.push(format!(
                         "D3D12 {} {}: {}",
                         (*m).Severity.0,
                         (*m).ID.0,
                         String::from_utf8_lossy(text)
-                    );
+                    ));
                 }
             }
         }
+        assert!(
+            bad.is_empty(),
+            "the debug layer reported {} message(s) of severity <= WARNING:\n{}",
+            bad.len(),
+            bad.join("\n")
+        );
     }
 }

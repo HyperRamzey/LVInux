@@ -25,6 +25,8 @@ const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
 const E_POINTER: HRESULT = 0x8000_4003_u32 as i32;
 /// What Media Foundation answers for a URL scheme it has no handler for.
 const UNSUPPORTED_SCHEME: HRESULT = 0xC00D_36C3_u32 as i32;
+/// A host function that reports success but hands back no object.
+const E_UNEXPECTED: HRESULT = 0x8000_FFFF_u32 as i32;
 
 const IID_IUNKNOWN: [u8; 16] = guid(0x0000_0000, 0x0000, 0x0000, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
 const IID_RESOLVER: [u8; 16] = guid(
@@ -537,15 +539,20 @@ pub extern "system" fn MFCreateSourceResolver(out: *mut *mut Resolver) -> HRESUL
     let Some(create) =
         *CREATE.get_or_init(|| crate::host::function("mfplat.dll", "MFCreateSourceResolver"))
     else {
-        return UNSUPPORTED_SCHEME;
+        return PROC_NOT_FOUND;
     };
     // SAFETY: the host's `MFCreateSourceResolver(IMFSourceResolver**)`.
     let create: extern "system" fn(*mut *mut Host) -> HRESULT =
         unsafe { std::mem::transmute(create) };
     let mut host = std::ptr::null_mut();
     let hr = create(&mut host);
-    if hr < 0 || host.is_null() {
+    if hr < 0 {
         return hr;
+    }
+    if host.is_null() {
+        // Success without an object must not leave the caller's out parameter
+        // untouched for it to use.
+        return E_UNEXPECTED;
     }
     let proxy = Box::new(Resolver {
         vtable: &METHODS,

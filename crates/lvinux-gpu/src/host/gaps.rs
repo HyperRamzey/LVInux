@@ -14,6 +14,8 @@ pub(crate) enum Lane {
 }
 
 impl Lane {
+    /// The lane all of `reasons` name, or [`Lane::Mixed`]: a test's reading of the bins.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn heads(mut reasons: impl Iterator<Item = Lane>) -> Self {
         let Some(first) = reasons.next() else {
             return Self::Unknown;

@@ -1307,14 +1307,22 @@ impl LoaderLock {
             }
             *owner = (Some(me), owner.1 + 1);
         }
-        let result = f();
-        let mut owner = lock();
-        owner.1 -= 1;
-        if owner.1 == 0 {
-            owner.0 = None;
-            self.free.notify_one();
+        // A panic in `f` (a title DLL's DllMain) must not leave the lock held:
+        // every other thread that loads a DLL would wait in `free` forever. The
+        // guard releases it on both paths.
+        struct Release<'a>(&'a LoaderLock);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                let mut owner = self.0.owner.lock().unwrap_or_else(|e| e.into_inner());
+                owner.1 -= 1;
+                if owner.1 == 0 {
+                    owner.0 = None;
+                    self.0.free.notify_one();
+                }
+            }
         }
-        result
+        let _release = Release(self);
+        f()
     }
 }
 
@@ -1889,6 +1897,27 @@ mod tests {
         });
         other.join().unwrap();
         assert_eq!(*order.lock().unwrap(), [1, 2]);
+    }
+
+    /// A panic while the lock is held (a title DLL's DllMain) must release it:
+    /// without the drop guard `owner` stayed set and every other loader waited
+    /// in `free` forever.
+    #[test]
+    fn a_panicking_load_releases_the_loader_lock() {
+        let lock = Arc::new(super::LoaderLock::default());
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            lock.hold(|| panic!("a DLL's DllMain failed"));
+        }));
+        let (said, heard) = std::sync::mpsc::channel();
+        let theirs = lock.clone();
+        std::thread::spawn(move || {
+            theirs.hold(|| ());
+            let _ = said.send(());
+        });
+        assert!(
+            heard.recv_timeout(std::time::Duration::from_secs(5)).is_ok(),
+            "the loader lock was not released by the panic"
+        );
     }
 
     /// Without DLSS the title's own FidelityFX upscales: never at a Series X

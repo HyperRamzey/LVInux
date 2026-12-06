@@ -525,9 +525,11 @@ pub fn use_library(shaders: PathBuf) {
     crate::shader_cache::use_shader_cache(shaders);
 }
 
-/// Writes the library [`use_library`] filled.
-pub fn keep_library() {
-    super::library::save(true);
+/// Writes the library [`use_library`] filled. Returns whether the library's
+/// file was written; false when there is no cache folder, nothing new was
+/// stored, or the write failed (which `save` warns about).
+pub fn keep_library() -> bool {
+    super::library::save(true)
 }
 
 /// Makes the host pipelines of those of `which` (numbers in the file) and

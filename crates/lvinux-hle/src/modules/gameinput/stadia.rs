@@ -329,7 +329,10 @@ fn device_paths() -> Vec<Vec<u16>> {
         if required == 0 {
             continue;
         }
-        let mut buffer = vec![0u8; required as usize];
+        // `SP_DEVICE_INTERFACE_DETAIL_DATA_W` is 4-byte aligned, which a
+        // `Vec<u8>` does not guarantee; a `u64` allocation does, as in the
+        // PlayStation driver's detail buffer.
+        let mut buffer = vec![0u64; (required as usize).div_ceil(std::mem::size_of::<u64>())];
         let detail = buffer
             .as_mut_ptr()
             .cast::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>();
@@ -349,7 +352,7 @@ fn device_paths() -> Vec<Vec<u16>> {
             }
         }
         // The path starts after the u32 cbSize, as NUL-terminated UTF-16.
-        let words = (buffer.len() - 4) / 2;
+        let words = (required as usize).saturating_sub(4) / 2;
         // SAFETY: the API wrote the path at this offset inside our buffer.
         let path =
             unsafe { std::slice::from_raw_parts(buffer.as_ptr().add(4).cast::<u16>(), words) };

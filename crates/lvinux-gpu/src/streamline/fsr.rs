@@ -734,9 +734,11 @@ unsafe extern "C" fn generate(params: *mut Header, user: *mut c_void) -> u32 {
 /// of the title's interface composite. FidelityFX tells the interface (and our
 /// panel and menu, drawn after) from the scene by it and does not move it with
 /// the scene. A movie class is still taken and logged at the title's Present,
-/// but FSR 3 is deliberately not gated on it: retiring the context at every
-/// cutscene and re-arming it later cost frames and often left generation off
-/// for the rest of the run. The letterbox borders are accepted for now.
+/// but by default FSR 3 is deliberately not gated on it: retiring the context
+/// at every cutscene and re-arming it later cost frames and often left
+/// generation off for the rest of the run. `LVINUX_FSR_MOVIE_HOLDOFF=1`
+/// honours the class instead (retire at the first movie present, hold off,
+/// re-arm after); the letterbox borders are accepted while it is off.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn before_present(
     device: &ID3D12Device,
@@ -746,10 +748,10 @@ pub(crate) fn before_present(
     format: DXGI_FORMAT,
     base: (&ID3D12Resource, u32),
     two_planes: bool,
-    _video: bool,
+    video: bool,
 ) {
-    // Always generate: no movie retire, no held-off presents.
-    let video = false;
+    // Off by default: no movie retire, no held-off presents.
+    let video = video && movie_holdoff();
     if !SWAP_CHAIN.load(Acquire) {
         return;
     }
@@ -1137,6 +1139,16 @@ fn debug_flags() -> u32 {
             0
         }
     })
+}
+
+/// `LVINUX_FSR_MOVIE_HOLDOFF=1`: honour the title's movie class (retire at the
+/// first movie present, generate nothing while it lasts). Default off for the
+/// reason in `before_present`'s doc; a switch here rather than `toggled!`
+/// because that macro is `#[cfg(windows)]` and this module also compiles for
+/// the Linux host.
+fn movie_holdoff() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LVINUX_FSR_MOVIE_HOLDOFF").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// A D3D12 state as FidelityFX names it.

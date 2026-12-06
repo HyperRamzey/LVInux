@@ -152,28 +152,39 @@ thread_local! {
     static KNOWN_WRITE_ONLY_RETRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Puts a thread-local flag back when the scope ends, including while the translation unwinds:
+/// a pipeline's build is caught and its thread goes on to other programs.
+struct Reset<T: Copy + 'static> {
+    cell: &'static std::thread::LocalKey<std::cell::Cell<T>>,
+    previous: T,
+}
+
+impl<T: Copy + 'static> Reset<T> {
+    /// Replaces the flag with `value`, keeping the old one to put back on drop.
+    fn replacing(cell: &'static std::thread::LocalKey<std::cell::Cell<T>>, value: T) -> Self {
+        Self {
+            cell,
+            previous: cell.replace(value),
+        }
+    }
+}
+
+impl<T: Copy + 'static> Drop for Reset<T> {
+    fn drop(&mut self) {
+        self.cell.set(self.previous);
+    }
+}
+
 /// Allows the write-only retry for one known shader on the current thread.
 /// The scope ends before the next translation starts.
 pub(super) fn with_known_write_only_retry<T>(f: impl FnOnce() -> T) -> T {
-    struct Reset(bool);
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            KNOWN_WRITE_ONLY_RETRY.set(self.0);
-        }
-    }
-    let _guard = Reset(KNOWN_WRITE_ONLY_RETRY.replace(true));
+    let _guard = Reset::replacing(&KNOWN_WRITE_ONLY_RETRY, true);
     f()
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 pub(super) fn with_test_write_only_ok<T>(enabled: bool, f: impl FnOnce() -> T) -> T {
-    struct Reset(Option<bool>);
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            TEST_LDS_WRITE_ONLY_OK.set(self.0);
-        }
-    }
-    let _guard = Reset(TEST_LDS_WRITE_ONLY_OK.replace(Some(enabled)));
+    let _guard = Reset::replacing(&TEST_LDS_WRITE_ONLY_OK, Some(enabled));
     f()
 }
 
@@ -186,10 +197,8 @@ thread_local! {
 /// has it: what a wave64 compute program falls back to on a 32-lane host when the proof the
 /// analysis asks for is missing and the program would otherwise be dropped (issue #1435).
 pub(super) fn with_last_resort<T>(f: impl FnOnce() -> T) -> T {
-    let before = LAST_RESORT.replace(true);
-    let out = f();
-    LAST_RESORT.set(before);
-    out
+    let _guard = Reset::replacing(&LAST_RESORT, true);
+    f()
 }
 
 /// Opt-in 32-lane host compatibility switch (`LVINUX_LDS_WRITE_ONLY_OK=1`) that restores the
@@ -347,7 +356,7 @@ pub(super) fn analyze(
                         expr,
                         uniform_data,
                         data_const,
-                        strided: ctx.strided_addr(inst, b),
+                        strided: ctx.strided_addr(inst),
                         ds_off: off,
                     });
                 }
@@ -382,7 +391,7 @@ pub(super) fn analyze(
                         expr: e0,
                         uniform_data: u0,
                         data_const: c0,
-                        strided: ctx.strided_addr(inst, b),
+                        strided: ctx.strided_addr(inst),
                         ds_off: off0,
                     });
                     region_accesses[r].push(Access {
@@ -391,7 +400,7 @@ pub(super) fn analyze(
                         expr: e1,
                         uniform_data: u1,
                         data_const: c1,
-                        strided: ctx.strided_addr(inst, b),
+                        strided: ctx.strided_addr(inst),
                         ds_off: off1,
                     });
                 }
@@ -607,9 +616,6 @@ fn classify_ds(inst: &Inst) -> DsClass {
     DsClass::Unknown
 }
 
-/// Refinement A: accepts when every access resolves to a constant offset on one shared
-/// group-uniform base, with zero RMWs (multi-lane same-address RMWs conflict across halves),
-/// zero RAW/WAR overlaps, and zero distinct-write WAW overlaps.
 /// A write-only region whose every write puts a known constant dword at a constant
 /// address, the same constant wherever two writes meet: whichever host half writes
 /// first, and however often a loop writes, the bytes end the same, and nothing in the
@@ -659,6 +665,9 @@ fn region_strided_private(accesses: &[Access], threads: [u32; 3]) -> bool {
         .all(|a| a.strided == Some((counter, shift)) && a.ds_off % m + a.width <= slot)
 }
 
+/// Refinement A: accepts when every access resolves to a constant offset on one shared
+/// group-uniform base, with zero RMWs (multi-lane same-address RMWs conflict across halves),
+/// zero RAW/WAR overlaps, and zero distinct-write WAW overlaps.
 fn region_disjoint_ranges(accesses: &[Access]) -> bool {
     let Some(first) = accesses.first().and_then(|a| a.expr.as_ref()) else {
         return false;
@@ -701,14 +710,15 @@ fn region_disjoint_ranges(accesses: &[Access]) -> bool {
 }
 
 /// Conservative overlap test for constant offsets relative to a shared uniform base.
-/// When `align4` is false, a `>=4`-byte dword-indexed access may share an enclosing dword with
-/// a `<4`-byte access up to 3 bytes below `off`.
+/// With `align4`, a `>=4`-byte access covers every dword its bytes touch (an unaligned
+/// one covers the dwords either side). When `align4` is false, it may also share an
+/// enclosing dword with a `<4`-byte access up to 3 bytes below `off`.
 fn ranges_may_overlap(off_a: u64, w_a: u64, off_b: u64, w_b: u64, align4: bool) -> bool {
     let range_for = |off: u64, w: u64, peer_w: u64| -> (u64, u64) {
         if w >= 4 {
             if align4 {
                 let lo = off & !3;
-                let hi = ((off + w - 4) & !3) + 4;
+                let hi = ((off + w - 1) & !3) + 4;
                 (lo, hi)
             } else if peer_w < 4 {
                 (off.saturating_sub(3), off + w)
@@ -1125,7 +1135,7 @@ impl<'a> AddrCtx<'a> {
     /// The address of DS instruction `inst` as `counter << shift` for a loop counter of
     /// [`Self::strided_counter`]: its bits are those of the counter, moved up by `shift`,
     /// and zeros below.
-    fn strided_addr(&self, inst: &Inst, _b: usize) -> Option<(Value, u32)> {
+    fn strided_addr(&self, inst: &Inst) -> Option<(Value, u32)> {
         let Fields::Ds {
             addr: Some(Operand::Vector { reg, dwords: 1 }),
             ..
@@ -2497,6 +2507,13 @@ mod tests {
         let st = structure::structure(&p).expect("structure");
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
         let io = io::raise(&p, &native).expect("io::raise");
+        // (a caller that is about the opt-in switch pins it itself; otherwise the switch is
+        // off, whatever `LVINUX_LDS_WRITE_ONLY_OK` holds in the environment)
+        let _pin = if super::TEST_LDS_WRITE_ONLY_OK.get().is_none() {
+            Some(super::Reset::replacing(&super::TEST_LDS_WRITE_ONLY_OK, Some(false)))
+        } else {
+            None
+        };
         let was = lower::TEST_HOST_WAVE.replace(Some(32));
         let lowered = lower::lower(&lower::Parts {
             native: &native,
@@ -2748,6 +2765,17 @@ mod tests {
     }
 
     #[test]
+    fn unaligned_wide_accesses_cover_every_dword_they_touch() {
+        // An ISA-invalid unaligned input is still bounded conservatively: [6, 10) touches
+        // the dwords [4, 12), so a dword access at 8 is not judged disjoint from it.
+        assert!(super::ranges_may_overlap(6, 4, 8, 4, true));
+        assert!(super::ranges_may_overlap(8, 4, 6, 4, true));
+        // (the aligned fast path stays exact: [0, 4) and [4, 8) are disjoint)
+        assert!(!super::ranges_may_overlap(0, 4, 4, 4, true));
+        assert!(super::ranges_may_overlap(0, 4, 0, 4, true));
+    }
+
+    #[test]
     fn uniform_base_shared_disjoint_and_mismatch_refused() {
         // Shared root constant base s1 (4-aligned via s_and_b32 s2, s1, -4) + disjoint 0 vs 4.
         let mut body = vec![0x8702_C401]; // s_and_b32 s2, s1, -4 (SOP2 op 0x0e, inline const 196 = -4)
@@ -2810,12 +2838,21 @@ mod tests {
         disjoint.extend(store_uav(6));
         assert_eq!(lowered_wave(&if_v0_lt_s0(&disjoint), [64, 1, 1], 1), 32);
 
-        // ds_write2_b32 [0,4) + [8,12) vs ds_read2st64_b32 [0,4) + [256,260) -> overlaps at [0,4)!
-        let mut overlap_st64 = vec![v_mov_k(2, 0), v_mov_k(3, 1), v_mov_k(4, 2)];
-        overlap_st64.extend(ds_write2_b32(2, 3, 4, 0, 2));
-        overlap_st64.extend(ds_read2st64_b32(6, 2, 0, 1));
-        overlap_st64.extend(store_uav(6));
-        assert_eq!(lowered_wave(&if_v0_lt_s0(&overlap_st64), [64, 1, 1], 2), 64);
+        // ds_write2_b32 off 0/1 ([0,4) + [4,8)) against ds_read2st64_b32 off 1/2
+        // ([256,260) + [512,516)): accepted only because the st64 offsets are scaled by 64.
+        let mut st64_apart = vec![v_mov_k(2, 0), v_mov_k(3, 1), v_mov_k(4, 2)];
+        st64_apart.extend(ds_write2_b32(2, 3, 4, 0, 1));
+        st64_apart.extend(ds_read2st64_b32(6, 2, 1, 2));
+        st64_apart.extend(store_uav(6));
+        assert_eq!(lowered_wave(&if_v0_lt_s0(&st64_apart), [64, 1, 1], 2), 32);
+
+        // The same writes against the unscaled read at off 1/2 ([4,8) + [8,12)): the read
+        // at [4,8) meets the write there, so without the scale the form MUST refuse.
+        let mut b32_apart = vec![v_mov_k(2, 0), v_mov_k(3, 1), v_mov_k(4, 2)];
+        b32_apart.extend(ds_write2_b32(2, 3, 4, 0, 1));
+        b32_apart.extend(ds_read2_b32(6, 2, 1, 2));
+        b32_apart.extend(store_uav(6));
+        assert_eq!(lowered_wave(&if_v0_lt_s0(&b32_apart), [64, 1, 1], 2), 64);
     }
 
     #[test]
@@ -2826,7 +2863,8 @@ mod tests {
         shared_rtn.extend(store_uav(4));
         assert_eq!(lowered_wave(&if_v0_lt_s0(&shared_rtn), [64, 1, 1], 1), 64);
 
-        // Non-returning atomic ds_add_u32 + ds_write_b32 at shared address -> RMW -> MUST refuse.
+        // Non-returning atomic ds_add_u32 at shared address 0 -> a shared read-modify-write
+        // in one instruction -> MUST refuse.
         let mut shared_add = vec![v_mov_k(2, 0), v_mov_k(3, 1)];
         shared_add.extend(ds_add_u32(2, 3, 0));
         shared_add.extend(store_uav(3));
@@ -2975,6 +3013,20 @@ mod tests {
         });
     }
 
+    /// The `s_cbranch_vccnz` at `branch` must land on the loop body at `body`, as its comment
+    /// says. A branch target is `next + 4 * simm16` words (`gfx10`), so a fixture whose simm16
+    /// is one short takes the EXEC check as its loop header and tests a shape its comment does
+    /// not name.
+    fn assert_back_edge_targets_body(words: &[u32], branch: usize, body: usize) {
+        let w = words[branch];
+        assert_eq!(w & !0xFFFF, 0xBF87_0000, "s_cbranch_vccnz at word {branch}");
+        let target = branch as i32 + 1 + i32::from(w as u16 as i16);
+        assert_eq!(
+            target, body as i32,
+            "the loop back edge must target the body start"
+        );
+    }
+
     #[test]
     fn multi_cluster_mixed_width_loop_phi_and_unknown_ds_refused() {
         // Two disjoint lane-private clusters (0 + tid*4 and 512 + tid*4) -> ACCEPTED (32).
@@ -3034,7 +3086,7 @@ mod tests {
         assert!(run_meetings(&if_v0_lt_s0(&xchg2_priv), [64, 1, 1], 2).is_some());
 
         // Divergent loop Phi inside `!all`: addr = phi(v2) incremented per loop step -> REFUSED.
-        // block 1 loop: v2 += 4; ds_write_b32(v2, v3); ds_read_b32(v4, v2); v_cmp_gt vcc, s0, v2; s_cbranch_vccnz -8
+        // block 1 loop: v2 += 4; ds_write_b32(v2, v3); ds_read_b32(v4, v2); v_cmp_gt vcc, s0, v2; s_cbranch_vccnz -7
         let mut loop_body = vec![
             v_mov_k(2, 0),
             v_mov_k(3, 7),
@@ -3048,10 +3100,11 @@ mod tests {
             ds_read_b32(4, 2, 0)[0],
             ds_read_b32(4, 2, 0)[1],
             0x7D88_0401, // v_cmp_gt_u32 vcc, s1, v2
-            0xBF87_FFF8, // s_cbranch_vccnz loop (-8 words = back to v_add_nc_sv)
+            0xBF87_FFF9, // s_cbranch_vccnz loop (-7 words = back to v_add_nc_sv)
             0xBEFE_040C, // s_mov_b64 exec, s[12:13]
         ];
         loop_body.extend(store_uav(4));
+        assert_back_edge_targets_body(&loop_body, 11, 5);
         assert_eq!(lowered_wave(&loop_body, [64, 1, 1], 1), 64);
 
         // ds_nop inside `!all` alongside LDS write/read -> unhandled DS op -> REFUSED (`None`).
@@ -3139,10 +3192,11 @@ mod tests {
             ds_read_b32(4, 2, 4)[0],
             ds_read_b32(4, 2, 4)[1],
             0x7D88_0401, // v_cmp_gt_u32 vcc, s1, v3
-            0xBF87_FFF8, // s_cbranch_vccnz loop
+            0xBF87_FFF9, // s_cbranch_vccnz loop (-7 words = back to v_add_nc_sv)
             0xBEFE_040C, // s_mov_b64 exec, s[12:13]
         ];
         loop_ref_a.extend(store_uav(4));
+        assert_back_edge_targets_body(&loop_ref_a, 11, 5);
         assert!(run_meetings(&loop_ref_a, [64, 1, 1], 1).is_none());
         assert_eq!(lowered_wave(&loop_ref_a, [64, 1, 1], 1), 64);
 
@@ -3159,10 +3213,11 @@ mod tests {
             ds_read_b32(4, 2, 0)[0],
             ds_read_b32(4, 2, 0)[1],
             0x7D88_0401,
-            0xBF87_FFF8,
+            0xBF87_FFF9, // s_cbranch_vccnz loop (-7 words = back to v_add_nc_sv)
             0xBEFE_040C,
         ];
         loop_ref_b.extend(store_uav(4));
+        assert_back_edge_targets_body(&loop_ref_b, 11, 5);
         assert!(run_meetings(&loop_ref_b, [64, 1, 1], 1).is_some());
         assert_eq!(lowered_wave(&loop_ref_b, [64, 1, 1], 1), 32);
 

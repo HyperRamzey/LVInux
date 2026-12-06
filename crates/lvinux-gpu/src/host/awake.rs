@@ -238,7 +238,7 @@ fn run(device: &ID3D12Device, wanted: &dyn Fn() -> bool, stop: &AtomicBool) -> w
                 continue;
             }
             // Never more than two on the way.
-            if value >= 2 && fence.GetCompletedValue() + 2 <= value {
+            if two_on_the_way(value, fence.GetCompletedValue()) {
                 result = fence.SetEventOnCompletion(value - 1, event);
                 if result.is_ok() {
                     WaitForSingleObject(event, 1000);
@@ -258,9 +258,28 @@ fn run(device: &ID3D12Device, wanted: &dyn Fn() -> bool, stop: &AtomicBool) -> w
     }
 }
 
+/// Whether the wake loop must wait for the fence before sending another: never more than two
+/// are on the way. `completed` is `u64::MAX` when the device was removed, as
+/// `ID3D12Fence::GetCompletedValue` reports it.
+fn two_on_the_way(value: u64, completed: u64) -> bool {
+    value >= 2 && completed != u64::MAX && completed.saturating_add(2) <= value
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A removed device's fence value is `UINT64_MAX`: the wait decision must neither add to
+    /// it (a debug build panicked) nor wrap it into a small number (a release build waited).
+    #[test]
+    fn a_removed_device_does_not_overflow_the_wait_decision() {
+        assert!(!two_on_the_way(2, u64::MAX), "a wait on a removed device");
+        assert!(!two_on_the_way(3, u64::MAX));
+        assert!(!two_on_the_way(2, u64::MAX - 1), "saturating, not wrapping");
+        assert!(two_on_the_way(2, 0));
+        assert!(two_on_the_way(5, 3));
+        assert!(!two_on_the_way(5, 4));
+    }
 
     /// The title's submissions are counted frame by frame: a menu's three a
     /// frame leave the card alone, a frame of the game's thirty keeps it awake.

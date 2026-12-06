@@ -53,6 +53,46 @@ uniform-mask joins and per-site barrier modes (one translator bump), the
 sixmoon port guard, longroad's tightest-fit allocator, and the structural CPU
 lanes (mandy `HEAP_WORKER`, NVIctory fresh-first texture queue).
 
+## Static implementation waves (2026-12-06, no runs — the box is out)
+
+The run matrix is closed (driver reinstall pending), so these waves implement
+levers and merge fixes **without** running the title. Every behaviour change
+is behind a switch that defaults to the old behaviour, so nothing here alters
+a future baseline until the switch is set; each lane proved its predicate with
+an out-of-repo model under `rustc`/`python3` and showed the model red under a
+deliberate perturbation (the sabotage rule), because the Windows-only unit
+tests compile but cannot execute on this host (no wine).
+
+| lever | switch (default) | lane | evidence |
+|---|---|---|---|
+| i1 `and`-tree canonicalisation in the DXIL optimiser's REUSE key: flattened, SSA-sorted, deduped leaves | none — bit-exact, always on | rev-shader-opt | test: a 32-assignment tree drops 871→156 instrs (expect), 576→4 `and`s (actual); sabotage red (45 vs 4). Suite `384 passed; 0 failed; 2 ignored` |
+| MAP_RUNS soft views: run views split at holes, lazy aliases included, overlapping views refused | `LVINUX_MAP_RUNS` (off) | rev-hle-a | host model of the split/merge predicates, two sabotages caught; clippy/test-no-run exit 0 |
+| Reflex: `slReflexSleep` bound, frame+1 token after the sim fence; `slReflexSetOptions(eOff)` at device creation | `LVINUX_REFLEX_SLEEP` (off) | rev-gpu-stream | model: off → None, on → frame+1, never ahead, wraps; sabotage red |
+| DLSS-G VRAM estimate one-shot on the FG-on transition (request 1<<2, restore 1<<3) | none — one call per transition | rev-gpu-stream | header-checked against `sl_dlss_g.h` v2.14.16; gates exit 0 |
+| PCL markers at the FG-ready present (sim start/end, submit start/end) | none — only when a PCL callback is bound | rev-gpu-stream | no callback → unchanged silence; ABI values cross-checked |
+| `slSetFeatureLoaded` binding + DLSS-G feature flag helper | none — call sites gated by the FG ask | rev-gpu-stream → rev-gpu-host | core-export ABI check (`sl_core_api.h`), `FEATURE_DLSS_G = 1000` asserted |
+| DLSS-G `eOff`: plain DXGI swap chain while FG is off, proxy while on, re-made after a present; keep-old-chain on failure | none — follows the FG ask | rev-gpu-host | 4-sabotage model; clippy/test-no-run exit 0; shared-tree clippy re-gated 0 |
+| Descriptor `again` rechecks served after fresh slots | `LVINUX_FRESH_SLOTS` (off) | rev-gpu-desc | model 5/5 with a forced-order red case; gates exit 0 |
+| Per-`Shadow` content revision (prereq for skipping unchanged BLAS) | none — counters only, dead until its consumer | rev-gpu-draw | 15 bump sites, `revision(address,len) -> Option<u64>`; model red→green |
+| Skip a BLAS whose request and input revisions are unchanged: key = request field-for-field + one shadow stamp per consumed range; invalidated by copies/evictions/new buffers | `LVINUX_SKIP_UNCHANGED_BLAS` (off) | rev-gpu-cmd | model green, sabotage red ("a bumped copy was skipped"); gates exit 0; counters `STATS[16]`/`BUDGET[10]` |
+
+Wave gate (2026-12-06 03:05Z, tree settled): workspace clippy `--all-targets`
+both feature sets exit 0, workspace `test --lib --no-run` exit 0; the two
+host-runnable suites pass — `lvinux-shader` 384 passed / 0 failed / 2 ignored,
+`lvinux-formats` 91 passed / 0 failed / 7 ignored. The Windows-only unit
+tests compile but cannot execute here (static-only, no wine); each lane's
+bounded model is the discrimination evidence.
+
+Known gaps: none of the switches has an in-engine number yet — no row
+carries a gain figure until the box returns. The BLAS-skip consumer was
+re-scoped from `nothing_new` (proven stale: it is freshness relative to the
+copy's own refresh, not to the BLAS build) to a revision-keyed key and has
+landed default-off with its invalidation set (copies, evictions, new buffers,
+in-batch repeats) and the `nothing_new` half covering pending title and
+shader writes; the DLSS-G `eOff` row needs an A/B of the fork's 14-vs-20-fps
+ready-but-off claim (the feature-completeness matrix's FG row, below) once
+the matrix reopens.
+
 ## Ground truth used for ranking (measured, 2026-12-01, Linux/Proton, RTX 5070)
 
 - Native 2560x1440, RT on, no frame generation: light shot 205.7 ms

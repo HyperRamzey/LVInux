@@ -322,7 +322,8 @@ $settings.LVINUX_MENU_CONSOLE = $console
 $settings.LVINUX_MENU_RES = $Res
 $settings.LVINUX_MENU_DLSS = if ($hasSavedDlss -or $settings.LVINUX_DLSS -eq '1') { $Dlss } else { 'off' }
 if ($ForceMfg -and $settings.LVINUX_DLSS -eq '1') {
-    $mfgDir = Join-Path $env:LOCALAPPDATA 'lvinux\mfg-unlocker'
+    # The same folder `lvinux get-mfg` and the F1 menu use: LVINUX_HOME when set.
+    $mfgDir = Join-Path $homeDir 'mfg-unlocker'
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'get-mfg-unlocker.ps1') -To $mfgDir
     $mfgDll = Join-Path $mfgDir 'MFGUnlocker.dll'
     if (Test-Path -LiteralPath $mfgDll) {

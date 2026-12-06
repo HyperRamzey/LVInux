@@ -183,18 +183,37 @@ fn test_cfg(line: &str) -> bool {
         && !line.contains("not(")
 }
 
-/// Whether the `mod` line of the file at `path` (in its folder's `mod.rs`
-/// or `lib.rs`) is behind a `cfg` that needs `test`.
+/// Whether the `mod` line of the file at `path` is behind a `cfg` that needs
+/// `test` — in the same folder's `mod.rs` or `lib.rs`, or in the parent
+/// module's own file (`lower/tests.rs` is declared in `lower.rs`) — either
+/// directly or through a parent module that is itself test-only
+/// (`valu_tests/cost_checks.rs` has no `cfg` of its own; its `mod
+/// valu_tests;` does).
 fn tests_only(path: &Path) -> bool {
+    tests_only_within(path, 0)
+}
+
+fn tests_only_within(path: &Path, depth: usize) -> bool {
+    if depth > 8 {
+        return false;
+    }
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     let dir = path.parent().unwrap_or(Path::new("."));
-    ["mod.rs", "lib.rs"].iter().any(|parent| {
-        let text = std::fs::read_to_string(dir.join(parent)).unwrap_or_default();
-        let lines: Vec<&str> = text.lines().map(str::trim).collect();
-        lines
-            .windows(2)
-            .any(|w| w[1] == format!("mod {stem};") && test_cfg(w[0]))
-    })
+    let mut parents = vec![dir.join("mod.rs"), dir.join("lib.rs")];
+    if let Some(name) = dir.file_name() {
+        parents.push(dir.with_file_name(format!("{}.rs", name.to_string_lossy())));
+    }
+    parents
+        .iter()
+        .filter(|parent| parent.as_path() != path)
+        .any(|parent| {
+            let text = std::fs::read_to_string(parent).unwrap_or_default();
+            let lines: Vec<&str> = text.lines().map(str::trim).collect();
+            lines.windows(2).any(|w| {
+                w[1] == format!("mod {stem};")
+                    && (test_cfg(w[0]) || tests_only_within(parent.as_path(), depth + 1))
+            })
+        })
 }
 
 /// Whether the `r` at `i` ends an identifier (`bar"`) rather than
@@ -271,7 +290,7 @@ fn main() {
             String::from_utf8_lossy(&std::fs::read(path).unwrap_or_default()).replace('\r', "");
         let bytes = if name == "Cargo.lock" {
             locked(&text, "lvinux-shader")
-        } else if name.ends_with("_tests.rs") && tests_only(path) {
+        } else if path.extension().is_some_and(|e| e == "rs") && tests_only(path) {
             continue;
         } else if path.extension().is_some_and(|e| e == "rs") {
             untested(&code(&text))

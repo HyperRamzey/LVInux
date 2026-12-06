@@ -214,7 +214,7 @@ Port list, ranked by effect on the submitting-thread wall:
 Policy gate: `cargo xtask policy` was red on our branch (2026-12-04) after
 `698ab79e` embedded 0x118 bytes of loose metadata as a hex run in
 `crates/lvinux-shader/src/native.rs`; restored by porting upstream `42962728`
-(the same shape rebuilt from `record()` at `native.rs:1720`, byte-identical
+(the same shape rebuilt from `record()` at `native.rs:1660`, byte-identical
 blob) and moving the untracked `vkd3d-proton.cache*` run artefacts to
 `/home/sanjxz/vic-static/run-artefacts/`. Verified green: 473 files ok. Those
 caches must never be staged.
@@ -239,7 +239,7 @@ caches must never be staged.
   keyed into the shader cache. Fork's own 12 GB RTX numbers: pipelines
   50.7→40.3 / 44.4→36.5 ms (2 of 4 replays), volumetric gather 5.0→1.2 and
   3.3→0.9 ms, tiled lighting 4.1→0.2 and 2.6→0.2 ms. [F] Ours has only the
-  AMD path (`rdna_float`, `emit/mod.rs:531`, `lower.rs:1117`); the port is a
+  AMD path (`emit::rdna_float`, `lower::set_host_rdna`); the port is a
   flag + setter + fifth bit + `host_float()` + the `host_settings()` cache
   key + the fork's `valu_tests` case. LNX-victory reaches the same conclusion
   first in its own port order.
@@ -253,7 +253,7 @@ caches must never be staged.
   instead of two) measured with it.
 - **Per-site `s_barrier` narrowing (vesper, default on there).** We emit a
   fixed `1|2|8` (UAV) or `1|8` mode at every `s_barrier`
-  (`emit/lower.rs:7192`); Vesper walks CFG UAV-write reachability plus console
+  (`lower.rs`, the `s_barrier` arm); Vesper walks CFG UAV-write reachability plus console
   `s_waitcnt` flags and emits the minimal mode per site (unit tests expect
   modes 9, 11, 13). No fps number; host-neutral and soundness-sensitive — port
   with its four mode tests and sabotage them. Changes the translator version.
@@ -268,7 +268,7 @@ caches must never be staged.
   first halves (`io.rs`). Pure shader-side, helps 1440p fill; needs the env key
   in the translator cache key. Unmeasured in-fork. [C]
 - **Paired-programs fallback (Leila `0008` `Lc3b6cc81`).** Ours emits the
-  paired form only for names in `LVINUX_PAIRED_FOR` (`emit/mod.rs:760-785`);
+  paired form only for names in `LVINUX_PAIRED_FOR` (`lower/analysis.rs`, `parse_paired_for`);
   Leila falls back generally, translating 23 more refused programs. Coverage,
   not fps — pass it through the same cache bump.
 - **Scalar-loop skip in the IR (Leila `0002`, `ir.rs:777-790`).** Their
@@ -287,14 +287,16 @@ caches must never be staged.
   `7b2c3c1db2298f44:1024`, the title's CS_ShadowTileBalanceRTCost). 366 shader
   tests green (baseline 360), seven sabotage proofs. All five switches are in
   the live cache key (`shader_cache::KEYED`, 51→56; the test
-  `every_switch_of_the_translator_is_in_the_key` is the guard.
-  `translation_fingerprint` is dead code — the key that matters is
-  `shader_cache::build`). [F→M]
-- **Vesper bitcode passes (`fef826f`).** `EXT_FOLD`/`MEM_FWD` (algebraic,
-  bitwise, shift and compare folds; alias-aware private-global forwarding;
-  shared-memory load reuse; overwritten-store elimination) are default-on
-  there and absent from our `opt.rs:61-98`. Host-neutral IR, no isolated
-  measurement; gate per pass via `LVINUX_SHADER_OPT`. [C]
+  `every_switch_of_the_translator_is_in_the_key` is the guard; the key that
+  matters is `shader_cache::build`). [F→M]
+- **Vesper bitcode passes (`fef826f`) — covered, nothing to port.** Their
+  `EXT_FOLD`/`MEM_FWD` name algebraic, bitwise, shift and compare folds,
+  alias-aware private-global forwarding, shared-memory load reuse and
+  overwritten-store elimination; ours are the same capabilities under other
+  names: `FOLD` and `LOADS` (`opt.rs:62-70`, default-on) and the tracked
+  non-escaping private globals (`opt.rs:294-299`, tests `:5854, :5940`). A
+  rule the fork has and we do not would need its own measurement and
+  `LVINUX_SHADER_OPT` gate. [C]
 - **Code-table start (CNF-Larp clamp) — ported (2026-12-05, `impl-clamp`).**
   The fork slices each program's constant table at the instruction end (guard
   `code_end < code.len()` in its `code_dword`, `larp-shader/src/emit/
@@ -498,10 +500,16 @@ caches must never be staged.
 ## 8. Bridge and driver
 
 - Proton-CachyOS-vkd3dm is the runner the numbers were taken on. Its
-  `vkd3d-proton/version` reads `0bb64c56 (vkd3d-1.1-5656-g0bb64c5)`, dll built
-  2026-11-30; the NVIDIA driver is now 620.85.02. Re-baseline before tuning.
-  The installation reports `cachyos-11.0-20261015-slr`, Wine 11.0 64-bit — it
-  predates both Wine patches below. The bridge survey recommends master
+  `vkd3d-proton/version` reads `0bb64c56 (vkd3d-1.1-5656-g0bb64c5)`, but that
+  file is stale: measured 2026-12-05, the installed pair is `d3d12core.dll`
+  20,579,977 B and `d3d12.dll` 624,441 B (mtime 2026-11-30 15:11), against
+  6.34–6.38 MB release builds (Latest 6,336,512; nightly 6,377,472). It is a
+  **debug/unoptimized vkd3d 3.2.0 build** at or after `71cae091` and at or
+  before tag `v3.2` (`16ff748`); the 594.4 ms baseline therefore ran debug with
+  the descriptor heap and heap robustness on. Re-baseline on a release build
+  before tuning. The NVIDIA driver is now 620.85.02. The installation reports
+  `cachyos-11.0-20261015-slr`, Wine 11.0 64-bit — it predates both Wine patches
+  below. The bridge survey recommends master
   `71cae091` or newer rather than the 3.1/3.2 releases for this title's RT;
   `0bb64c56` is 2026-10-13, six weeks *before* it. No build needed: the
   installed `Proton-CachyOS 11.0-20261129-nightly`
@@ -543,7 +551,7 @@ caches must never be staged.
   16 GiB silently left the cache unwritten), `VKD3D_SHADER_CACHE_PATH`. [F]
 - **Packed-word NaN fix (upstream `033c372c`).** NVIDIA NaN bits in the
   R9G9B9E5 → R32_UINT store path became 0, giving black splotches; the fix
-  emits `textureStore.i32` (`victory-shader/src/emit/lower.rs:6024`). Directly
+  emits `textureStore.i32` (`lower.rs`, the packed-word store path). Directly
   relevant to the 5070 and it changes emitted DXIL — fold it into the same
   translator bump as the other shader ports. [F]
 - **Upstream play defaults (`075750a4`, `ba69a9b6`).** The upstream preset

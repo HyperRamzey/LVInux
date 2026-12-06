@@ -34,7 +34,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -84,6 +84,114 @@ pub fn requested() -> bool {
 fn blas_refit_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LVINUX_HW_RT_REFIT").is_none_or(|v| v != "0"))
+}
+
+/// Whether a BLAS whose request and input copies have not changed since it
+/// was built is left in place instead of built or refit again
+/// (`LVINUX_SKIP_UNCHANGED_BLAS=1`, off by default).
+///
+/// The key is the request (field for field) and the revision of every shadow
+/// copy the build read (`Shadow::revision`): a global monotonic stamp bumped
+/// at every tracked write of a copy, so the same stamps mean the same bytes,
+/// and a copy that cannot give a stamp (in place, CPU-mapped card memory) is
+/// never reused. A title write not yet copied has not bumped the stamp:
+/// `Shadow::nothing_new` answers that half, and any range it cannot answer
+/// for is a rebuild too.
+fn skip_unchanged_blas() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LVINUX_SKIP_UNCHANGED_BLAS").is_some_and(|v| v == "1"))
+}
+
+/// Whether a request can be keyed at all: a BLAS with no postbuild answers
+/// owed, not a rehydrate, and — for a refit — one that updates the structure
+/// in place. A refit from another structure reads that structure's bytes as
+/// well, and those are not this request's inputs to key.
+fn request_keyable(b: &OwnedBuild) -> bool {
+    b.dest_va != 0
+        && !b.is_tlas
+        && !b.is_rehydrate
+        && b.postbuild.is_empty()
+        && (b.flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32 == 0
+            || b.source_va == b.dest_va)
+}
+
+/// Whether `a` and `b` are the same request, field for field.
+fn same_request(a: &OwnedBuild, b: &OwnedBuild) -> bool {
+    a.dest_va == b.dest_va
+        && a.source_va == b.source_va
+        && a.is_tlas == b.is_tlas
+        && a.is_rehydrate == b.is_rehydrate
+        && a.flags == b.flags
+        && a.num_descs == b.num_descs
+        && a.instance_descs_va == b.instance_descs_va
+        && a.postbuild == b.postbuild
+        && a.geometries.len() == b.geometries.len()
+        && a.geometries.iter().zip(&b.geometries).all(|(a, b)| same_geometry(a, b))
+}
+
+fn same_geometry(a: &OwnedGeometry, b: &OwnedGeometry) -> bool {
+    match (a, b) {
+        (
+            OwnedGeometry::Triangles {
+                flags: af,
+                transform3x4: at,
+                index_format: aif,
+                vertex_format: avf,
+                index_count: aic,
+                vertex_count: avc,
+                index_buffer: aib,
+                vertex_buffer: avb,
+                vertex_stride: avs,
+            },
+            OwnedGeometry::Triangles {
+                flags: bf,
+                transform3x4: bt,
+                index_format: bif,
+                vertex_format: bvf,
+                index_count: bic,
+                vertex_count: bvc,
+                index_buffer: bib,
+                vertex_buffer: bvb,
+                vertex_stride: bvs,
+            },
+        ) => {
+            af == bf
+                && at == bt
+                && aif == bif
+                && avf == bvf
+                && aic == bic
+                && avc == bvc
+                && aib == bib
+                && avb == bvb
+                && avs == bvs
+        }
+        (
+            OwnedGeometry::Aabbs { flags: af, count: ac, start_address: aa, stride: asd },
+            OwnedGeometry::Aabbs { flags: bf, count: bc, start_address: ba, stride: bsd },
+        ) => af == bf && ac == bc && aa == ba && asd == bsd,
+        _ => false,
+    }
+}
+
+/// The revision of every shadow copy `ranges` names, `None` when one has no
+/// copy, no revision (in place, CPU-mapped card memory, never made), or the
+/// title side has new bytes to copy ([`Shadow::nothing_new`]): only copies
+/// that are wholly accounted for can key a build.
+fn stamps_of(ranges: &[(u64, u64)]) -> Option<Vec<u64>> {
+    ranges
+        .iter()
+        .map(|&(address, len)| {
+            let sh = crate::shadow::peek(address, len)?;
+            let stamp = sh.revision(address, len)?;
+            sh.nothing_new(address as usize, len as usize).then_some(stamp)
+        })
+        .collect()
+}
+
+/// Whether the stamps read now are the ones recorded when the structure was
+/// built. Any absent stamp is a rebuild.
+fn unchanged_stamps(recorded: &[u64], now: Option<Vec<u64>>) -> bool {
+    now.is_some_and(|now| now == recorded)
 }
 
 /// Queries the host D3D12 device's DXR raytracing tier.
@@ -906,6 +1014,17 @@ struct LiveBlas {
     bytes: u64,
 }
 
+/// What a BLAS at one destination was built from, for
+/// [`skip_unchanged_blas`]: the request, and the revision of every shadow
+/// copy each of its input ranges was read from ([`stamps_of`]).
+struct BlasKey {
+    request: OwnedBuild,
+    /// `(address, len)` of every title-buffer range the build consumed.
+    ranges: Vec<(u64, u64)>,
+    /// One stamp a range, from the same shadow copy at build time.
+    stamps: Vec<u64>,
+}
+
 /// When each BLAS was last named or asked for, the title's last request for
 /// each (what it is built again from), and those evicted.
 struct BlasLru {
@@ -913,6 +1032,9 @@ struct BlasLru {
     last: HashMap<u64, u64>,
     recipes: HashMap<u64, OwnedBuild>,
     evicted: HashMap<u64, OwnedBuild>,
+    /// What the structure at each destination was last built from, while its
+    /// inputs are unchanged ([`skip_unchanged_blas`]).
+    built: HashMap<u64, BlasKey>,
     /// TLAS builds whose marks have not come back: stamp, frame.
     in_flight: std::collections::BTreeMap<u32, u64>,
     stamp: u32,
@@ -929,6 +1051,7 @@ impl BlasLru {
             last: HashMap::new(),
             recipes: HashMap::new(),
             evicted: HashMap::new(),
+            built: HashMap::new(),
             in_flight: std::collections::BTreeMap::new(),
             stamp: 0,
             wanted: Vec::new(),
@@ -951,6 +1074,8 @@ impl BlasLru {
 
     /// `dest` is a copy of `src` at `frame`.
     fn copied(&mut self, dest: u64, src: u64, frame: u64) {
+        // The structure at `dest` is `src`'s, not a build of its own.
+        self.built.remove(&dest);
         let recipe = self.recipes.get(&src).or_else(|| self.evicted.get(&src)).cloned();
         self.evicted.remove(&dest);
         match recipe {
@@ -970,6 +1095,7 @@ impl BlasLru {
         self.last.retain(|&k, _| !gone(k));
         self.recipes.retain(|&k, _| !gone(k));
         self.evicted.retain(|&k, _| !gone(k));
+        self.built.retain(|&k, _| !gone(k));
         self.rebuilding.retain(|&k| !gone(k));
         self.wanted.retain(|&k| !gone(k));
     }
@@ -1039,6 +1165,7 @@ impl BlasLru {
 
     /// `key` was evicted: kept to be built again when named.
     fn evict(&mut self, key: u64) {
+        self.built.remove(&key);
         if let Some(recipe) = self.recipes.remove(&key) {
             self.evicted.insert(key, recipe);
         }
@@ -1369,8 +1496,9 @@ struct BlasQueue {
 /// 5 given past the budget (with postbuild info, or a copy's source); since
 /// the last line: 6 the most builds and rehydrates a frame gave, 7 the most
 /// a frame deferred, 8 the most waiting at once; 9 instances masked for a
-/// BLAS not built yet at the last line (the card's count).
-static BUDGET: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+/// BLAS not built yet at the last line (the card's count), 10 builds and
+/// refits skipped unchanged.
+static BUDGET: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 
 /// The remap table ([`REMAP_HLSL`]) of `cap` (a power of two) slots: `live`
 /// (console BLAS, host BLAS) by linear probing, those in `waiting` with host
@@ -1646,6 +1774,9 @@ struct PreparedBlas<'a> {
     topology: Vec<u64>,
     patches: Vec<(usize, u8)>,
     postbuild: &'a [(u64, u32)],
+    /// What this build read, if every input is accounted for: recorded once
+    /// the build is issued ([`skip_unchanged_blas`]).
+    key: Option<BlasKey>,
 }
 
 struct ReadyBlas<'a> {
@@ -1807,13 +1938,14 @@ unsafe impl Send for HwRtManager {}
 // SAFETY: as above.
 unsafe impl Sync for HwRtManager {}
 
-static STATS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+static STATS: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
 // 0: blas_builds, 1: blas_refits, 2: tlas_builds, 3: rehydrates, 4: copies,
 // 5: evictions, 6: tlas_hits, 7: tlas_misses, 8: decoded_quant24_vbs,
 // 9: decoded_meshlet_ibs, 10: blas_update_fallbacks, 11: blas_waves,
 // 12: blas_prep_us, 13: tlas_prep_us,
 // (ours) 14: bytes of host structures alive, 15: bytes decoded (quant24
-// vertices, meshlet indices)
+// vertices, meshlet indices), 16: builds/refits skipped unchanged
+// (`LVINUX_SKIP_UNCHANGED_BLAS=1`)
 
 /// What the builds were given since the start (#3706): 0 index buffers
 /// clamped on the card, 1 vertex buffers sanitised on the card, 2 geometries
@@ -1886,7 +2018,8 @@ pub(crate) fn report_line(frames: f64) {
     tracing::info!(
         "hardware RT: BLAS live {blas} (built {}, refit {}, refit->rebuild {}, rehydrated {}), TLAS live {tlas} \
          (builds {}), TLAS asked {} found / {} misses (console TLAS with no host one), copies {}, evicted {}, \
-         quant24 VB {} / meshlet IB {} decoded ({} MB), BLAS prep {} ms, TLAS prep {} ms, AS memory {} MB",
+         quant24 VB {} / meshlet IB {} decoded ({} MB), BLAS prep {} ms, TLAS prep {} ms, skipped unchanged {}, \
+         AS memory {} MB",
         s(0),
         s(1),
         s(10),
@@ -1901,6 +2034,7 @@ pub(crate) fn report_line(frames: f64) {
         s(15) >> 20,
         s(12) / 1000,
         s(13) / 1000,
+        s(16),
         s(14) >> 20,
     );
     let z = |i: usize| SANITY[i].load(Ordering::Relaxed);
@@ -1928,11 +2062,12 @@ pub(crate) fn report_line(frames: f64) {
     let masked = masked_total.saturating_sub(BUDGET[9].swap(masked_total, Ordering::Relaxed));
     let b = |i: usize| BUDGET[i].load(Ordering::Relaxed);
     let most = |i: usize| BUDGET[i].swap(0, Ordering::Relaxed);
+    let skipped = BUDGET[10].swap(0, Ordering::Relaxed) as f64 / frames.max(1.0);
     tracing::info!(
         "hardware RT budget (per frame {BUILDS_PER_FRAME} builds+rehydrates / {} MB inputs, {REFITS_PER_FRAME} refits): \
          deferred builds {}, rehydrates {}, refits {}; per frame at most {} given, {} deferred; at most {} waiting, \
          {waiting} now; frames with a backlog {}; chunks {}; past the budget (postbuild/copy) {}; instances masked \
-         for a BLAS not built yet {masked}",
+         for a BLAS not built yet {masked}; skipped unchanged {skipped:.1}/frame",
         BUILD_BYTES_PER_FRAME >> 20,
         b(0),
         b(1),
@@ -2189,6 +2324,11 @@ impl HwRtManager {
         device: &ID3D12Device,
         device5: &ID3D12Device5,
     ) -> windows::core::Result<Arc<HostAs>> {
+        // The build is empty and the card finishes it in microseconds: a wait
+        // this long means a removed device or a submission that will never
+        // signal, either of which must fail the manager rather than hang the
+        // thread that makes it.
+        const WAIT_MS: u32 = 10_000;
         let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
             Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
             Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
@@ -2240,8 +2380,17 @@ impl HwRtManager {
             queue.ExecuteCommandLists(&[Some(cl)]);
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
             queue.Signal(&fence, 1)?;
-            while fence.GetCompletedValue() < 1 {
-                std::thread::yield_now();
+            // An event wait, not a spin: a busy loop here burned a core and
+            // could never end if the device was removed before the signal.
+            let event = windows::Win32::System::Threading::CreateEventW(None, false, false, None)?;
+            fence.SetEventOnCompletion(1, event)?;
+            let waited = windows::Win32::System::Threading::WaitForSingleObject(event, WAIT_MS);
+            let _ = windows::Win32::Foundation::CloseHandle(event);
+            if waited != windows::Win32::Foundation::WAIT_OBJECT_0 {
+                return Err(match device.GetDeviceRemovedReason() {
+                    Err(error) => error,
+                    Ok(()) => windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL),
+                });
             }
             gpu_va
         };
@@ -2552,6 +2701,11 @@ impl HwRtManager {
         {
             let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
             map.insert(console_va, entry.clone());
+        }
+        if skip_unchanged_blas() {
+            // A new buffer at this address is not what the last build left
+            // (a build that runs records its own key after this).
+            self.lru.lock().unwrap_or_else(|e| e.into_inner()).built.remove(&console_va);
         }
         if kind == AsKind::Blas {
             self.as_map_version.fetch_add(1, Ordering::Release);
@@ -2930,6 +3084,7 @@ impl HwRtManager {
         let mut wave_scratch = 0u64;
 
         for pb in prepared.drain(..) {
+            let key = pb.key;
             let mut host_geoms = pb.geoms;
             if stage_base != 0 {
                 for (gi, kind) in pb.patches {
@@ -3079,6 +3234,20 @@ impl HwRtManager {
                         false,
                     )
                 };
+
+            // The structure at `dest_va` is (about to be) this build's: from
+            // here an identical request at the same input revisions reuses it.
+            if skip_unchanged_blas() {
+                let mut lru = self.lru.lock().unwrap_or_else(|e| e.into_inner());
+                match key {
+                    Some(key) => {
+                        lru.built.insert(pb.dest_va, key);
+                    }
+                    None => {
+                        lru.built.remove(&pb.dest_va);
+                    }
+                }
+            }
 
             let need_aligned = scratch_need.max(256).next_multiple_of(256);
             let dest_gpu = dest_as.gpu_va;
@@ -3279,6 +3448,26 @@ impl HwRtManager {
         }
     }
 
+    /// Whether the structure at `b.dest_va` is the one an identical request
+    /// would build: the same request, and every input copy at the revision it
+    /// was read at with nothing new on the title side.
+    fn reuse_unchanged(&self, b: &OwnedBuild) -> bool {
+        if !skip_unchanged_blas() || !request_keyable(b) {
+            return false;
+        }
+        let (ranges, stamps) = {
+            let lru = self.lru.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(key) = lru.built.get(&b.dest_va) else {
+                return false;
+            };
+            if !same_request(&key.request, b) {
+                return false;
+            }
+            (key.ranges.clone(), key.stamps.clone())
+        };
+        unchanged_stamps(&stamps, stamps_of(&ranges))
+    }
+
     /// `bound`: set when it bound a pipeline of its own (the sanitising
     /// copies; the title's is set again before its next dispatch).
     fn execute_blas_batch(&self, list: &HostList, bound: &mut bool, builds: &[OwnedBuild]) {
@@ -3290,11 +3479,23 @@ impl HwRtManager {
         let mut stage: Vec<u8> = Vec::new();
         let mut work = Work::default();
         let mut prepared: Vec<PreparedBlas<'_>> = Vec::with_capacity(builds.len().min(64));
+        // Destinations this call already gave a structure to: a later request
+        // for one must run in order, not reuse the key an earlier one left.
+        let mut touched: std::collections::HashSet<u64> = std::collections::HashSet::new();
 
         for b in builds {
             if b.dest_va == 0 || b.is_tlas {
                 continue;
             }
+            if !touched.contains(&b.dest_va) && self.reuse_unchanged(b) {
+                STATS[16].fetch_add(1, Ordering::Relaxed);
+                BUDGET[10].fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            // Collect what this build reads only when it can be keyed
+            // (`LVINUX_SKIP_UNCHANGED_BLAS=1`); the old path pushes nothing.
+            let mut keyed = skip_unchanged_blas() && request_keyable(b);
+            let mut ranges: Vec<(u64, u64)> = Vec::new();
             let want_compaction = b.postbuild.iter().any(|&(_, kind)| kind == 0);
             let mut flags = pc_build_flags(b.flags, want_compaction);
             let was_update_req = (flags.0 as u32
@@ -3315,7 +3516,18 @@ impl HwRtManager {
                 let gi = host_geoms.len();
                 match *g {
                     OwnedGeometry::Triangles { flags: gflags, index_buffer, .. } => {
-                        match self.prepare_triangles(list, &list4, bound, b, g, &mut stage, &mut work, was_update_req) {
+                        match self.prepare_triangles(
+                            list,
+                            &list4,
+                            bound,
+                            b,
+                            g,
+                            &mut stage,
+                            &mut work,
+                            was_update_req,
+                            &mut keyed,
+                            &mut ranges,
+                        ) {
                             Some((desc, staged)) => {
                                 for (bit, kind) in [(1u8, 1u8), (2, 2), (4, 3)] {
                                     if staged & bit != 0 {
@@ -3335,7 +3547,7 @@ impl HwRtManager {
                     }
                     OwnedGeometry::Aabbs { flags: gflags, count, start_address, stride } => {
                         let desc = self
-                            .prepare_aabbs(list, gflags, count, start_address, stride)
+                            .prepare_aabbs(list, gflags, count, start_address, stride, &mut keyed, &mut ranges)
                             .unwrap_or_else(|| self.inactive_geometry(false, gflags));
                         host_geoms.push(desc);
                         topology.push(0);
@@ -3344,6 +3556,7 @@ impl HwRtManager {
             }
 
             if !host_geoms.is_empty() {
+                touched.insert(b.dest_va);
                 prepared.push(PreparedBlas {
                     dest_va: b.dest_va,
                     source_va: b.source_va,
@@ -3353,6 +3566,11 @@ impl HwRtManager {
                     topology,
                     patches,
                     postbuild: &b.postbuild,
+                    key: if keyed {
+                        stamps_of(&ranges).map(|stamps| BlasKey { request: (*b).clone(), ranges, stamps })
+                    } else {
+                        None
+                    },
                 });
                 // Cap per-chunk staging buffer at 16 MiB so large initial rehydrate
                 // batches stay friendly to upload-chunk pooling.
@@ -3366,6 +3584,7 @@ impl HwRtManager {
     }
 
     /// A procedural geometry as the build is given it, `None` if it cannot be.
+    #[allow(clippy::too_many_arguments)]
     fn prepare_aabbs(
         &self,
         list: &HostList,
@@ -3373,6 +3592,8 @@ impl HwRtManager {
         count: u64,
         start_address: u64,
         stride: u64,
+        keyed: &mut bool,
+        ranges: &mut Vec<(u64, u64)>,
     ) -> Option<D3D12_RAYTRACING_GEOMETRY_DESC> {
         if start_address == 0 || count == 0 || stride < 24 {
             return None;
@@ -3384,6 +3605,9 @@ impl HwRtManager {
         let host_aabb = sh.gpu(start_address);
         if host_aabb == 0 || !host_aabb.is_multiple_of(8) {
             return None;
+        }
+        if *keyed {
+            ranges.push((start_address, bytes));
         }
         Some(D3D12_RAYTRACING_GEOMETRY_DESC {
             Type: D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS,
@@ -3418,6 +3642,8 @@ impl HwRtManager {
         stage: &mut Vec<u8>,
         work: &mut Work,
         was_update_req: bool,
+        keyed: &mut bool,
+        ranges: &mut Vec<(u64, u64)>,
     ) -> Option<(D3D12_RAYTRACING_GEOMETRY_DESC, u8)> {
         let OwnedGeometry::Triangles {
             flags: gflags,
@@ -3477,6 +3703,8 @@ impl HwRtManager {
                 );
             }
             staged |= 1;
+            // Decoded from title memory: no shadow copy of the source is keyed.
+            *keyed = false;
             (DXGI_FORMAT_R32G32B32_FLOAT, vb_off, 12u64, true)
         } else {
             let vfmt = pc_vertex_format(vertex_format);
@@ -3504,6 +3732,9 @@ impl HwRtManager {
             let host_vb = sh.gpu(vertex_buffer);
             if host_vb == 0 || !host_vb.is_multiple_of(valign) || !vstride.is_multiple_of(valign) {
                 return None;
+            }
+            if *keyed {
+                ranges.push((vertex_buffer, vbytes));
             }
             (vfmt, host_vb, vstride, false)
         };
@@ -3544,6 +3775,8 @@ impl HwRtManager {
                 }
                 return None;
             };
+            // Decoded from title memory (or a GPU cache of it): not keyed.
+            *keyed = false;
             (ib, decoded_icount, DXGI_FORMAT_R16_UINT, vertex_count)
         } else {
             let ifmt = pc_index_format(index_format);
@@ -3563,6 +3796,9 @@ impl HwRtManager {
                 let host_ib = sh.gpu(index_buffer);
                 if host_ib == 0 || !host_ib.is_multiple_of(isize) {
                     return None;
+                }
+                if *keyed {
+                    ranges.push((index_buffer, ibytes));
                 }
                 let mut eff_vc = vertex_count;
                 // Shared terrain/patch pools sometimes pass a sub-patch
@@ -3615,6 +3851,10 @@ impl HwRtManager {
                     {
                         sh_exp.refresh(list, vertex_buffer, exp_bytes);
                         list.keep(&sh_exp.buffer);
+                        if *keyed {
+                            // The widened part is read too, from the same copy.
+                            ranges.push((vertex_buffer, exp_bytes));
+                        }
                         eff_vc = exp_vc;
                     } else {
                         // Before, the whole geometry was left out (and those
@@ -3678,6 +3918,9 @@ impl HwRtManager {
             if let Some(sh) = crate::shadow::find(transform3x4, 48) {
                 sh.refresh(list, transform3x4, 48);
                 list.keep(&sh.buffer);
+                if *keyed {
+                    ranges.push((transform3x4, 48));
+                }
                 let tx = sh.gpu(transform3x4);
                 if tx.is_multiple_of(16) {
                     tx
@@ -4155,11 +4398,23 @@ impl HwRtManager {
         }
     }
 
-    fn execute_copy(&self, list: &HostList, dest: u64, src: u64, _mode: u32) {
+    /// `CopyRaytracingAccelerationStructure`: CLONE and COMPACT, whose
+    /// destination is functionally the source structure, become the same host
+    /// structure under the destination address (the host has no smaller
+    /// compacted layout to offer, and the title never reads compacted bytes).
+    /// VISUALIZE, SERIALIZE and DESERIALIZE give the destination a different
+    /// layout: aliasing a structure into them would hand the title the wrong
+    /// bytes, so those copies are skipped and logged, not aliased.
+    fn execute_copy(&self, list: &HostList, dest: u64, src: u64, mode: u32) {
         if dest == 0 || src == 0 || dest == src {
             return;
         }
+        if !copy_aliases(mode) {
+            warn_copy_skipped(mode);
+            return;
+        }
         let mut is_blas = false;
+        let mut refreshed = None;
         {
             let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = map.get(&src).cloned() {
@@ -4170,16 +4425,45 @@ impl HwRtManager {
                 if is_blas {
                     self.show_copy(list, dest, src);
                 }
-                map.insert(dest, existing);
+                // A TLAS that was at `dest` keeps its last reference until the
+                // heap slots that name it are pointed at the new structure:
+                // dropping it first would leave them naming a freed buffer.
+                let previous = map.insert(dest, existing.clone());
+                if existing.kind == AsKind::Tlas {
+                    refreshed = Some((existing.gpu_va, existing.buffer.clone(), previous));
+                }
                 STATS[4].fetch_add(1, Ordering::Relaxed);
             }
         }
+        if let Some((gpu_va, buffer, previous)) = refreshed {
+            crate::descriptor::refresh_tlas_views(dest, gpu_va, &buffer);
+            drop(previous);
+        }
         if is_blas {
             self.as_map_version.fetch_add(1, Ordering::Release);
-        }
-        if is_blas {
             self.lru.lock().unwrap_or_else(|e| e.into_inner()).copied(dest, src, crate::frame::current());
         }
+    }
+}
+
+/// The copy modes whose destination is the source structure itself: CLONE
+/// (0) and COMPACT (1). COMPACT's host size is not reported back through
+/// postbuild info, so the alias is the same structure at the source's size.
+fn copy_aliases(mode: u32) -> bool {
+    matches!(mode, 0 | 1)
+}
+
+/// Logs the first copy of a mode with no host data path (VISUALIZE = 2,
+/// SERIALIZE = 3, DESERIALIZE = 4): those destinations have their own
+/// layouts, and the copy is skipped rather than filled with a structure.
+fn warn_copy_skipped(mode: u32) {
+    static WARNED: [AtomicBool; 5] = [const { AtomicBool::new(false) }; 5];
+    let first = usize::try_from(mode)
+        .ok()
+        .and_then(|mode| WARNED.get(mode))
+        .is_none_or(|warned| !warned.swap(true, Ordering::Relaxed));
+    if first {
+        tracing::warn!(mode, "hardware RT: acceleration-structure copy mode has no host data path; the copy is skipped");
     }
 }
 
@@ -4662,6 +4946,18 @@ mod tests {
 
     const SMALL: Caps = Caps { builds: 2, bytes: 100, refits: 3 };
 
+    /// A structure copy aliases only where the destination is the source
+    /// structure: CLONE and COMPACT. VISUALIZE, SERIALIZE and DESERIALIZE
+    /// carry their own destination layouts and are skipped instead.
+    #[test]
+    fn structure_copies_alias_only_clone_and_compact() {
+        assert!(super::copy_aliases(0), "CLONE");
+        assert!(super::copy_aliases(1), "COMPACT");
+        for mode in [2, 3, 4, 5, u32::MAX] {
+            assert!(!super::copy_aliases(mode), "mode {mode}");
+        }
+    }
+
     /// #3706: every size the title is told, at prebuild and after a build,
     /// is a multiple of 256, so what the title places after a structure
     /// keeps its alignment, whatever the host's own numbers are.
@@ -4877,7 +5173,10 @@ mod tests {
 
     // --- BLAS budget, least recently used out (#3706) ---
 
-    use super::{BlasLru, BlasMemory, Ledger, LiveBlas, OwnedBuild, OwnedGeometry, blas_budget, marked};
+    use super::{
+        BlasLru, BlasMemory, Ledger, LiveBlas, OwnedBuild, OwnedGeometry, blas_budget, marked, request_keyable,
+        same_request, unchanged_stamps,
+    };
 
     fn blas(dest: u64, flags: u32) -> OwnedBuild {
         OwnedBuild {
@@ -4899,6 +5198,59 @@ mod tests {
 
     fn keys_of(live: &[LiveBlas], picked: Vec<usize>) -> Vec<u64> {
         picked.into_iter().map(|i| live[i].keys[0]).collect()
+    }
+
+    /// `LVINUX_SKIP_UNCHANGED_BLAS=1`: a structure is reused only by the very
+    /// request it was built from, at the very revisions its inputs were read
+    /// at. A copy that moved, or one that cannot give a stamp, rebuilds.
+    #[test]
+    fn a_structure_is_reused_only_at_the_same_stamps() {
+        assert!(unchanged_stamps(&[7, 9], Some(vec![7, 9])), "the same copies, untouched");
+        assert!(!unchanged_stamps(&[7, 9], Some(vec![7, 10])), "the second copy moved");
+        assert!(!unchanged_stamps(&[7, 9], None), "a copy with no stamp (in place)");
+        assert!(!unchanged_stamps(&[7, 9], Some(vec![7])), "a stamp went missing");
+        assert!(!unchanged_stamps(&[7, 9], Some(vec![7, 9, 11])), "not the same ranges");
+    }
+
+    #[test]
+    fn a_build_is_the_same_only_with_the_same_request() {
+        let mut a = blas(0xA, 0);
+        a.postbuild.clear();
+        let mut b = a.clone();
+        assert!(same_request(&a, &b));
+        b.flags = 1;
+        assert!(!same_request(&a, &b), "different build flags");
+        b = a.clone();
+        b.source_va = 0xB;
+        assert!(!same_request(&a, &b), "a different source");
+        b = a.clone();
+        b.geometries[0] = OwnedGeometry::Aabbs { flags: 0, count: 2, start_address: 0x1000, stride: 24 };
+        assert!(!same_request(&a, &b), "different geometry");
+        b = a.clone();
+        b.geometries.push(OwnedGeometry::Aabbs { flags: 0, count: 1, start_address: 0x2000, stride: 24 });
+        assert!(!same_request(&a, &b), "one more geometry");
+    }
+
+    #[test]
+    fn only_a_plain_blas_request_is_keyed() {
+        let mut b = blas(0xA, 0);
+        b.postbuild.clear();
+        assert!(request_keyable(&b));
+        let mut postbuild = b.clone();
+        postbuild.postbuild = vec![(0x2000, 0)];
+        assert!(!request_keyable(&postbuild), "the title's postbuild answers are owed every time");
+        let mut rehydrate = b.clone();
+        rehydrate.is_rehydrate = true;
+        assert!(!request_keyable(&rehydrate), "a rehydrate builds a structure that may not be there");
+        let mut tlas = b.clone();
+        tlas.is_tlas = true;
+        assert!(!request_keyable(&tlas));
+        let mut refit = b.clone();
+        refit.flags = super::D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32;
+        refit.source_va = 0xB;
+        assert!(!request_keyable(&refit), "a refit from another structure reads that structure too");
+        refit.source_va = refit.dest_va;
+        assert!(request_keyable(&refit), "in place: its own bytes are keyed");
     }
 
     #[test]

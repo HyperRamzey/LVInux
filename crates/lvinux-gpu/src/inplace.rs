@@ -690,6 +690,23 @@ pub fn title_memory_section_gone(section: usize) {
 /// The runtime mapped `[at, at + len)` as a view of `section` from
 /// `offset` on. Call after [`crate::title_memory_remapped`] of the range.
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
+    if len == 0 {
+        // Win32 gives `MapViewOfFile3`'s `ViewSize == 0` the meaning "from the offset to the
+        // end of the section"; this registry cannot honour that (it records the bytes each
+        // view shows, and a view of no bytes would leave `cover_in` adding zero for ever and
+        // `views_gone`'s range starting past its end). Every live caller passes the length it
+        // mapped, so refuse the degenerate call rather than record it.
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(
+                at = format_args!("{at:#x}"),
+                section = format_args!("{section:#x}"),
+                offset,
+                "title memory view of no bytes: not recorded"
+            );
+        });
+        return;
+    }
     {
         let mut v = views_mut();
         v.views.insert(at, (len, section, offset));
@@ -728,13 +745,22 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
 pub(crate) fn views_gone(at: usize, len: usize) {
     // The hooked view heap's way to our view there goes too.
     crate::heap_hooks::views_gone(at, len);
+    if len == 0 {
+        // Nothing of no bytes to forget: `title_memory_view` records no view of length 0, and
+        // `at + 1..at` below is a range `BTreeMap::range` panics on. A stale call must not
+        // take a title thread down.
+        return;
+    }
     let mut v = views_mut();
     if v.views.is_empty() {
         return;
     }
     let end = at.saturating_add(len);
     let first = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at).map(|(base, _)| *base);
-    let gone: Vec<usize> = first.into_iter().chain(v.views.range(at.saturating_add(1)..end).map(|(base, _)| *base)).collect();
+    let gone: Vec<usize> = first
+        .into_iter()
+        .chain(v.views.range(at.saturating_add(1)..end.max(at.saturating_add(1))).map(|(base, _)| *base))
+        .collect();
     for base in gone {
         let Some((bytes, section, offset)) = v.views.remove(&base) else {
             continue;
@@ -961,6 +987,11 @@ fn cover_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usize)
         let Some(&(bytes, s, o)) = views.get(&reached) else {
             return Cover::Holes;
         };
+        if bytes == 0 {
+            // A view of no bytes shows nothing here (`title_memory_view` records no such view;
+            // a stale entry must not spin this walk for ever).
+            return Cover::Holes;
+        }
         one &= s == first.0 && o == first.1 + (reached - at) as u64;
         reached += bytes;
     }
@@ -1931,6 +1962,36 @@ pub(crate) mod tests {
         assert_eq!(cover(at + 4 * K64, K64), Cover::Run(77, 4 * K64 as u64));
         views_gone(at + 4 * K64, K64);
         assert_eq!(cover(at + 4 * K64, K64), Cover::None);
+    }
+
+    /// [`title_memory_view`] refuses a view of no bytes (`MapViewOfFile3`'s `ViewSize == 0`,
+    /// "to the end of the section", cannot be honoured by a registry of what each view shows),
+    /// and [`views_gone`] of an empty range returns instead of building the `at + 1..at` range
+    /// `BTreeMap::range` panics on.
+    #[test]
+    fn a_view_of_no_bytes_is_not_recorded_and_forgetting_one_does_not_panic() {
+        // Nothing else records a view here.
+        const AT: usize = 0x5a5a_0000_0000;
+        title_memory_view(AT, 0, 77, 0);
+        {
+            let v = views();
+            assert!(!v.views.contains_key(&AT), "a view of no bytes is not recorded");
+            assert!(!v.identities.contains_key(&AT), "nor a section identity for it");
+        }
+        views_gone(AT, 0);
+    }
+
+    /// A zero-byte view in the middle of a range ends the walk in [`Cover::Holes`]: it shows
+    /// nothing, and adding its zero bytes would never reach the end. The walk is pure over the
+    /// map, so it is bounded by construction.
+    #[test]
+    fn a_zero_byte_view_between_views_is_holes() {
+        let at = 0x5a5a_0000_0000usize;
+        let mut views = BTreeMap::new();
+        views.insert(at, (K64, 9, 0));
+        views.insert(at + K64, (0, 9, K64 as u64));
+        assert_eq!(cover_in(&views, at, 2 * K64), Cover::Holes);
+        assert_eq!(cover_in(&views, at, K64), Cover::Run(9, 0), "the run before it is still one run");
     }
 
     #[test]

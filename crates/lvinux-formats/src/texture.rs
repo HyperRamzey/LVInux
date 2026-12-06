@@ -1494,7 +1494,8 @@ pub struct Format {
 }
 
 /// By DXGI format number. `None` for 96-bit, 1-bit, packed 4:2:2 and video
-/// formats.
+/// formats, and for the single-plane depth/stencil view formats 21, 22, 46
+/// and 47, which describe a view of one plane and cannot describe a resource.
 ///
 /// shortcut: those formats have no layout here; add them when a title uses
 /// one.
@@ -1502,7 +1503,7 @@ pub fn format(dxgi: u32) -> Option<Format> {
     let (bytes, block, stencil) = match dxgi {
         1..=4 => (16, 1, false),
         9..=18 => (8, 1, false),
-        19..=22 | 44..=47 => (4, 1, true),
+        19..=20 | 44..=45 => (4, 1, true),
         23..=43 | 67 | 87..=93 | 116 | 117 | 189 | 191 => (4, 1, false),
         48..=59 | 85 | 86 | 115 => (2, 1, false),
         118..=120 => (2, 1, true),
@@ -2557,6 +2558,23 @@ mod tests {
         // Slices each hold their chain: the whole texture.
         let l = Layout::new(&Desc { depth: 2, block: 4, ..desc(1024, 1024, 9, 8, Swizzle::SW_4KB_S) }).unwrap();
         assert_eq!(l.bytes_from(4), l.size);
+    }
+
+    /// Combined depth/stencil formats are resources; the `_X8X24_` /
+    /// `_X8_` / `_G8X24_` / `_G8_` variants are views of one plane and are
+    /// not accepted as resource formats (dxgiformat.h 19-22, 44-47).
+    #[test]
+    fn depth_stencil_view_formats_are_not_resources() {
+        for dxgi in [19, 20, 44, 45] {
+            assert_eq!(
+                format(dxgi).map(|f| (f.bytes, f.stencil)),
+                Some((4, true)),
+                "DXGI format {dxgi}"
+            );
+        }
+        for dxgi in [21, 22, 46, 47] {
+            assert_eq!(format(dxgi), None, "DXGI format {dxgi}");
+        }
     }
 
     #[test]

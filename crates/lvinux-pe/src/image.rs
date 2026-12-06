@@ -368,9 +368,11 @@ fn parse_exports(file: &PeFile64<'_>, image_base: u64) -> Result<Vec<ExportInfo>
                 NameOrOrdinal::Ordinal(_) => None,
             };
             let (rva, forward) = match e.target() {
-                // The generic iterator adds the image base to an address.
+                // The generic iterator adds the image base to an address. An address
+                // outside the image has no RVA (a wrapping subtraction would name a
+                // section that does not hold it).
                 ReadTarget::Address { address } => {
-                    (Some(address.wrapping_sub(image_base) as u32), None)
+                    (va_to_rva(address, image_base).ok(), None)
                 }
                 ReadTarget::Reexport { library, name } => {
                     let symbol = match name {

@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::mem::offset_of;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::object::{self, E_INVALIDARG, E_NOTIMPL, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
+use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 
 const PIPELINE_IIDS: [Iid; 4] = [
@@ -83,8 +83,10 @@ impl std::fmt::Debug for Shader {
     }
 }
 
-/// Every container seen, by full content hash.
-static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
+/// Every container seen, by stage and full content hash: the stage is part
+/// of what a [`Shader`] is (its translation depends on it), so the same
+/// bytes supplied under two stages are two entries.
+static SHADERS: Mutex<Option<HashMap<(&'static str, [u8; 32]), Arc<Shader>>>> = Mutex::new(None);
 
 /// For the memory lines: containers kept and their bytes, translations
 /// kept and the bytes of their host code. None of them is ever let go.
@@ -115,7 +117,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
     shaders
         .get_or_insert_with(HashMap::new)
-        .entry(*full.as_bytes())
+        .entry((stage, *full.as_bytes()))
         .or_insert_with(|| {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -161,6 +163,31 @@ pub(crate) struct Translated {
     pub(crate) picks: std::sync::atomic::AtomicU8,
 }
 
+/// `LVINUX_SHADER_SAVE=<dir>`, resolved once through the asset policy: the
+/// containers and translations written there are the game's, so they never go
+/// into the repository ([`lvinux_core::ensure_outside_repo`], as `lvinux
+/// shader` does). A folder the policy refuses is warned about once.
+#[cfg(windows)]
+fn shader_save_dir() -> Option<&'static std::path::Path> {
+    static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| shader_save_path(std::env::var_os("LVINUX_SHADER_SAVE")))
+        .as_deref()
+}
+
+/// The folder [`shader_save_dir`] resolves; `None` when unset, inside the
+/// source tree, or unresolvable.
+#[cfg(windows)]
+fn shader_save_path(value: Option<std::ffi::OsString>) -> Option<std::path::PathBuf> {
+    let dir = std::path::PathBuf::from(value?);
+    match lvinux_core::ensure_outside_repo(&dir) {
+        Ok(()) => Some(dir),
+        Err(error) => {
+            tracing::warn!(%error, dir = %dir.display(), "LVINUX_SHADER_SAVE refused");
+            None
+        }
+    }
+}
+
 #[cfg(windows)]
 impl Shader {
     /// The translation, made on first use; a shader that does not
@@ -174,10 +201,10 @@ impl Shader {
                 let done = translate(&self.container, self.masked);
                 let ms = began.elapsed().as_millis() as u64;
                 // `LVINUX_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
-                // translated (`.dxil`), by the hash crash reports name it with
-                if let Some(dir) = std::env::var_os("LVINUX_SHADER_SAVE") {
-                    let dir = std::path::PathBuf::from(dir);
-                    let _ = std::fs::create_dir_all(&dir);
+                // translated (`.dxil`), by the hash crash reports name it with. The folder is
+                // resolved once, outside the source tree only.
+                if let Some(dir) = shader_save_dir() {
+                    let _ = std::fs::create_dir_all(dir);
                     let stem = format!("{}.{}", self.hash, self.stage);
                     let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
                     if let Ok(t) = &done {
@@ -849,11 +876,6 @@ pub(crate) extern "system" fn create_compute_x(
     compute(desc, iid, out, true)
 }
 
-/// The largest part of a console pipeline that is believed (the biggest seen
-/// is 127 KiB of code).
-#[allow(dead_code)]
-const MAX_LOOSE_PART: usize = 16 << 20;
-
 /// A container holding one `ACCC` part: an `FSPX` of `entries` (kind, data), as
 /// the console compiler stores a compute program that another compiler made
 /// (`lvinux_shader::native::fspx_program` reads it back).
@@ -888,61 +910,6 @@ fn fspx_container(entries: &[(u32, &[u8])]) -> Vec<u8> {
     out.extend(size.to_le_bytes());
     out.extend(fspx);
     out
-}
-
-/// The container of a description of device method 0x218: the root signature
-/// and (address, size) pairs of a compute pipeline's registers (0x1c bytes),
-/// hash (0x14), GFX10 code and program metadata, then its registers again.
-/// `None` when a part is missing or implausible.
-///
-/// # Safety
-/// Every pair names bytes of the title that are mapped.
-#[allow(dead_code)]
-unsafe fn loose_compute(desc: &[u64; 11]) -> Option<Vec<u8>> {
-    let part = |at: usize| -> Option<&[u8]> {
-        let (address, size) = (desc[at], desc[at + 1] as usize);
-        // SAFETY: the caller's.
-        (address != 0 && (1..=MAX_LOOSE_PART).contains(&size))
-            .then(|| unsafe { std::slice::from_raw_parts(address as *const u8, size) })
-    };
-    Some(fspx_container(&[(0, part(1)?), (1, part(3)?), (6, part(5)?), (7, part(7)?)]))
-}
-
-/// Device method 0x218 `(this, description, iid, out)`: a compute pipeline
-/// whose console parts come loose, not in a container. They are put into one
-/// and the pipeline goes on as any other.
-#[allow(dead_code)]
-pub(crate) extern "system" fn create_loose_compute(
-    _: This,
-    desc: *const [u64; 11],
-    iid: *const Iid,
-    out: *mut This,
-) -> HRESULT {
-    // Off unless `LVINUX_LOOSE_COMPUTE=1`. Answering `E_NOTIMPL` is not going without the
-    // pipeline: the title then makes it from a container through method 0x1f0
-    // ([`create_compute_x`]), and those containers translate far better than the loose
-    // parts do (a play session: 765 compute programs translated with the fallback, 225
-    // with this, and 3 % of the draws dropped for want of a host pipeline against 29 %).
-    // A 0x218 that succeeds makes the title skip the fallback.
-    static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("LVINUX_LOOSE_COMPUTE").is_some_and(|v| v == "1")) {
-        return E_NOTIMPL;
-    }
-    // SAFETY: the title passes a description (null is tolerated); its pairs
-    // name its own mapped bytes.
-    let container = unsafe { desc.as_ref().and_then(|desc| loose_compute(desc)) };
-    let Some(container) = container else {
-        return E_INVALIDARG;
-    };
-    hand_out(
-        vec![shader("compute", &container)],
-        #[cfg(windows)]
-        None,
-        #[cfg(windows)]
-        None,
-        iid,
-        out,
-    )
 }
 
 /// One stage of a deserialize description: the native code and its
@@ -1052,6 +1019,18 @@ pub(crate) extern "system" fn deserialize_compute(
     load_compute(desc, iid, out)
 }
 
+/// The largest part of a compute pipeline description that is believed: the
+/// biggest console container seen is 127 KiB of code, and the loose path
+/// this replaces bounded its parts at 16 MiB.
+const MAX_DESERIALIZE_PART: usize = 16 << 20;
+
+/// Whether a part size is plausible: non-zero and no larger than
+/// [`MAX_DESERIALIZE_PART`]. A corrupted description must be refused before
+/// a slice is formed, not read past its end.
+fn part_size_ok(size: usize) -> bool {
+    (1..=MAX_DESERIALIZE_PART).contains(&size)
+}
+
 /// [`deserialize_compute`]'s loading. A description with a part missing,
 /// or whose program does not read, fails as a bad argument with `out` null.
 fn load_compute(desc: *const DeserializeCompute, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -1064,8 +1043,9 @@ fn load_compute(desc: *const DeserializeCompute, iid: *const Iid, out: *mut This
         return E_INVALIDARG;
     };
     let part = |at: *const u8, size: usize| -> Option<&[u8]> {
-        // SAFETY: the title passes `size` bytes at each part.
-        (!at.is_null() && size > 0).then(|| unsafe { std::slice::from_raw_parts(at, size) })
+        // SAFETY: the title passes `size` bytes at each part, and `size` is
+        // bounded before the slice is formed.
+        (!at.is_null() && part_size_ok(size)).then(|| unsafe { std::slice::from_raw_parts(at, size) })
     };
     let parts = [
         part(d.packet, d.packet_size),
@@ -1186,8 +1166,9 @@ pub(crate) extern "system" fn create_stream(
             let code = unsafe { desc.stream.add(at + 8).cast::<Bytecode>().read_unaligned() };
             shaders.extend(copy(stage, &code));
         }
+        // The guard above has already checked `at + size <= desc.size`.
         #[cfg(windows)]
-        if kind == 0 && event.is_some() && size <= desc.size - at {
+        if kind == 0 && event.is_some() {
             root = loose_trace::stream_root(desc.stream, at + 8);
         }
         #[cfg(windows)]
@@ -1361,6 +1342,45 @@ mod tests {
 
     use super::*;
     use crate::object::{S_OK, slot};
+
+    /// The same container bytes under two stages are two shaders: the stage
+    /// is part of the key and of the translation, so neither stage can take
+    /// the other's shader.
+    #[test]
+    fn the_shader_table_keys_by_stage_as_well_as_bytes() {
+        let bytes = b"DXBC the same container under two stages";
+        let vertex = shader("vertex", bytes);
+        let pixel = shader("pixel", bytes);
+        assert!(!Arc::ptr_eq(&vertex, &pixel), "one entry per stage");
+        assert_eq!((vertex.stage, pixel.stage), ("vertex", "pixel"));
+        assert!(Arc::ptr_eq(&vertex, &shader("vertex", bytes)), "same stage, one entry");
+    }
+
+    /// A part of a deserialize description is bounded before a slice is
+    /// formed: zero is a missing part, anything past the bound a corrupt one.
+    #[test]
+    fn deserialize_parts_are_bounded() {
+        assert!(!part_size_ok(0));
+        assert!(part_size_ok(1));
+        assert!(part_size_ok(MAX_DESERIALIZE_PART));
+        assert!(!part_size_ok(MAX_DESERIALIZE_PART + 1));
+        assert!(!part_size_ok(usize::MAX));
+    }
+
+    /// `LVINUX_SHADER_SAVE` is resolved through the asset policy: a folder in
+    /// the source tree (this crate's manifest directory) is refused, one
+    /// outside it is taken, and an unset variable saves nothing.
+    #[test]
+    fn shader_saves_go_outside_the_repository_only() {
+        let inside = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        assert_eq!(super::shader_save_path(Some(inside.into_os_string())), None);
+        let outside = std::env::temp_dir().join("lvinux-shader-save-test");
+        assert_eq!(
+            super::shader_save_path(Some(outside.clone().into_os_string())),
+            Some(outside)
+        );
+        assert_eq!(super::shader_save_path(None), None, "unset saves nothing");
+    }
 
     #[cfg(windows)]
     fn program(words: &[u32]) -> lvinux_shader::NativeProgram {

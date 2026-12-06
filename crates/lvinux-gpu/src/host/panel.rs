@@ -30,7 +30,12 @@ const GLYPH: (u32, u32) = (5, 7);
 const CELL: (u32, u32) = (6, 9);
 /// Characters in a line, lines, and the box's rim in dots.
 const COLUMNS: u32 = 40;
-const LINES: u32 = 13;
+/// `text()` returns fourteen lines (the last is the graphs' legend).
+const LINES: u32 = 14;
+// The box has to be able to show every one: with 13 the legend, and the line before it
+// saying what the panel costs a frame, were clipped away. A compile-time check, so the
+// count and the box cannot drift apart.
+const _: () = assert!(LINES >= 14, "the legend is clipped away");
 const RIM: u32 = 3;
 
 /// Graphs under the text (FPS, the game's CPU, its memory, the card's
@@ -394,6 +399,9 @@ struct Buffers {
     turn: usize,
     /// It is not in the card's buffer yet.
     fresh: bool,
+    /// The card's buffer has been copied into before: it is in COPY_SOURCE, not COMMON, so a
+    /// later copy has to put it back into COPY_DEST first.
+    used: bool,
 }
 
 // SAFETY: free-threaded resources, and memory only written under the presenter's lock.
@@ -426,7 +434,7 @@ impl Buffers {
                 .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut card)
                 .ok()?;
         }
-        Some(Buffers { shape, format, scale, pitch, uploads, card: card?, turn: 0, fresh: false })
+        Some(Buffers { shape, format, scale, pitch, uploads, card: card?, turn: 0, fresh: false, used: false })
     }
 
     fn write(&mut self, lines: &[String], graphs: &[Vec<f32>]) {
@@ -448,6 +456,11 @@ impl Buffers {
         // SAFETY: an open list and live resources; the box lies within both.
         unsafe {
             if std::mem::take(&mut self.fresh) {
+                // The first copy comes from COMMON, which the copy itself lets into COPY_DEST;
+                // after one the buffer is left in COPY_SOURCE and has to be let back.
+                if std::mem::replace(&mut self.used, true) {
+                    crate::barstat::rb(list, &[transition(&self.card, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                }
                 list.CopyResource(&self.card, &self.uploads[self.turn].0);
                 crate::barstat::rb(list, &[transition(&self.card, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
             }
@@ -838,6 +851,8 @@ pub(super) struct Advisor {
     changed: bool,
     buffers: Option<Buffers>,
     failed: bool,
+    /// The size and format a failed making was for: another tries again.
+    failed_at: Option<(DXGI_FORMAT, u32)>,
     /// The first start of this build ([`first_start_of_build`]): shown for [`FIRST_START_FOR`]
     /// from when it is first drawn, whether it is asked for.
     first: bool,
@@ -859,6 +874,7 @@ impl Advisor {
             changed: false,
             buffers: None,
             failed: false,
+            failed_at: None,
             first: first_start_of_build(),
             first_since: None,
         }
@@ -867,10 +883,14 @@ impl Advisor {
     /// A frame was presented.
     pub(super) fn frame(&mut self) {
         if f2_pressed() {
-            // On during the first start's minute: kept on. Off: off, that minute too.
-            let on = !self.on();
+            // The stored choice is what toggles: during the first start's minute the Advisor
+            // is shown whatever it says, so a press keeps it on by storing ON (and the press
+            // after, turning it off, ends that minute too).
+            let on = !advisor_shown().load(Ordering::Relaxed);
             advisor_shown().store(on, Ordering::Relaxed);
-            self.first = false;
+            if !on {
+                self.first = false;
+            }
             self.changed = true;
         }
         if self.first_since.is_some_and(|at| at.elapsed() >= FIRST_START_FOR) {
@@ -933,7 +953,9 @@ impl Advisor {
         format: DXGI_FORMAT,
         notice: bool,
     ) {
-        if notice || !self.on() || self.lines.is_empty() || self.failed {
+        let scale = scale(height);
+        // A failed making gives up on that size and format only: a resize tries again.
+        if notice || !self.on() || self.lines.is_empty() || (self.failed && self.failed_at == Some((format, scale))) {
             return;
         }
         if self.first && self.first_since.is_none() {
@@ -941,11 +963,11 @@ impl Advisor {
         }
         #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
-        let scale = scale(height);
         if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
             std::mem::forget(self.buffers.take());
             self.buffers = Buffers::new(host, ADVISOR, format, scale);
             self.failed = self.buffers.is_none();
+            self.failed_at = self.failed.then_some((format, scale));
             self.changed = true;
         }
         let Some(buffers) = &mut self.buffers else { return };

@@ -105,9 +105,20 @@ const LEVEL_IIDS: [Iid; 11] = [
 /// `ID3D12Device11` in [`LEVEL_IIDS`].
 const DEVICE11: usize = 10;
 
-/// Whether `iid` names the device: its first interface or a newer level.
+/// `ID3D12Object`, the base every D3D12 object answers: the device
+/// implements its methods (`object::d3d12_object` fills the slots), so a
+/// query for it must succeed like a query for a newer device level.
+const OBJECT_IID: Iid = guid(
+    0xc4fec28f,
+    0x7966,
+    0x4e95,
+    [0x9f, 0x94, 0xf4, 0x31, 0xcb, 0x56, 0xc3, 0xb8],
+);
+
+/// Whether `iid` names the device: its first interface, `ID3D12Object`, or a
+/// newer level.
 pub(crate) fn is_device(iid: *const Iid) -> bool {
-    object::is(iid, &[IID]) || object::is(iid, &LEVEL_IIDS)
+    object::is(iid, &[IID, OBJECT_IID]) || object::is(iid, &LEVEL_IIDS)
 }
 
 /// The interface version these layouts were checked against (2.4). Both
@@ -486,8 +497,10 @@ fn more_features(feature: u32, data: *mut c_void, size: u32) -> HRESULT {
         // OPTIONS7: mesh shaders tier 1, sampler feedback tier 1.0.
         32 => fixed(&[10, 100]),
         _ => {
-            tracing::warn!(feature, size, "device feature query not implemented");
-            E_NOTIMPL
+            // The documented answer for an unsupported feature or data type
+            // is E_INVALIDARG, not E_NOTIMPL (which reads as a layer bug).
+            tracing::warn!(feature, size, "device feature query not supported");
+            E_INVALIDARG
         }
     }
 }
@@ -1262,6 +1275,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The device answers `ID3D12Object`, as every D3D12 object does, so
+    /// `GetPrivateData`/`SetPrivateData`/`SetName` are reachable through the
+    /// base interface.
+    #[test]
+    fn the_device_answers_id3d12object() {
+        assert!(is_device(&OBJECT_IID));
+        assert!(is_device(&IID));
+    }
+
     /// The queries engines ask past the first five, answered as the console
     /// does, at the sizes of the console's structures.
     #[test]
@@ -1294,9 +1316,10 @@ mod tests {
         assert_eq!(ask(27, vec![0; 3]).1[2], 11);
         assert_eq!(ask(32, vec![0; 2]), (S_OK, vec![10, 100]));
         assert_eq!(ask(30, vec![0; 5]).1[2], 2);
-        // The wrong size is refused; an unknown query is not implemented.
+        // The wrong size is refused, and so is an unknown query: the
+        // documented answer for an unsupported feature is E_INVALIDARG.
         assert_eq!(ask(8, vec![0; 5]).0, E_INVALIDARG);
-        assert_eq!(ask(43, vec![0; 4]).0, E_NOTIMPL);
+        assert_eq!(ask(43, vec![0; 4]).0, E_INVALIDARG);
     }
 
     /// Format support is the host device's: a format it lacks fails with

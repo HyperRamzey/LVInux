@@ -6,6 +6,11 @@
 //! of `XboxBvhBuilder` and forwards BLAS/TLAS prebuild, build, rehydrate, and
 //! copy operations directly to `lvinux_gpu::hwrt` (native host DXR 1.1).
 //!
+//! shortcut: the two CPU-side rehydrate exports (single-description rehydrate
+//! and its description validation) have no `hwrt` path: `hwrt` rehydrates a
+//! batch through the command list these signatures do not carry. They warn
+//! once and return `E_NOTIMPL`, which lets the title take its software path.
+//!
 //! Ported from Leslie-d-a/VIctory-NVIDIA-HWRT 61e389e0; original by
 //! dakisback2/LVInux-Nvidia-Linux ecc49d5b (GPL-3.0).
 
@@ -14,9 +19,12 @@ use std::ffi::c_void;
 use lvinux_gpu::hwrt::{
     XboxBatchedBuildDesc2, XboxBuildDesc, XboxBuildInputs, XboxPostbuildDesc, XboxPrebuildInfo,
 };
-use lvinux_gpu::object::{HRESULT, Object, S_OK};
+use lvinux_gpu::object::{HRESULT, Object};
 
 type This = *const Object;
+
+/// `E_NOTIMPL`: no hardware implementation of a CPU-side rehydrate export.
+const E_NOTIMPL: HRESULT = 0x8000_4001_u32 as i32;
 
 use crate::{HleExport, HleModule};
 
@@ -116,12 +124,26 @@ extern "system" fn rehydrate_cpu(
     _device: This,
     _desc: *const XboxBuildDesc,
 ) -> HRESULT {
-    S_OK
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!(
+            "XboxBvhBuilder::RehydrateRaytracingAccelerationStructureX: no hardware path for a \
+             single description; returning E_NOTIMPL for the title's fallback"
+        );
+    }
+    E_NOTIMPL
 }
 
 /// `XboxBvhBuilder::ValidateRehydrateAccelerationStructureBuildDesc(...)`.
 extern "system" fn validate_rehydrate(_this: *mut c_void, _desc: *const XboxBuildDesc) -> HRESULT {
-    S_OK
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!(
+            "XboxBvhBuilder::ValidateRehydrateAccelerationStructureBuildDesc: no hardware \
+             validation path; returning E_NOTIMPL for the title's fallback"
+        );
+    }
+    E_NOTIMPL
 }
 
 /// `XboxBvhBuilder::CpuValidateResultX(...)`.

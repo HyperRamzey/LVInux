@@ -238,10 +238,15 @@ pub unsafe fn apply(name: &str, base: usize, size: usize, list: &str) -> usize {
         let Ok(offset) = usize::from_str_radix(offset.trim_start_matches("0x"), 16) else {
             continue;
         };
-        if !image.eq_ignore_ascii_case(name) || offset + 16 > size || !seen.insert(offset) {
+        let Some(end) = offset.checked_add(16) else {
+            continue;
+        };
+        if !image.eq_ignore_ascii_case(name) || end > size || !seen.insert(offset) {
             continue;
         }
-        let at = base + offset;
+        let Some(at) = base.checked_add(offset) else {
+            continue;
+        };
         if room.is_none() {
             room = crate::console_insn::near(at).map(|place| (place, 0));
         }

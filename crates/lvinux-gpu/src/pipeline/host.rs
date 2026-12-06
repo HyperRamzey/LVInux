@@ -199,7 +199,7 @@ impl GraphicsState {
             && (self.depth_format == DXGI_FORMAT_UNKNOWN
                 || !self.depth.DepthEnable.as_bool() && !self.depth.StencilEnable.as_bool())
             && self.targets.NumRenderTargets > 0
-            && self.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
+            && screen_topology(self.topology)
     }
 
     /// Takes in one subobject of a stream: its type, then its data at +4
@@ -397,6 +397,15 @@ pub(crate) struct Input {
 /// The console's own primitive topology types.
 const RECTANGLES: i32 = 19;
 const QUADS: i32 = 32;
+
+/// Whether this topology covers the screen. The console's `RECTANGLES` and
+/// `QUADS` draw as host triangles (they get a triangle topology in the host
+/// description), so passes using them are screen passes too.
+fn screen_topology(topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE) -> bool {
+    topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
+        || topology.0 == RECTANGLES
+        || topology.0 == QUADS
+}
 
 /// Whether the title's root SRVs are bound as one-view tables of the
 /// buffer's host copy, whose reads past its end return zeros, rather than
@@ -851,8 +860,14 @@ impl HostPipeline {
                 Err(_) if super::library::naming_only() => return None,
                 Err(e) => {
                     let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
-                    super::refused::failed("mesh", shaders, &e, &dxils, driver_oom.as_deref_mut());
-                    return None;
+                    if super::refused::failed("mesh", shaders, &e, &dxils, driver_oom.as_deref_mut()) {
+                        return None;
+                    }
+                    // As compute and graphics do: under `LVINUX_SHADER_CAPS=1`,
+                    // one more attempt straight from the driver.
+                    super::refused::retry(shaders, &dxils, || {
+                        mesh_pipeline(&host.device, &root, ms, ps, g, depth_bounds, &name)
+                    })?
                 }
             };
             tracing::info!(?shaders, "host mesh pipeline");
@@ -1470,6 +1485,23 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use super::*;
+
+    /// The console's rectangle and quad topologies are drawn as host
+    /// triangles, so their passes over the screen are screen passes (10 s
+    /// budget and the screen queue), like triangle ones.
+    #[test]
+    fn screen_topologies_include_rectangles_and_quads() {
+        assert!(screen_topology(D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE));
+        assert!(screen_topology(D3D12_PRIMITIVE_TOPOLOGY_TYPE(RECTANGLES)));
+        assert!(screen_topology(D3D12_PRIMITIVE_TOPOLOGY_TYPE(QUADS)));
+        for other in [
+            D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT,
+            D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE,
+            D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH,
+        ] {
+            assert!(!screen_topology(other), "{other:?}");
+        }
+    }
 
     #[test]
     fn root_view_bias_is_specific_to_the_srv_and_its_title_slot() {

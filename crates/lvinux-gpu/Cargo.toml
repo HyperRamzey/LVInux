@@ -17,6 +17,7 @@ zlib-rs.workspace = true
 tracing.workspace = true
 anyhow.workspace = true
 tempfile.workspace = true
+lvinux-core.workspace = true
 lvinux-formats.workspace = true
 lvinux-pipeline.workspace = true
 lvinux-shader = { workspace = true, features = ["host"] }

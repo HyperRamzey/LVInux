@@ -15,7 +15,10 @@
 //! - [`REUSE`]: an instruction without an effect whose operands are those
 //!   of an earlier one that every path to it has run gives that one's
 //!   result (a descriptor handle made again in each block, an index clamped
-//!   again, a register read as a float again).
+//!   again, a register read as a float again). An `i1` conjunction is one
+//!   value however its terms are bracketed and ordered (`and` on `i1` is
+//!   associative, commutative and idempotent), so its leaves are flattened
+//!   and sorted and every spelling of one term set shares a key.
 //! - [`FACTS`]: in the blocks only one side of a branch leads to, the
 //!   branch's condition is that side's constant, and so is what the
 //!   condition was made of (both terms of an `and` that held, the opposite
@@ -141,6 +144,9 @@ pub(crate) struct Usage {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Key {
     Bin(u8, V, V),
+    /// An `i1` conjunction, flattened to its leaves sorted by SSA id: one
+    /// key for one term set, however the `and`s were bracketed.
+    And(Vec<V>),
     Cast(u8, Ty, V),
     Cmp(u8, V, V),
     Select(V, V, V),
@@ -1999,14 +2005,24 @@ impl Module {
                 // Integer sums, products and bit operations whichever way
                 // round; float ones as written (which NaN an operation of
                 // two NaNs gives is the hardware's choice by operand).
+                let bits = self.int_bits(inst.ty);
                 let commutes = matches!(op, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
-                    && self.int_bits(inst.ty).is_some();
+                    && bits.is_some();
                 let (a, b) = if commutes && b < a {
                     (*b, *a)
                 } else {
                     (*a, *b)
                 };
-                Key::Bin(*op as u8, a, b)
+                if *op == Bin::And && bits == Some(1) {
+                    // The lowering spells one lane condition once per
+                    // guarded instruction (`boolean()` caches per
+                    // `(at, Bool)`), so the same conjunction arrives many
+                    // times with its terms in another order and bracketing.
+                    // Flatten and sort them and every copy is one key.
+                    Key::And(self.and_leaves(a, b))
+                } else {
+                    Key::Bin(*op as u8, a, b)
+                }
             }
             Op::Cast(op, v) => Key::Cast(*op as u8, inst.ty, *v),
             Op::Cmp(p, a, b) => {
@@ -2020,6 +2036,29 @@ impl Module {
             Op::Load(p) => Key::Load(*p),
             _ => return None,
         })
+    }
+
+    /// The leaves of the `i1` conjunction `a & b`: every operand that is
+    /// itself an `and i1` is replaced by its own leaves, the result sorted
+    /// by SSA id and kept once. `and` on `i1` is associative, commutative
+    /// and idempotent, so the set is the value.
+    fn and_leaves(&self, a: V, b: V) -> Vec<V> {
+        let mut leaves = Vec::new();
+        let mut stack = vec![a, b];
+        while let Some(v) = stack.pop() {
+            if let V::Inst(i) = v
+                && self.int_bits(self.insts[i as usize].ty) == Some(1)
+                && let Op::Bin(Bin::And, x, y) = &self.insts[i as usize].op
+            {
+                stack.push(*x);
+                stack.push(*y);
+            } else {
+                leaves.push(v);
+            }
+        }
+        leaves.sort_unstable();
+        leaves.dedup();
+        leaves
     }
 
     /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`BARRIERS`]: one walk
@@ -2203,11 +2242,7 @@ impl Module {
                             && let Op::Select(c2, t2, f2) = self.insts[x as usize].op
                             && c1 != c2
                             && f2 == f
-                            && let Some(&both) = known.get(&Key::Bin(
-                                Bin::And as u8,
-                                c1.min(c2),
-                                c1.max(c2),
-                            ))
+                            && let Some(&both) = known.get(&Key::And(self.and_leaves(c1, c2)))
                         {
                             self.insts[i as usize].op = Op::Select(both, t2, f);
                             changed = true;
@@ -4484,6 +4519,129 @@ mod tests {
         assert_eq!(body(&m, then), 2);
         assert_eq!(body(&m, other), 2);
         assert_eq!(body(&m, join), 2);
+        m.write();
+    }
+
+    #[test]
+    fn a_conjunction_of_conjunctions_is_one_value() {
+        // The lowering spells one lane condition once per guarded instruction
+        // (`boolean()` caches per `(at, Bool)`), so a five-term `i1` guard
+        // arrives 144 times with its terms in another order and bracketing
+        // (the d9978 shader: 720 of 781 `and i1` are 144 copies of one
+        // chain). Every copy is the same value; REUSE should give them one
+        // conjunction, and the copies' instruction trees should leave.
+        fn ands_in(m: &Module, b: usize) -> usize {
+            m.blocks[b]
+                .body
+                .iter()
+                .filter(|&&i| matches!(m.insts[i as usize].op, Op::Bin(Bin::And, _, _)))
+                .count()
+        }
+        /// `v` under a truth assignment to `leaves`, indexed by position.
+        fn eval(m: &Module, leaves: &[V], v: V, bits: u32) -> bool {
+            if let Some(k) = leaves.iter().position(|&l| l == v) {
+                return ((bits >> k) & 1) != 0;
+            }
+            let V::Inst(i) = v else {
+                panic!("a conjunction leaf outside the list")
+            };
+            match &m.insts[i as usize].op {
+                Op::Bin(Bin::And, a, b) => eval(m, leaves, *a, bits) & eval(m, leaves, *b, bits),
+                other => panic!("not a conjunction: {other:?}"),
+            }
+        }
+
+        let Kit {
+            mut m,
+            b,
+            reads,
+            writes,
+            ..
+        } = kit();
+        let (i1t, i32t) = (m.int(1), m.int(32));
+        let fty = m.func_ty(i1t, vec![i32t, i32t]);
+        m.ptr(fty);
+        let input = m.function("dx.op.loadInput.i1", fty, Some(Attr::ReadNone), false);
+        let mut leaves = Vec::new();
+        for k in 0..5u32 {
+            let (x, y) = (m.i32(k), m.i32(100 + k));
+            leaves.push(m.call(b, input, vec![x, y]));
+        }
+        let (k7, k8, k9, k10) = (m.i32(7), m.i32(8), m.i32(9), m.i32(10));
+        let (x, y) = (
+            m.call(b, reads, vec![k7, k8]),
+            m.call(b, reads, vec![k9, k10]),
+        );
+        let mut roots = Vec::new();
+        for k in 0..144usize {
+            let mut order = leaves.clone();
+            order.rotate_left(k % 5);
+            if k % 2 == 1 {
+                order.reverse();
+            }
+            let root = match k % 3 {
+                // `((a & b) & (c & d)) & e`
+                0 => {
+                    let ab = m.bin(b, Bin::And, order[0], order[1]);
+                    let cd = m.bin(b, Bin::And, order[2], order[3]);
+                    let abcd = m.bin(b, Bin::And, ab, cd);
+                    m.bin(b, Bin::And, abcd, order[4])
+                }
+                // `a & (b & (c & (d & e)))`
+                1 => {
+                    let mut acc = order[4];
+                    for &v in order[..4].iter().rev() {
+                        acc = m.bin(b, Bin::And, v, acc);
+                    }
+                    acc
+                }
+                // `((((a & b) & c) & d) & e)`
+                _ => {
+                    let mut acc = order[0];
+                    for &v in &order[1..] {
+                        acc = m.bin(b, Bin::And, acc, v);
+                    }
+                    acc
+                }
+            };
+            roots.push(root);
+            let sel = m.select(b, root, x, y);
+            m.call(b, writes, vec![sel, x]);
+        }
+        let before = ands_in(&m, b);
+        let before_body = body(&m, b);
+        assert_eq!(before, 144 * 4, "144 copies of a five-term conjunction");
+        for bits in 0..32u32 {
+            for (k, &root) in roots.iter().enumerate() {
+                assert_eq!(
+                    eval(&m, &leaves, root, bits),
+                    bits == 0x1F,
+                    "copy {k} under {bits:#07b}"
+                );
+            }
+        }
+        m.terminate(b, Term::Ret);
+        m.optimise(REUSE | DEAD);
+        let after = ands_in(&m, b);
+        assert_eq!(after, 4, "every copy shares the four `and`s they spell");
+        assert_eq!(body(&m, b), 156, "5 leaves, 2 reads, 4 ands, 1 select, 144 stores");
+        let conds: Vec<V> = m.blocks[b]
+            .body
+            .iter()
+            .filter_map(|&i| match m.insts[i as usize].op {
+                Op::Select(c, _, _) => Some(c),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(conds.len(), 1, "the stores read one select");
+        for bits in 0..32u32 {
+            assert_eq!(
+                eval(&m, &leaves, conds[0], bits),
+                bits == 0x1F,
+                "the reuse under {bits:#07b}"
+            );
+        }
+        println!("conjunction copies: {before_body} instructions before, {} after; {before} ands before, {after} after", body(&m, b));
         m.write();
     }
 

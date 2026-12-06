@@ -117,20 +117,27 @@ pub fn decode(code: &[u8]) -> Option<(ConsoleOnly, usize)> {
             // clzero (0F 01 FC); add rax, 0x40 (48 83 C0 40); cmp rax, <reg> ([48|4C] 39 modrm); jb -12 (72 F4)
             // (not after an 0x67: that CLZERO is at EAX, and the jb goes back to the 0F, past the
             // prefix – it is stepped alone, the loop is taken from the next one)
+            // The compare must be `cmp rax, <register>`: ModRM mod 3 with r/m rax, against a
+            // register that is not rax. `cmp [rax], rdx` is another instruction, and
+            // `cmp rax, rax` never sets CF, so its `jb` is not taken (one pass, which plain
+            // Clzero leaves to the CPU with the flags and the add).
             if code.len() >= i + 12
                 && !code[..i].contains(&0x67)
                 && code[i + 3..i + 7] == [0x48, 0x83, 0xC0, 0x40]
                 && (code[i + 7] == 0x48 || code[i + 7] == 0x4C)
                 && code[i + 8] == 0x39
                 && code[i + 10..i + 12] == [0x72, 0xF4]
+                && code[i + 9] >> 6 == 3
+                && code[i + 9] & 7 == 0
             {
                 let rex_r = code[i + 7] == 0x4C;
                 let modrm = code[i + 9];
                 let reg_idx = ((modrm >> 3) & 7) | if rex_r { 8 } else { 0 };
-                Some((ConsoleOnly::ClzeroLoop { end_reg: reg_idx }, i + 12))
-            } else {
-                Some((ConsoleOnly::Clzero, i + 3))
+                if reg_idx != 0 {
+                    return Some((ConsoleOnly::ClzeroLoop { end_reg: reg_idx }, i + 12));
+                }
             }
+            Some((ConsoleOnly::Clzero, i + 3))
         }
         (0x01, Some(0xFD)) => Some((ConsoleOnly::Rdpru, i + 3)),
         (0x01, Some(0xFA)) => Some((ConsoleOnly::Monitorx, i + 3)),
@@ -175,6 +182,21 @@ mod tests {
         assert_eq!(insertq(0x1111, 0xDEAD_BEEF_0000_0000, 0, 0), 0xDEAD_BEEF_0000_0000);
         for (v, len, idx) in [(0x0123_4567_89AB_CDEFu64, 12u8, 20u8), (u64::MAX, 63, 1), (0x55, 3, 0)] {
             assert_eq!(extrq(insertq(0, v, len, idx), len, idx), extrq(v, len, 0));
+        }
+    }
+
+    /// A `clzero` is a loop only when its compare is `cmp rax, <other register>`: a memory
+    /// operand is another instruction, and `cmp rax, rax` leaves CF at 0, so `jb` is not
+    /// taken and the sequence is one pass (plain Clzero leaves add/cmp/jb to the CPU).
+    #[test]
+    fn a_clzero_loop_compares_rax_with_another_register() {
+        let bytes = |rex: u8, modrm: u8| [0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, rex, 0x39, modrm, 0x72, 0xF4];
+        // cmp rax, rdx; cmp rax, r8
+        assert_eq!(decode(&bytes(0x48, 0xD0)), Some((ConsoleOnly::ClzeroLoop { end_reg: 2 }, 12)));
+        assert_eq!(decode(&bytes(0x4C, 0xC0)), Some((ConsoleOnly::ClzeroLoop { end_reg: 8 }, 12)));
+        // cmp rax, rax; cmp [rax], rdx; cmp [rdx], rax
+        for modrm in [0xC0, 0x10, 0x02] {
+            assert_eq!(decode(&bytes(0x48, modrm)), Some((ConsoleOnly::Clzero, 3)), "{modrm:#04x}");
         }
     }
 

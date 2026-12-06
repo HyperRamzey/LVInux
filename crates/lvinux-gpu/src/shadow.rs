@@ -43,6 +43,13 @@ fn merge_mask(first_page: usize, last_page: usize) -> u64 {
     mask
 }
 
+/// The content-revision clock: every bump takes a value no earlier bump has had, so two
+/// readings of one copy's revision are comparable without a lock or a shared epoch.
+fn next_revision() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
@@ -120,6 +127,11 @@ pub(crate) struct Shadow {
     /// A number no other copy has had. Its address is no name for a copy:
     /// one let go and another made may share it.
     id: u64,
+    /// The content revision of the host copy: a process-wide stamp of the last write any
+    /// tracked path made to its bytes ([`Shadow::revision`]). One counter for the whole copy,
+    /// so a write anywhere moves the stamp every range of it reports: coarse on purpose, as
+    /// it can only make a caller rebuild more often.
+    revision: AtomicU64,
     /// With [`cards`], for a big title buffer: `buffer` is in the card's
     /// own memory, and this is the rest of the copy.
     card: Option<Card>,
@@ -1286,6 +1298,8 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, DirtyRanges)> {
         if let Some(ranges) = ranges
             && !ranges.is_empty()
         {
+            // The card's side is about to take these bytes: what it shows changes.
+            shadow.bump_revision();
             out.push((shadow, ranges));
         }
     }
@@ -5984,6 +5998,38 @@ impl Shadow {
         *self.width.get_or_init(|| unsafe { self.buffer.GetDesc() }.Width)
     }
 
+    /// Notes that the copy's bytes changed through a tracked path: a refresh that copied
+    /// title bytes in, a shader write merged or landed, a placed copy, a card send or merge.
+    /// Every site that writes this copy's bytes calls it; a site that does not makes
+    /// [`Shadow::revision`] lie stale.
+    fn bump_revision(&self) {
+        self.revision.store(next_revision(), Ordering::Release);
+    }
+
+    /// The revision of the host copy's bytes over `[address, address + len)`: `Some(stamp)`
+    /// when the range is the copy's and every path that writes its bytes bumps the stamp,
+    /// so a caller that recorded the stamp when it built from the copy (a BLAS, say) may
+    /// reuse the build only if a later asking returns the same stamp.
+    ///
+    /// `None` when the copy cannot speak for the range: it is empty, lies outside
+    /// `[start, start + len)`, the copy is in place — title memory itself, which the
+    /// title writes with no path of ours in between — or it is one buffer in card
+    /// memory the CPU maps ([`wc_bar`], a mapped window), which shaders write
+    /// directly, again with no path of ours. The stamp is one counter per copy
+    /// (coarse): a write anywhere in it moves the stamp every range reports, which can only
+    /// make the caller rebuild more often, never skip a build it needed.
+    #[allow(dead_code)] // the BLAS-skip cache (a later wave) is its caller
+    pub(crate) fn revision(&self, address: u64, len: u64) -> Option<u64> {
+        if len == 0 || self.place.is_some() || self.mapped {
+            return None;
+        }
+        let end = self.start.checked_add(self.len)?;
+        if address < self.start || address.checked_add(len)? > end {
+            return None;
+        }
+        Some(self.revision.load(Ordering::Acquire))
+    }
+
     fn new(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {
         let pages = (start + len).div_ceil(PAGE as u64) - start / PAGE as u64;
         LIVE[0].fetch_add(1, Ordering::Relaxed);
@@ -6020,6 +6066,7 @@ impl Shadow {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 NEXT.fetch_add(1, Ordering::Relaxed)
             },
+            revision: AtomicU64::new(next_revision()),
             card: None,
             window: false,
             changes_only: Default::default(),
@@ -6430,6 +6477,9 @@ impl Shadow {
                 Some(found) => found,
                 None => self.differing(from, to, before),
             };
+            // Shader writes are merged into the copy's bytes below; the stamp moves when
+            // they are in (after the loop), not before.
+            let any = !differing.is_empty();
             #[cfg(feature = "diagnostics")]
             let syncing = {
                 use crate::copystat::{C, add};
@@ -6465,6 +6515,10 @@ impl Shadow {
                     }
                     written += put;
                 }
+            }
+            if any {
+                // Shader writes were merged into the copy's bytes: the copy moved.
+                self.bump_revision();
             }
             // Our write shows as a title write at the copy's next refresh,
             // which copies those pages once more (some dozens of MB a
@@ -6537,6 +6591,8 @@ impl Shadow {
         let Some(first) = first_difference(now, held) else {
             return 0;
         };
+        // The card wrote the copy's bytes: what this relay accounts for changed them.
+        self.bump_revision();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::BackDiffer, 1);
         let last = last_difference(now, held).unwrap_or(first);
@@ -7015,6 +7071,9 @@ impl Shadow {
                 if let Some(was) = was {
                     crate::host::upcheck::note(self.id, at, &was, held);
                 }
+                if bytes != 0 {
+                    self.bump_revision();
+                }
                 return Ok(Some((runs, bytes)));
             }
             let runs = changed_runs(title, held);
@@ -7026,6 +7085,9 @@ impl Shadow {
                 unsafe { std::ptr::copy_nonoverlapping(title.as_ptr().add(r), self.data.add(at + r), m) };
                 held[r..r + m].copy_from_slice(&title[r..r + m]);
                 bytes += m as u64;
+            }
+            if bytes != 0 {
+                self.bump_revision();
             }
             Ok(Some((runs, bytes)))
         })
@@ -7696,6 +7758,8 @@ impl Shadow {
             ECHO[1].fetch_add(echo_diff, Ordering::Relaxed);
         }
         if !dirty_runs.is_empty() {
+            // The landing wrote title bytes that differ from what the copy held.
+            self.bump_revision();
             self.changed_runs(dirty_runs.iter().copied());
             self.card_changed_runs(dirty_runs.into_iter());
         }
@@ -7758,6 +7822,8 @@ impl Shadow {
                 at += n;
             }
         });
+        // Read before `all_runs` is consumed below.
+        let changed = whole || !all_runs.is_empty();
         if whole {
             self.changed(from - start, to - start);
             self.card_changed(from - start, to - start);
@@ -7777,6 +7843,10 @@ impl Shadow {
         if send_runs != 0 {
             SEND[3].fetch_add(send_runs, Ordering::Relaxed);
         }
+        if changed {
+            // The CPU side took title bytes (whole, or where they differ): its bytes changed.
+            self.bump_revision();
+        }
         to - from
     }
 
@@ -7795,6 +7865,9 @@ impl Shadow {
             });
         } else {
             crate::host::copy_mapped(at, from as *const u8, to - from, false);
+        }
+        if from < to {
+            self.bump_revision();
         }
         // After the bytes are in: a snapshot taken meanwhile is not current.
         self.changed(from - start, to - start);
@@ -7879,6 +7952,9 @@ impl Shadow {
             // SAFETY: the snapshot's allocation holds the copy's length.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), snapshot.as_mut_ptr().add(from), bytes.len()) };
         }
+        // The placed bytes went into the reference (and the CPU side, carded): the copy's
+        // content moved.
+        self.bump_revision();
         self.changed(from, to);
     }
 
@@ -8096,6 +8172,8 @@ impl Shadow {
             // card wrote, as before.
             old.copy_from_slice(gpu);
         }
+        // The card wrote bytes the CPU side did not hold: merged above, the copy moved.
+        self.bump_revision();
         // The card's side and its "before" take the result.
         self.card_changed(at, at + n);
         written
@@ -8159,6 +8237,10 @@ impl Shadow {
             // the card wrote, as before; `title` is scratch then.
             changed |= merge_piece(&gpu[a..b], &mut held[a..b], &mut title[a..b]);
         }
+        // The CPU side takes what the card wrote where the title's bytes are not
+        // mapped whether or not the title's own bytes move (`merge_piece` puts the
+        // card's byte back into it either way): the copy changed.
+        self.bump_revision();
         if !mapped || !changed {
             return 0;
         }
@@ -8208,6 +8290,10 @@ impl Shadow {
         let card = self.card.as_ref().unwrap();
         let mut dirty = card.dirty.lock().unwrap();
         let ranges = std::mem::take(&mut *dirty);
+        if !ranges.is_empty() {
+            // The card's side is about to take these bytes: what it shows changes.
+            self.bump_revision();
+        }
         let mut sent = card.sent.lock().unwrap();
         sent.forget(merged);
         sent.note(number, ranges.clone());
@@ -8216,7 +8302,12 @@ impl Shadow {
 
     /// What is to go up to the card, taken.
     pub(crate) fn take_dirty(&self) -> Vec<(usize, usize)> {
-        std::mem::take(&mut *self.card.as_ref().unwrap().dirty.lock().unwrap())
+        let ranges = std::mem::take(&mut *self.card.as_ref().unwrap().dirty.lock().unwrap());
+        if !ranges.is_empty() {
+            // As [`Shadow::send_up`]: the card's side is about to change.
+            self.bump_revision();
+        }
+        ranges
     }
 }
 
@@ -8283,6 +8374,9 @@ impl Shadow {
             }
             put += merged;
         }
+        // Card bytes were landed in the CPU side above (even where title memory is not
+        // mapped to tell how much reached it): the copy moved.
+        self.bump_revision();
         put
     }
 
@@ -8305,6 +8399,9 @@ impl Shadow {
         let Some(held) = self.before.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(Vec::as_mut_ptr) else {
             return 0;
         };
+        // What shaders wrote to the copy is being landed: its bytes changed at the write,
+        // and this is where the shadow accounts for them.
+        self.bump_revision();
         // SAFETY: inside the copy's mapping (checked above), which only the
         // card writes there, and inside the snapshot's allocation, which
         // holds the copy's length (`writing`): these offsets are in a range
@@ -11616,5 +11713,31 @@ mod overlapping_tests {
         for_each_overlapping(u64::MAX - 1, 4096, |_| seen += 1);
         assert_eq!(seen, 0);
         assert!(peek_overlapping(u64::MAX - 1, 4096).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod revision_tests {
+    use super::*;
+
+    /// The sequence a BLAS-skip cache uses: the stamp read where the copy is built stays put
+    /// while nothing tracked writes, and moves past it when a write path puts new bytes in.
+    #[test]
+    fn a_tracked_write_moves_the_revision_and_no_write_leaves_it() {
+        let title = [0u8; 4096];
+        let mut side = [0u8; 4096];
+        let start = title.as_ptr() as u64;
+        let shadow = Shadow::unbacked(start, side.as_mut_ptr(), 4096, false);
+        let built = shadow.revision(start, 4096).expect("a copy speaks for its own bytes");
+        // Nothing wrote: the build's stamp is still the copy's.
+        assert_eq!(shadow.revision(start, 4096), Some(built));
+        // A host-copy write through a tracked path, as a refresh landing title bytes.
+        shadow.copy(start as usize, start as usize + 64);
+        let after = shadow.revision(start, 4096).expect("still the copy's range");
+        assert!(after > built, "a write must move the revision: {after} <= {built}");
+        // What the copy cannot speak for: an empty range, or one not wholly inside it.
+        assert_eq!(shadow.revision(start, 0), None);
+        assert_eq!(shadow.revision(start - 1, 1), None);
+        assert_eq!(shadow.revision(start, 4097), None);
     }
 }

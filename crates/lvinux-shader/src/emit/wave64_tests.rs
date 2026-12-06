@@ -326,29 +326,62 @@ fn a_later_half_wave_exchange_preserves_an_earlier_unread_result() {
     };
     // This group contains one logical wave and the guest declares no LDS. Each
     // broadcast uses word zero; the reduction writes the two partial results
-    // to words zero and one. Take the arrays from the actual DXIL pointers.
-    let mut arrays = std::collections::HashMap::new();
+    // to words zero and one. Take the arrays and the GEP word indices from the
+    // actual DXIL: the stores and the loads that read them must name the same
+    // array and word, the three sites must not share storage, and the
+    // reduction's high dword must be the low dword's plus one.
+    let mut arrays: std::collections::HashMap<&str, (&str, &str)> = std::collections::HashMap::new();
     let mut writes = Vec::new();
     let mut reads = Vec::new();
     for line in text.lines().map(str::trim) {
         let Some((op, pointer)) = line.split_once("addrspace(3)* ") else { continue };
-        let pointer = pointer.split(',').next().unwrap();
+        let (pointer, rest) = pointer.split_once(',').unwrap_or((pointer, ""));
         if let Some((result, _)) = op.split_once(" = getelementptr ") {
-            arrays.insert(result, pointer);
+            // The GEP's last operand is its word index: `i32 %12` or `i32 0`.
+            let index = rest.rsplit(',').next().unwrap().trim();
+            let index = index.split_whitespace().last().unwrap_or(index);
+            arrays.insert(result, (pointer, index));
         } else if op.starts_with("store i32 %") {
             writes.push(arrays[pointer]);
         } else if op.contains(" = load i32, ") {
             reads.push(arrays[pointer]);
         }
     }
-    let [first, second, reduction] = writes[..] else { panic!("exchange stores: {writes:?}") };
+    let [(first, first_word), (second, second_word), (reduction, _stored)] = writes[..] else {
+        panic!("exchange stores: {writes:?}")
+    };
     let [a, b, lo, hi] = reads[..] else { panic!("exchange loads: {reads:?}") };
-    // Fault injection: issue all three sites' writes before reading any site.
-    let mut lds = std::collections::HashMap::new();
-    for (location, value) in [((first, 0), 5), ((second, 0), 40), ((reduction, 0), 31), ((reduction, 1), 63)] {
-        lds.insert(location, value);
-    }
-    assert_eq!([lds[&(a, 0)], lds[&(b, 0)], lds[&(lo, 0)], lds[&(hi, 1)]], [5, 40, 31, 63]);
+    // The later exchanges keep their own storage: reusing a slot would clobber
+    // an earlier result that no site has read yet.
+    assert_ne!(first, second, "two broadcasts share an exchange array");
+    assert_ne!(first, reduction, "the reduction reuses a broadcast's array");
+    assert_ne!(second, reduction, "the reduction reuses a broadcast's array");
+    // Each broadcast reads back the word it wrote.
+    assert_eq!(a, (first, first_word), "the first broadcast reads another word");
+    assert_eq!(b, (second, second_word), "the second broadcast reads another word");
+    // The reduction's two loads read words of one array, the high one the low
+    // one's plus one: reading the high dword from word zero must not pass.
+    assert_eq!(lo.0, reduction, "the reduction's low load reads another array");
+    assert_eq!(hi.0, reduction, "the reduction's high load reads another array");
+    let (lo_word, hi_word) = (lo.1, hi.1);
+    assert_ne!(lo_word, hi_word, "both reduction loads read the same word");
+    let adds: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter_map(|line| {
+            let (result, rest) = line.split_once(" = add ")?;
+            (result == hi_word).then_some(rest)
+        })
+        .collect();
+    let plus_one = adds.iter().any(|rest| {
+        let operands: Vec<&str> = rest.split_whitespace().collect();
+        let n = operands.len();
+        n >= 2 && operands[n - 2].trim_end_matches(',') == lo_word && operands[n - 1] == "1"
+    });
+    assert!(
+        plus_one,
+        "the high word {hi_word} is not the low word {lo_word} plus one: {adds:?}"
+    );
 }
 
 /// "Some lane is left" of a mask operation as a number: an upscaler's programs wait for

@@ -158,6 +158,26 @@ impl Made {
     }
 }
 
+/// A slot a texture write made stale: its host slot was made from record
+/// `key` at per-slot state `state` when the write was noted.
+///
+/// [`HostHeap::unmake_stale`] takes the slot's [`Made`] lock and leaves it
+/// alone unless both still match: every write of a title slot is made under
+/// that lock, and sets a new `key` (a make) or bumps `state` (a queue write),
+/// so a match means no write of it came after the note.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Stale {
+    slot: u32,
+    key: u64,
+    state: u32,
+}
+
+/// Whether `slot`, found stale as made from `key` at state `state`, is still
+/// that.
+fn still_stale(made_now: Option<u64>, key: u64, state_now: u32, state: u32) -> bool {
+    made_now == Some(key) && state_now == state
+}
+
 static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 pub(crate) struct HostHeap {
@@ -1389,6 +1409,24 @@ const COPIED_GRACE: u64 = 4;
 /// In [`HostHeap::tabled`]: a draw read the slot in that frame.
 const TABLED_READ: u32 = 1 << 31;
 
+/// The period of a table stamp's 31 bits: 0 is kept for "never", so frames
+/// count `1, 2, ..., 2^31 - 1, 1, ...`.
+const TABLED_PERIOD: u64 = (1 << 31) - 1;
+
+/// The stamp of frame `frame`: its frame number modulo [`TABLED_PERIOD`],
+/// plus one. (`(frame + 1) & !TABLED_READ` would be 0 at frame `2^31 - 1`,
+/// which reads as "never" — one frame every 2^31, ~414 days at 60 fps, in
+/// which a texture a draw read could be evicted from under it.)
+fn tabled_frame(frame: u64) -> u32 {
+    (frame % TABLED_PERIOD) as u32 + 1
+}
+
+/// How many frames back stamp `then` is from stamp `now`, in the stamps'
+/// 31 bits ([`tabled_frame`]); correct across the wrap.
+fn tabled_age(now: u32, then: u32) -> u32 {
+    now.wrapping_sub(then) & !TABLED_READ
+}
+
 /// Whether a slot's table stamp ([`HostHeap::tabled`]: the frame a draw's
 /// table last showed it, plus one, in 31 bits; 0 never) is later than frame
 /// `cutoff`, seen from frame `frame`. A stamp without [`TABLED_READ`] counts
@@ -1401,12 +1439,11 @@ pub(crate) fn seen_since(stamp: u32, cutoff: u64, frame: u64) -> bool {
     if stamp == 0 {
         return false;
     }
-    let mask = !TABLED_READ;
-    let now = (frame as u32).wrapping_add(1) & mask;
-    let cut = (cutoff as u32).wrapping_add(1) & mask;
+    let now = tabled_frame(frame);
+    let cut = tabled_frame(cutoff);
     // Ages back from now, in the stamps' 31 bits.
-    let age = now.wrapping_sub(stamp) & mask;
-    let limit = now.wrapping_sub(cut) & mask;
+    let age = tabled_age(now, stamp);
+    let limit = tabled_age(now, cut);
     age < limit
 }
 
@@ -2229,6 +2266,17 @@ pub(crate) enum Told {
     Held(u64),
 }
 
+/// Whether the pass serves slots never uploaded before the slots uploaded
+/// whole that wait for another look (`LVINUX_FRESH_SLOTS=1`; off by
+/// default). The fork's order, "fresh slots before `again` rechecks": one
+/// RX 6900 XT run read 515 uploads a frame and 6,881 slots null in the
+/// queue with the old order, 838 and 33 with this one. Read those counters
+/// (the frame line's "textures picked by index: ... uploaded" and its
+/// queue line's "waiting for their memory"), not fps.
+fn fresh_slots() -> bool {
+    crate::asked_for!("LVINUX_FRESH_SLOTS")
+}
+
 /// The slots due, taken from the queue ([`TextureQueue::collect_due_and_census`]):
 /// `(slot, write, checked_pos_or_NO_CHECKED)` of those looked at before,
 /// `(slot, write)` of the others, and the side table of [`Checked`] records.
@@ -2268,6 +2316,18 @@ impl Due {
         max: usize,
         mut hot_slot: impl FnMut(u32) -> bool,
     ) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
+        self.ordered_as(max, &mut hot_slot, fresh_slots())
+    }
+
+    /// [`Due::ordered_with`] in the order `fresh_first` names: slots never
+    /// uploaded before the ones uploaded whole that wait for a recheck;
+    /// `false` is the order the pass has always served.
+    fn ordered_as(
+        self,
+        max: usize,
+        mut hot_slot: impl FnMut(u32) -> bool,
+        fresh_first: bool,
+    ) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
         if max == 0 {
             return (Vec::new(), Vec::new());
         }
@@ -2306,57 +2366,84 @@ impl Due {
             known.resize(order.len(), None);
         }
 
-        let need = max - order.len();
-        if need > 0 && !again.is_empty() {
-            // By the number of the write, counted over the run.
-            if again.len() > need {
-                again.select_nth_unstable_by_key(need, |e| std::cmp::Reverse(e.1));
-                again.truncate(need);
-            }
-            again.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
-            for &(index, write, checked_pos) in &again {
-                order.push((index, write));
-                known.push((checked_pos != NO_CHECKED).then(|| checked[checked_pos as usize]));
-            }
-        }
-
-        let need = max - order.len();
-        if need > 0 && !fresh.is_empty() {
-            if fresh.len() > need {
-                // Only select the `top_n` newest and `bot_n` oldest entries
-                // instead of sorting the entire fresh backlog.
-                let top_n = need.div_ceil(2);
-                let bot_n = need / 2;
-                fresh.select_nth_unstable_by_key(top_n, |e| std::cmp::Reverse(e.1));
-                let (top, rest) = fresh.split_at_mut(top_n);
-                top.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
-                if bot_n > 0 {
-                    rest.select_nth_unstable_by_key(bot_n, |e| e.1);
-                    let bot = &mut rest[..bot_n];
-                    bot.sort_unstable_by_key(|e| e.1);
-                    for i in 0..bot_n {
-                        order.push(top[i]);
-                        order.push(bot[i]);
-                    }
-                }
-                if top_n > bot_n {
-                    order.push(top[bot_n]);
-                }
-            } else {
-                fresh.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
-                let (mut new, mut old) = (0, fresh.len());
-                while new < old && order.len() < max {
-                    order.push(fresh[new]);
-                    new += 1;
-                    if new < old && order.len() < max {
-                        old -= 1;
-                        order.push(fresh[old]);
-                    }
-                }
-            }
+        // Fresh slots before `again` rechecks (`LVINUX_FRESH_SLOTS=1`): a
+        // slot never uploaded is taken first, instead of spending the pass
+        // on a slot uploaded whole that waits for another look.
+        if fresh_first {
+            Self::serve_fresh(&mut fresh, &mut order, max);
+            known.resize(order.len(), None);
+            Self::serve_again(&mut again, &checked, &mut order, &mut known, max);
+        } else {
+            Self::serve_again(&mut again, &checked, &mut order, &mut known, max);
+            Self::serve_fresh(&mut fresh, &mut order, max);
         }
         known.resize(order.len(), None);
         (order, known)
+    }
+
+    /// Serves up to the budget left from `again` (uploaded whole, waiting
+    /// for a recheck), by the number of the write, counted over the run.
+    fn serve_again(
+        again: &mut Vec<(u32, u64, u32)>,
+        checked: &[Checked],
+        order: &mut Vec<(u32, u64)>,
+        known: &mut Vec<Option<Checked>>,
+        max: usize,
+    ) {
+        let need = max - order.len();
+        if need == 0 || again.is_empty() {
+            return;
+        }
+        if again.len() > need {
+            again.select_nth_unstable_by_key(need, |e| std::cmp::Reverse(e.1));
+            again.truncate(need);
+        }
+        again.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
+        for &(index, write, checked_pos) in again.iter() {
+            order.push((index, write));
+            known.push((checked_pos != NO_CHECKED).then(|| checked[checked_pos as usize]));
+        }
+    }
+
+    /// Serves up to the budget left from `fresh` (never uploaded), the
+    /// newest and the oldest writes interleaved.
+    fn serve_fresh(fresh: &mut [(u32, u64)], order: &mut Vec<(u32, u64)>, max: usize) {
+        let need = max - order.len();
+        if need == 0 || fresh.is_empty() {
+            return;
+        }
+        if fresh.len() > need {
+            // Only select the `top_n` newest and `bot_n` oldest entries
+            // instead of sorting the entire fresh backlog.
+            let top_n = need.div_ceil(2);
+            let bot_n = need / 2;
+            fresh.select_nth_unstable_by_key(top_n, |e| std::cmp::Reverse(e.1));
+            let (top, rest) = fresh.split_at_mut(top_n);
+            top.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
+            if bot_n > 0 {
+                rest.select_nth_unstable_by_key(bot_n, |e| e.1);
+                let bot = &mut rest[..bot_n];
+                bot.sort_unstable_by_key(|e| e.1);
+                for i in 0..bot_n {
+                    order.push(top[i]);
+                    order.push(bot[i]);
+                }
+            }
+            if top_n > bot_n {
+                order.push(top[bot_n]);
+            }
+        } else {
+            fresh.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
+            let (mut new, mut old) = (0, fresh.len());
+            while new < old && order.len() < max {
+                order.push(fresh[new]);
+                new += 1;
+                if new < old && order.len() < max {
+                    old -= 1;
+                    order.push(fresh[old]);
+                }
+            }
+        }
     }
 }
 
@@ -2758,7 +2845,11 @@ impl<'a> QueueFlusher<'a> {
         self.host.mirror_tabled_batched(index, handle, &mut self.batch)
     }
 
-    /// [`HostHeap::mirror_for_pass`], batched as [`QueueFlusher::mirror`].
+    /// [`QueueFlusher::mirror`] as the heap's buffer-view pass asks it. With
+    /// `LVINUX_HEAP_LOOK_QUIET=1` what it finds does not put the slot back in
+    /// the written set, which would have the next pass look at it again for
+    /// nothing (a title write leaves a buffer slot for later, and the pass's
+    /// own look makes it).
     pub(crate) fn mirror_for_pass(&mut self, index: u32, handle: u64) -> Option<View> {
         if !crate::asked_for!("LVINUX_HEAP_LOOK_QUIET") {
             return self.mirror(index, handle, true);
@@ -4867,16 +4958,31 @@ impl HostHeap {
         self.keep(index, kept);
     }
 
-    /// The slots [`HostHeap::note_buffer`] found stale for slot `index`, with
-    /// what they were made from then, become null. None of their locks is
-    /// held here; one made from another record meanwhile is left as it is.
-    fn unmake_stale(&self, index: u32, stale: Vec<(u32, u64)>) {
-        for (slot, key) in stale {
-            if slot == index || key == 0 {
+    /// The slots [`HostHeap::note_buffer`] found stale for slot `index` come
+    /// out of the queue of textures and become null. None of their locks is
+    /// held here; one written again since the note (another make, another
+    /// queue write: [`still_stale`]) is left as it is, as is slot `index`
+    /// itself for the unmaking (its caller has just written it) and one
+    /// never made (key 0).
+    fn unmake_stale(&self, index: u32, stale: Vec<Stale>) {
+        use std::sync::atomic::Ordering::Acquire;
+        for stale in stale {
+            let slot = stale.slot;
+            let _made = self.made.lock(slot);
+            let state = self.slot_state.get(slot as usize).map_or(0, |a| a.load(Acquire));
+            if !still_stale(self.made.get(slot), stale.key, state, stale.state) {
                 continue;
             }
-            let _made = self.made.lock(slot);
-            if self.made.get(slot) == Some(key) {
+            if self.slot_state_keeps(slot) {
+                self.bump_slot_state(slot, false);
+            }
+            // Only the ones the queue may hold.
+            if self.queued(slot) == Some(false) {
+                not_taken(super::queue_site::STALE);
+            } else {
+                self.queue(super::queue_site::STALE).remove(slot);
+            }
+            if slot != index && stale.key != 0 {
                 self.unmake(slot);
             }
         }
@@ -4902,7 +5008,7 @@ impl HostHeap {
         let Some(stamp) = self.tabled.get(index as usize) else {
             return;
         };
-        let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
+        let now = tabled_frame(frame);
         let old = stamp.load(Relaxed);
         if !read {
             if old & !TABLED_READ != now {
@@ -4956,8 +5062,8 @@ impl HostHeap {
     /// to be queued as any other).
     fn tabled_lately(&self, index: u32, frame: u64) -> bool {
         let stamp = self.tabled_stamp(index) & !TABLED_READ;
-        let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
-        tabled_out() && stamp != 0 && u64::from(now.wrapping_sub(stamp)) <= TABLED_FRAMES
+        let now = tabled_frame(frame);
+        tabled_out() && stamp != 0 && u64::from(tabled_age(now, stamp)) <= TABLED_FRAMES
     }
 
     /// What `tabled` holds for title slot `index`; 0: never a table's.
@@ -5021,10 +5127,10 @@ impl HostHeap {
             batch.flush(self);
         }
         let stamp = if tabled_out() { self.tabled_stamp(index) } else { 0 };
-        let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
+        let now = tabled_frame(frame);
         // A table's slot lately: the draw that reads it uploads its
         // texture, so its write waits for that draw.
-        let lately = stamp != 0 && u64::from(now.wrapping_sub(stamp & !TABLED_READ)) <= TABLED_FRAMES;
+        let lately = stamp != 0 && u64::from(tabled_age(now, stamp & !TABLED_READ)) <= TABLED_FRAMES;
         // Made now by a draw of this frame that read it through a table:
         // up to date.
         let read_now = seen && stamp == now | TABLED_READ;
@@ -5111,22 +5217,6 @@ impl HostHeap {
         }
     }
 
-    /// [`HostHeap::mirror`] for a draw, asked by the heap's buffer-view
-    /// pass. With `LVINUX_HEAP_LOOK_QUIET=1` what it finds does not put the
-    /// slot back in the written set, which would have the next pass look at
-    /// it again for nothing (a title write leaves a buffer slot for later,
-    /// and the pass's own look makes it).
-    #[allow(dead_code)]
-    pub(crate) fn mirror_for_pass(&self, index: u32, handle: u64) -> Option<View> {
-        if !crate::asked_for!("LVINUX_HEAP_LOOK_QUIET") {
-            return self.mirror(index, handle, true);
-        }
-        FOR_PASS.set(true);
-        let view = self.mirror(index, handle, true);
-        FOR_PASS.set(false);
-        view
-    }
-
     /// The title slots whose buffer view was written, or went, since the
     /// last call.
     pub(crate) fn buffer_changes(&self) -> Vec<u32> {
@@ -5139,11 +5229,11 @@ impl HostHeap {
     /// `seen`: the slot was not written now, a draw or a pass made its
     /// host slot from what it held.
     /// Returns the title slots whose placed texture view the write made
-    /// stale ([`Spans`]), each with the record its host slot is made from:
-    /// out of the queue of textures already, their host slots are the
-    /// caller's to make null when it has let go of its own slot's lock
-    /// ([`HostHeap::unmake_stale`]).
-    fn note_buffer(&self, index: u32, view: Option<&View>, seen: bool) -> Vec<(u32, u64)> {
+    /// stale ([`Spans`]), each with the record its host slot is made from
+    /// and its per-slot state then ([`Stale`]): out of the queue of textures
+    /// already, their host slots are the caller's to make null when it has
+    /// let go of its own slot's lock ([`HostHeap::unmake_stale`]).
+    fn note_buffer(&self, index: u32, view: Option<&View>, seen: bool) -> Vec<Stale> {
         self.note_buffer_inner(index, view, seen, None)
     }
 
@@ -5153,7 +5243,7 @@ impl HostHeap {
         view: Option<&View>,
         seen: bool,
         batch: Option<&mut QueueBatch>,
-    ) -> Vec<(u32, u64)> {
+    ) -> Vec<Stale> {
         self.note_buffer_at(index, view, seen, crate::frame::current(), batch)
     }
 
@@ -5164,7 +5254,7 @@ impl HostHeap {
         seen: bool,
         frame: u64,
         mut batch: Option<&mut QueueBatch>,
-    ) -> Vec<(u32, u64)> {
+    ) -> Vec<Stale> {
         if self.sampler {
             return Vec::new();
         }
@@ -5232,7 +5322,16 @@ impl HostHeap {
                     placed.shows(index, first, held);
                     // (Under the lock of `placed`: a later write of one of
                     // them comes by here before it makes the slot.)
-                    stale.into_iter().map(|slot| (slot, self.made.get(slot).unwrap_or(0))).collect()
+                    stale
+                        .into_iter()
+                        .map(|slot| {
+                            let state = self
+                                .slot_state
+                                .get(slot as usize)
+                                .map_or(0, |a| a.load(std::sync::atomic::Ordering::Relaxed));
+                            Stale { slot, key: self.made.get(slot).unwrap_or(0), state }
+                        })
+                        .collect()
                 }
                 None => {
                     placed.forget(index);
@@ -5242,28 +5341,13 @@ impl HostHeap {
             }
         };
         if !stale.is_empty() {
-            // Flush any buffered writes from this batch before checking marks
-            // and removing stale slots, so an earlier write in the same batch
-            // cannot resurrect a stale slot after this removal.
+            // Flush any buffered writes from this batch before the caller
+            // takes stale slots out of the queue, so an earlier write in the
+            // same batch cannot resurrect one after that removal.
             if let Some(batch) = batch {
                 batch.flush(self);
             }
             STALE[0].fetch_add(stale.len() as u64, std::sync::atomic::Ordering::Relaxed);
-            for &(slot, _) in &stale {
-                if self.slot_state_keeps(slot) {
-                    self.bump_slot_state(slot, false);
-                }
-            }
-            // Only the ones the queue may hold.
-            let queued: Vec<u32> = stale.iter().map(|&(slot, _)| slot).filter(|&slot| self.queued(slot) != Some(false)).collect();
-            if queued.is_empty() {
-                not_taken(super::queue_site::STALE);
-            } else {
-                let mut textures = self.queue(super::queue_site::STALE);
-                for slot in queued {
-                    textures.remove(slot);
-                }
-            }
         }
         let (stride, kind) = view.map_or((None, 0), view_stride_and_kind);
         self.write_stride(index, stride.unwrap_or(0) | kind);
@@ -5545,7 +5629,14 @@ impl HostHeap {
                 made.listed
             };
             if let Some(made) = views.made.get(&words) {
-                return Some(emit(made, views));
+                // (The record still names the object it named: `forget` bumps
+                // its generation when the title releases it, and the cached
+                // descriptor would otherwise be handed to the draw as it is.)
+                if super::view_at(words[1], words[2]).is_some() {
+                    return Some(emit(made, views));
+                }
+                views.made.remove(&words);
+                return None;
             }
             let view = super::view_at(words[1], words[2])?;
             let at = 2 * views.made.len() as u32;
@@ -5779,17 +5870,7 @@ impl HostHeap {
     /// nothing: reads give zeros, writes are dropped.
     pub(crate) fn null_raw_uav_at(&self, index: u32) {
         let Some(host) = host() else { return };
-        let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_TYPELESS,
-            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                Buffer: D3D12_BUFFER_UAV {
-                    NumElements: 1,
-                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
-                    ..Default::default()
-                },
-            },
-        };
+        let desc = null_buffer_uav_desc();
         // SAFETY: a slot of our heap; a null resource is allowed with a desc.
         unsafe {
             host.device.CreateUnorderedAccessView(
@@ -5995,8 +6076,8 @@ impl HostHeap {
             return false;
         }
         let stamp = self.tabled_stamp(index) & !TABLED_READ;
-        let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
-        stamp != 0 && now.wrapping_sub(stamp) & !TABLED_READ <= COPIED_FRAMES
+        let now = tabled_frame(frame);
+        stamp != 0 && tabled_age(now, stamp) <= COPIED_FRAMES
     }
 
     /// New records the title copied into slots `slots` in `frame` wait for
@@ -6057,7 +6138,7 @@ impl HostHeap {
         let Some(stamp) = self.tabled.get(index as usize) else {
             return;
         };
-        let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
+        let now = tabled_frame(frame);
         if read {
             stamp.store(now | TABLED_READ, Relaxed);
         } else if stamp.load(Relaxed) & !TABLED_READ != now {
@@ -8006,6 +8087,26 @@ pub(crate) fn placed_texture(view: &View) -> Option<View> {
     Some(View::Shader(texture as usize, desc[..10].try_into().ok()))
 }
 
+/// A null raw buffer UAV: one element, so that every numerical parameter is
+/// one a real buffer of ours could have. `ViewDimension: BUFFER` with
+/// `NumElements: 0` is not: `CreateUnorderedAccessView` validates the
+/// description even with a null resource, and a zero-element buffer view
+/// removes the host device with `DXGI_ERROR_INVALID_CALL` (the same reason
+/// [`HostHeap`]'s `buffer_view_ok` refuses `count == 0`).
+fn null_buffer_uav_desc() -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_UAV {
+                NumElements: 1,
+                Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                ..Default::default()
+            },
+        },
+    }
+}
+
 /// A null view of the kind `view` is, for a slot whose view the host
 /// cannot make: unordered access (to a buffer or a 2D texture) or a shader
 /// view. Writes to it are dropped, reads give zeros.
@@ -8040,15 +8141,7 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         }
         _ => return null_view(at),
     };
-    let desc = if buffer {
-        D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_UINT,
-            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-            ..Default::default()
-        }
-    } else {
-        null_uav_desc(dimension)
-    };
+    let desc = if buffer { null_buffer_uav_desc() } else { null_uav_desc(dimension) };
     // SAFETY: a slot of our heap; a null resource is allowed with a desc.
     unsafe {
         host.device.CreateUnorderedAccessView(
@@ -9960,7 +10053,8 @@ void main() {
         assert_eq!(heap.refresh_remapped(&history, 53), 0);
         assert_eq!(slots(53), [1]);
         // A wider texture written at the same address: slot 1 is stale.
-        assert_eq!(heap.note_buffer(2, Some(&view(at, 128)), false), [(1, 0)]);
+        let stale = heap.note_buffer(2, Some(&view(at, 128)), false);
+        assert_eq!(stale.iter().map(|s| (s.slot, s.key)).collect::<Vec<_>>(), [(1, 0)]);
         assert_eq!(slots(u64::MAX), [2]);
     }
 
@@ -9982,7 +10076,8 @@ void main() {
         assert!(heap.note_buffer(1, Some(&view(at, 64)), false).is_empty());
         assert!(marked(1) && !marked(2));
         // Slot 1 made stale by slot 2: out of `by_slot`, still in `first`.
-        assert_eq!(heap.note_buffer(2, Some(&view(at, 128)), false), [(1, 0)]);
+        let stale = heap.note_buffer(2, Some(&view(at, 128)), false);
+        assert_eq!(stale.iter().map(|s| (s.slot, s.key)).collect::<Vec<_>>(), [(1, 0)]);
         assert!(marked(1) && marked(2));
         assert!(heap.placed.lock().unwrap().first.contains_key(&1));
         // Written with no view: forgotten, under the lock, and unmarked.
@@ -10830,13 +10925,44 @@ void main() {
 
         let mut due = Due::default();
         let _ = q.collect_due_and_census_with(10, &mut due, |_| false);
-        let (order, known) = due.ordered_with(3, |slot| slot == 11 || slot == 12);
+        let (order, known) = due.ordered_as(3, |slot| slot == 11 || slot == 12, false);
         let slots: Vec<u32> = order.iter().map(|&(s, _)| s).collect();
         // Hot missing/un-uploaded (12 newest, then 11) come before checked recheck (10).
         assert_eq!(slots, vec![12, 11, 10]);
         assert_eq!(known[0], None);
         assert_eq!(known[1], None);
         assert_eq!(known[2], Some((0x1000, 4096, 0xdead_beef, 1, 1)));
+    }
+
+    /// `LVINUX_FRESH_SLOTS=1`: a slot never uploaded is served before a
+    /// slot uploaded whole that waits for a recheck; off, the recheck is
+    /// served first (the pass's old order). With a budget of one, the old
+    /// order spends the pass on the same rechecked slot while the fresh
+    /// slot waits; the new one uploads the fresh slot.
+    #[test]
+    fn fresh_slots_are_served_before_again_rechecks_when_asked() {
+        let due = || {
+            let mut due = Due::default();
+            due.again.push((10, 2, NO_CHECKED));
+            due.fresh.push((11, 2));
+            due
+        };
+        let old = due().ordered_as(1, |_| false, false);
+        assert_eq!(old.0, vec![(10, 2)], "off: the recheck is served first");
+        assert_eq!(old.1, vec![None]);
+        let new = due().ordered_as(1, |_| false, true);
+        assert_eq!(new.0, vec![(11, 2)], "on: the fresh slot is served first");
+        assert_eq!(new.1, vec![None]);
+        // With room for two, the old order serves both rechecks and leaves
+        // the fresh slot for later; the new one uploads it, then rechecks.
+        let mut more = due();
+        more.again.push((10, 3, NO_CHECKED));
+        let old = more.ordered_as(2, |_| false, false);
+        assert_eq!(old.0, vec![(10, 3), (10, 2)]);
+        let mut more = due();
+        more.again.push((10, 3, NO_CHECKED));
+        let new = more.ordered_as(2, |_| false, true);
+        assert_eq!(new.0, vec![(11, 2), (10, 3)]);
     }
 
     #[test]
@@ -12193,7 +12319,7 @@ mod audit_regressions {
                 drop(h.made.lock(0));
                 if stale {
                     let victims = h.note_buffer(2, Some(&view(128)), false);
-                    assert!(victims.iter().any(|&(slot, _)| slot == 0));
+                    assert!(victims.iter().any(|s| s.slot == 0));
                     h.unmake_stale(2, victims);
                 } else {
                     h.texture_slot_tabled(0, true);
@@ -12305,9 +12431,55 @@ mod view_limit_tests {
             assert!(bad.is_empty(), "unexpected D3D12 heap validation errors: {bad:?}");
         }
     }
+
+    /// The null buffer UAV has every numerical parameter a real buffer of
+    /// ours could have: `R32_TYPELESS`, one raw element. Its predecessor
+    /// named a typed `R32_UINT` with `NumElements: 0`, which
+    /// `CreateUnorderedAccessView` may reject (and a device that removes
+    /// itself takes the title with it; upstream issue #912).
+    #[test]
+    fn a_null_buffer_uav_is_raw_with_one_element() {
+        let desc = null_buffer_uav_desc();
+        assert_eq!(desc.Format, DXGI_FORMAT_R32_TYPELESS);
+        assert_eq!(desc.ViewDimension, D3D12_UAV_DIMENSION_BUFFER);
+        // SAFETY: the desc names a buffer view, the union member read.
+        let buffer = unsafe { desc.Anonymous.Buffer };
+        assert_eq!(buffer.FirstElement, 0);
+        assert_eq!(buffer.NumElements, 1);
+        assert_eq!(buffer.StructureByteStride, 0);
+        assert_eq!(buffer.CounterOffsetInBytes, 0);
+        assert_eq!(buffer.Flags.0, D3D12_BUFFER_UAV_FLAG_RAW.0);
+    }
+
+    /// A stale slot one write of which came after its note is left alone:
+    /// both a make (a new key) and a queue write (a state bump) count, also
+    /// when the make left the key 0 (a view that waits for its draw).
+    #[test]
+    fn a_slot_written_after_its_note_is_not_taken_for_stale() {
+        assert!(still_stale(Some(7), 7, 4, 4));
+        assert!(!still_stale(Some(8), 7, 4, 4), "made afresh");
+        assert!(!still_stale(Some(7), 7, 6, 4), "queued afresh");
+        assert!(!still_stale(Some(0), 0, 6, 4), "a waiting view, written afresh");
+        assert!(still_stale(Some(0), 0, 4, 4), "untouched, never made");
+    }
+
+    /// Frame `2^31 - 1` has a stamp, not 0 ("never"): its slot stays exempt
+    /// from eviction that frame, and ages count across the wrap.
+    #[test]
+    fn the_wrapping_frame_keeps_a_table_stamp() {
+        let period = (1u64 << 31) - 1;
+        assert_eq!(tabled_frame(0), 1);
+        assert_eq!(tabled_frame(period - 1), period as u32);
+        assert_eq!(tabled_frame(period), 1);
+        assert_eq!(tabled_frame(period + 1), 2);
+        assert_eq!(tabled_age(1, period as u32), 2, "two frames across the wrap");
+        assert_eq!(tabled_age(period as u32, period as u32 - 1), 1);
+        // What the stamps were written as before: frame 2^31 - 1 stored 0.
+        assert_eq!((period as u32).wrapping_add(1) & !TABLED_READ, 0);
+    }
 }
 
 thread_local! {
-    /// Whether this thread is in [`HostHeap::mirror_for_pass`].
+    /// Whether this thread is in [`QueueFlusher::mirror_for_pass`].
     static FOR_PASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }

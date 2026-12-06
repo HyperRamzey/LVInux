@@ -49,6 +49,14 @@ fn gain() -> f32 {
 
 const E_POINTER: HRESULT = 0x8000_4003_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
+/// Disconnecting while streams are active is refused; the console reports its
+/// own DSP error here, whose value is not known, so this generic failure is
+/// used. A title that ignores it keeps a valid session (see [`XDspDisconnect`]).
+const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
+
+/// The rate the console's DSP runs at; used only to bound an impulse response
+/// against the `ir_seconds` the title declared at connect.
+const DSP_RATE: usize = 48_000;
 
 const CONVOLUTION: u32 = 1;
 /// Option bits that need a stereo stream, and one convolution refuses.
@@ -57,7 +65,28 @@ const NOT_FOR_CONVOLUTION: u32 = 4;
 
 pub struct Dsp {
     max_streams: u32,
+    /// What the title declared at connect; `ir_floats` is checked against both.
+    base_length: u32,
+    ir_seconds: u32,
     active: Mutex<u32>,
+    /// Status blocks owned by the session, not by their streams: a title may
+    /// poll a status after `XDspDeactivate` until `XDspDisconnect`.
+    statuses: Mutex<Vec<*mut Status>>,
+}
+
+impl Dsp {
+    /// The most impulse-response floats a stream may name. The response lives
+    /// in the memory block the title passed at connect (four bytes per float
+    /// at least), and a declared `ir_seconds` at [`DSP_RATE`] needs 2048
+    /// floats per 1024 samples plus one block in the hardware's layout.
+    fn ir_limit(&self) -> usize {
+        let by_base = self.base_length as usize / size_of::<f32>();
+        if self.ir_seconds == 0 {
+            return by_base;
+        }
+        let blocks = (self.ir_seconds as usize * DSP_RATE).div_ceil(1024) + 1;
+        by_base.min(blocks * 2048)
+    }
 }
 
 /// What activation describes.
@@ -103,7 +132,8 @@ pub struct Stream {
     /// state is never raced, and each output buffer finishes before
     /// `status.completed` publishes it.
     submit: Mutex<SubmitState>,
-    status: Box<Status>,
+    /// Borrows a status block owned by the session; valid until disconnect.
+    status: *const Status,
 }
 
 /// One block of work.
@@ -143,7 +173,10 @@ pub extern "system" fn XDspConnectWithMaximumStreamLimit(
     );
     let dsp = Box::new(Dsp {
         max_streams,
+        base_length,
+        ir_seconds,
         active: Mutex::new(0),
+        statuses: Mutex::new(Vec::new()),
     });
     // SAFETY: checked non-null.
     unsafe { out.write(Box::into_raw(dsp)) };
@@ -154,9 +187,22 @@ pub extern "system" fn XDspDisconnect(dsp: *mut Dsp) -> HRESULT {
     if dsp.is_null() {
         return E_INVALIDARG;
     }
-    // SAFETY: made by `XDspConnectWithMaximumStreamLimit`; disconnected
-    // once, after its streams.
-    drop(unsafe { Box::from_raw(dsp) });
+    // SAFETY: a connection from `XDspConnectWithMaximumStreamLimit`.
+    let session = unsafe { &*dsp };
+    if *session.active.lock().unwrap_or_else(|e| e.into_inner()) != 0 {
+        // Streams still name this session and its status blocks; freeing it
+        // would leave them dangling. Deactivate the streams first.
+        return E_FAIL;
+    }
+    // SAFETY: no stream is active, so nothing can reach the session or its
+    // status blocks; disconnected once.
+    unsafe {
+        let session = Box::from_raw(dsp);
+        let statuses = session.statuses.lock().unwrap_or_else(|e| e.into_inner());
+        for status in statuses.iter() {
+            drop(Box::from_raw(*status));
+        }
+    }
     S_OK
 }
 
@@ -189,8 +235,21 @@ pub extern "system" fn XDspActivate(
     if !valid(desc) {
         return E_INVALIDARG;
     }
+    // SAFETY: a connection from `XDspConnectWithMaximumStreamLimit`.
+    let session = unsafe { &*dsp };
     let (kind, options, frames, channels) = (desc.kind, desc.options, desc.frames, desc.channels);
     let (ir, ir_floats) = (desc.ir, desc.ir_floats);
+    // The count is the title's word; bound it by the memory block and the
+    // response length the title itself declared at connect before forming a
+    // slice from it.
+    if kind == CONVOLUTION && !ir.is_null() && ir_floats as usize > session.ir_limit() {
+        tracing::warn!(
+            ir_floats,
+            limit = session.ir_limit(),
+            "audio DSP impulse response exceeds the connected memory block"
+        );
+        return E_INVALIDARG;
+    }
     let convolver = if convolve_on() && kind == CONVOLUTION && channels == 1 && frames == 0x400 && !ir.is_null() {
         // SAFETY: the title's description says the impulse response holds this many floats.
         convolve::Convolver::new(unsafe { std::slice::from_raw_parts(ir, ir_floats as usize) })
@@ -206,33 +265,36 @@ pub extern "system" fn XDspActivate(
         computed = convolver.is_some(),
         "audio DSP stream activated"
     );
-    {
-        // SAFETY: a connection from `XDspConnectWithMaximumStreamLimit`.
-        let dsp = unsafe { &*dsp };
-        let mut active = dsp.active.lock().unwrap_or_else(|e| e.into_inner());
-        if *active >= dsp.max_streams {
+    let block = {
+        let mut active = session.active.lock().unwrap_or_else(|e| e.into_inner());
+        if *active >= session.max_streams {
             return E_OUTOFMEMORY;
         }
         *active += 1;
-    }
+        // The session owns the block: it outlives the stream and is freed in
+        // `XDspDisconnect`, so a title polling it after `XDspDeactivate` reads
+        // live memory rather than a freed `Box`.
+        let block = Box::into_raw(Box::new(Status {
+            submitted: AtomicU32::new(0),
+            completed: AtomicU32::new(0),
+            reserved: AtomicU32::new(0),
+            result: AtomicI32::new(S_OK),
+        }));
+        session.statuses.lock().unwrap_or_else(|e| e.into_inner()).push(block);
+        block
+    };
     let new = Box::new(Stream {
         dsp,
         frames: desc.frames,
         channels: desc.channels,
         submit: Mutex::new(SubmitState { last: 0, convolver }),
-        status: Box::new(Status {
-            submitted: AtomicU32::new(0),
-            completed: AtomicU32::new(0),
-            reserved: AtomicU32::new(0),
-            result: AtomicI32::new(S_OK),
-        }),
+        status: block,
     });
     let raw = Box::into_raw(new);
     // SAFETY: checked non-null; `raw` stays heap-allocated until
-    // `XDspDeactivate`, and `status` is derived from `raw` after releasing
-    // `Box` ownership so concurrent reads never alias a unique borrow.
+    // `XDspDeactivate`, and the status block belongs to the session.
     unsafe {
-        status.write(std::ptr::from_ref(&*(*raw).status));
+        status.write(block);
         stream.write(raw);
     }
     S_OK
@@ -244,9 +306,11 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     }
     // SAFETY: made by `XDspActivate`; deactivated once.
     let stream = unsafe { Box::from_raw(stream) };
-    // SAFETY: the connection outlives its streams.
+    // SAFETY: the connection outlives its streams; `XDspDisconnect` refuses
+    // to free it while any stream is active.
     let dsp = unsafe { &*stream.dsp };
-    *dsp.active.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+    let mut active = dsp.active.lock().unwrap_or_else(|e| e.into_inner());
+    *active = active.saturating_sub(1);
     S_OK
 }
 
@@ -280,23 +344,36 @@ pub extern "system" fn XDspSubmitCommand(
     let mut submit = stream.submit.lock().unwrap_or_else(|e| e.into_inner());
     let next = submit.last.wrapping_add(1);
     submit.last = next;
-    stream.status.submitted.store(next, Ordering::Release);
+    // SAFETY: the session owns the block for at least the stream's lifetime.
+    unsafe { (*stream.status).submitted.store(next, Ordering::Release) };
     let samples = (stream.frames * stream.channels) as usize;
     if !command.output.is_null() && !command.input.is_null() && let Some(convolver) = submit.convolver.as_mut() {
-        // SAFETY: the title's input and output buffers each hold one block of the stream.
-        let (input, output) = unsafe {
-            (std::slice::from_raw_parts(command.input, samples), std::slice::from_raw_parts_mut(command.output, samples))
-        };
-        convolver.process(input, output, gain());
+        // SAFETY: the title's output buffer holds one block of the stream.
+        let output = unsafe { std::slice::from_raw_parts_mut(command.output, samples) };
+        if std::ptr::eq(command.input, command.output.cast_const()) {
+            // The same block is input and output. `process` reads all of its
+            // input before writing, so copying it preserves today's result;
+            // it also keeps a shared and a mutable slice from aliasing one
+            // allocation, which `&[f32]`/`&mut [f32]` must never do.
+            let input = output.to_vec();
+            convolver.process(&input, output, gain());
+        } else {
+            // SAFETY: a distinct title buffer, also one block of the stream.
+            let input = unsafe { std::slice::from_raw_parts(command.input, samples) };
+            convolver.process(input, output, gain());
+        }
         ramp(output, stream.frames, stream.channels, command.gains);
     } else if !command.output.is_null() {
         // SAFETY: the title's output buffer holds one block of the stream.
         unsafe { std::ptr::write_bytes(command.output, 0, samples) };
     }
-    stream.status.result.store(S_OK, Ordering::Relaxed);
-    // Release-pairs with title threads polling `completed` so the output
-    // block and `result` are visible before `next` is observed.
-    stream.status.completed.store(next, Ordering::Release);
+    // SAFETY: as above: the block is the session's, alive until disconnect.
+    unsafe {
+        (*stream.status).result.store(S_OK, Ordering::Relaxed);
+        // Release-pairs with title threads polling `completed` so the output
+        // block and `result` are visible before `next` is observed.
+        (*stream.status).completed.store(next, Ordering::Release);
+    }
     drop(submit);
     if !ticket.is_null() {
         // SAFETY: optional out parameter.
@@ -430,6 +507,73 @@ mod tests {
             let want = earlier * 0.5 * gain() * (1.0 - n as f32 / 0x400 as f32);
             // The FFT leaves noise of about 1e-4 across the block boundary.
             assert!((output[n] - want).abs() < 1e-3, "sample {n}: {} vs {want}", output[n]);
+        }
+        assert_eq!(XDspDeactivate(stream), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn an_impulse_response_larger_than_the_connected_block_is_refused() {
+        let mut base = vec![0u8; 0x10_0000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(XDspConnectWithMaximumStreamLimit(base.as_mut_ptr().cast(), 0x10_0000, 24, 4, 1, &mut dsp), S_OK);
+        // The connect block holds 0x10_0000 bytes, so at most 0x40000 floats
+        // can live in it; one more must be rejected before it is read.
+        let ir = vec![0f32; 0x800];
+        let desc = StreamDesc {
+            kind: CONVOLUTION,
+            options: 0,
+            frames: 0x400,
+            channels: 1,
+            ir_floats: 0x10_0001,
+            ir: ir.as_ptr(),
+        };
+        let (mut status, mut stream) = (std::ptr::null(), std::ptr::null_mut());
+        assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut stream), E_INVALIDARG);
+        let in_block = StreamDesc { ir_floats: 0x800, ..desc };
+        assert_eq!(XDspActivate(dsp, &in_block, &mut status, &mut stream), S_OK);
+        assert_eq!(XDspDeactivate(stream), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn a_session_with_an_active_stream_cannot_be_disconnected() {
+        let mut base = vec![0u8; 0x10_0000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(XDspConnectWithMaximumStreamLimit(base.as_mut_ptr().cast(), 0x10_0000, 24, 4, 1, &mut dsp), S_OK);
+        let desc = StreamDesc { kind: 2, options: 0, frames: 0x200, channels: 1, ir_floats: 0, ir: std::ptr::null() };
+        let (mut status, mut stream) = (std::ptr::null(), std::ptr::null_mut());
+        assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut stream), S_OK);
+        // Freeing the session here would leave the stream's `dsp` and status
+        // dangling; the disconnect is refused and the session stays usable.
+        assert_eq!(XDspDisconnect(dsp), E_FAIL);
+        let command = Command { gains: [1.0, 1.0], input: std::ptr::null(), output: std::ptr::null_mut(), reserved: 0 };
+        let mut ticket = 0;
+        assert_eq!(XDspSubmitCommand(stream, &command, &mut ticket), S_OK);
+        assert_eq!(XDspDeactivate(stream), S_OK);
+        // The status block is session-owned, so it is still live now.
+        // SAFETY: freed only by the disconnect below.
+        assert_eq!(unsafe { (*status).completed.load(Ordering::Acquire) }, ticket);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn an_in_place_submit_convolves_the_block() {
+        let mut base = vec![0u8; 0x10_0000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(XDspConnectWithMaximumStreamLimit(base.as_mut_ptr().cast(), 0x10_0000, 24, 4, 1, &mut dsp), S_OK);
+        let ir = convolve::layout(&[0.0, 0.0, 0.5]);
+        let desc = StreamDesc { kind: CONVOLUTION, options: 0, frames: 0x400, channels: 1, ir_floats: ir.len() as u32, ir: ir.as_ptr() };
+        let (mut status, mut stream) = (std::ptr::null(), std::ptr::null_mut());
+        assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut stream), S_OK);
+        let original: Vec<f32> = (0..0x400).map(|i| (i % 7) as f32 / 7.0).collect();
+        let mut block = original.clone();
+        let command = Command { gains: [1.0, 1.0], input: block.as_ptr(), output: block.as_mut_ptr(), reserved: 0 };
+        let mut ticket = 0;
+        assert_eq!(XDspSubmitCommand(stream, &command, &mut ticket), S_OK);
+        for n in 2..0x400 {
+            let want = original[n - 2] * 0.5 * gain();
+            assert!((block[n] - want).abs() < 1e-4, "sample {n}: {} vs {want}", block[n]);
         }
         assert_eq!(XDspDeactivate(stream), S_OK);
         assert_eq!(XDspDisconnect(dsp), S_OK);

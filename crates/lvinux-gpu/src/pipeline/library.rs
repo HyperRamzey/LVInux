@@ -265,6 +265,18 @@ impl Blob {
         }
     }
 
+    /// The file read into memory, never mapped: a pending save this run
+    /// cannot replace (another process holds the writer lock) must not be
+    /// held mapped, because a mapped file cannot be renamed over on every
+    /// Windows version and the mapping would keep reading the old bytes.
+    fn read_held(path: &Path) -> std::io::Result<Option<Blob>> {
+        match std::fs::read(path) {
+            Ok(bytes) => Ok(Some(if bytes.is_empty() { Blob::None } else { Blob::Held(bytes) })),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     fn bytes(&self) -> &[u8] {
         match self {
             Blob::None => &[],
@@ -514,6 +526,9 @@ struct Library {
     cache: Option<PathBuf>,
     /// Only a mapped scoped file can be replaced by this run's saves.
     mapped_scoped: bool,
+    /// The host rejected the blob [`open`] was given: this run must not save
+    /// over a cache a later driver may still read (see [`savable`]).
+    refused: bool,
     /// Pipelines stored since the last save.
     added: AtomicU64,
     /// Stores share it and a save takes it alone: the size the library
@@ -634,7 +649,10 @@ fn read_scoped(dir: &Path) -> std::io::Result<Option<Blob>> {
     let next = dir.join(NEXT_FILE);
     if next.try_exists()? {
         let Some(_writer) = writer(dir, std::time::Duration::ZERO) else {
-            return match Blob::read(&next)? {
+            // Another process holds the writer lock: this run's saves cannot
+            // replace NEXT, so it is read rather than mapped (see
+            // `Blob::read_held`).
+            return match Blob::read_held(&next)? {
                 Some(blob) => Ok(Some(blob)),
                 None => Blob::read(&path),
             };
@@ -689,7 +707,7 @@ fn library() -> Option<&'static Library> {
                 load_cache(root, scoped)
             });
             let library = open(&pipeline_device, blob).map(|mut library| {
-                library.cache = cache;
+                library.cache = savable(library.refused, cache);
                 if library.warm {
                     LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
                 }
@@ -739,6 +757,7 @@ fn make(device: &ID3D12Device1, bytes: &[u8]) -> windows::core::Result<ID3D12Pip
 /// The library in `blob`, or an empty one if the host rejects the blob (an
 /// adapter or driver change, damage).
 fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
+    let mut refused = false;
     if !blob.bytes().is_empty() {
         match make(device, blob.bytes()) {
             Ok(library) => {
@@ -750,12 +769,16 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
                     _blob: blob,
                     cache: None,
                     mapped_scoped: false,
+                    refused: false,
                     added: AtomicU64::new(0),
                     saving: RwLock::new(()),
                     warm: true,
                 });
             }
-            Err(e) => tracing::info!(error = %e, "host pipeline library rejected; starting an empty one"),
+            Err(e) => {
+                refused = true;
+                tracing::info!(error = %e, "host pipeline library rejected; starting an empty one");
+            }
         }
     } else {
         tracing::info!("no host pipeline library yet; starting an empty one");
@@ -769,10 +792,19 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
         _blob: Blob::None,
         cache: None,
         mapped_scoped: false,
+        refused,
         added: AtomicU64::new(0),
         saving: RwLock::new(()),
         warm: false,
     })
+}
+
+/// The cache a run may save to: only when the host did not reject the blob
+/// it opened. A save writes the whole library again, so saving over a
+/// rejected one would replace a cache a later driver may still read with
+/// this run's near-empty library.
+fn savable(refused: bool, cache: Option<PathBuf>) -> Option<PathBuf> {
+    if refused { None } else { cache }
 }
 
 /// This run's library: not open yet (0), new or refused (1), made from one
@@ -1128,10 +1160,25 @@ pub(crate) fn save_while_busy() {
 /// Stores `pso` as `name`; the caller holds `library.saving` for reading.
 fn store(library: &Library, name: &HSTRING, pso: &ID3D12PipelineState) {
     let _call = call("store", &name.to_string());
-    // SAFETY: a live pipeline; a name already stored (a description that
-    // differs) is refused, which leaves the library as it was.
-    if unsafe { library.library.StorePipeline(PCWSTR(name.as_ptr()), pso) }.is_ok() {
-        library.added.fetch_add(1, Ordering::Relaxed);
+    // SAFETY: a live pipeline. A name already stored (a description that
+    // differs) is refused with E_INVALIDARG, which leaves the library as it
+    // was; any other failure (a full library, out of memory) means caching
+    // has stopped for the rest of the run and is reported once.
+    match unsafe { library.library.StorePipeline(PCWSTR(name.as_ptr()), pso) } {
+        Ok(()) => {
+            library.added.fetch_add(1, Ordering::Relaxed);
+        }
+        Err(e) if e.code() == windows::Win32::Foundation::E_INVALIDARG => {}
+        Err(e) => {
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if !WARNED.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    error = %e,
+                    name = %name.to_string(),
+                    "host pipeline library refused a pipeline that is not a duplicate name; caching may have stopped"
+                );
+            }
+        }
     }
 }
 
@@ -1166,6 +1213,13 @@ fn store_waiting(library: &Library) {
     }
 }
 
+/// Whether [`save_library`]'s answer is a written library: a positive
+/// serialised size. `Ok(0)` means there was nothing to write (compacted,
+/// nothing added, or the writer lock was held); an error is a failed write.
+fn wrote_library(saved: &std::io::Result<usize>) -> bool {
+    matches!(saved, Ok(bytes) if *bytes > 0)
+}
+
 /// Saves the adapter's library and shared scheduling lists when they change,
 /// at most once per save interval unless `now` is set.
 ///
@@ -1176,10 +1230,14 @@ fn store_waiting(library: &Library) {
 /// those pages pushed the title's own out, and its threads stalled on page
 /// faults. The save at exit (`now`) is unchanged, so nothing made is lost
 /// unless the process ends without one.
-pub(crate) fn save(now: bool) {
+///
+/// Returns whether the library's file itself was written: `false` when there
+/// is no cache folder, the write would be a no-op ([`save_library`]'s
+/// `Ok(0)`), or it failed.
+pub(crate) fn save(now: bool) -> bool {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     const SAVE_EVERY_PRESSURED: std::time::Duration = std::time::Duration::from_secs(600);
-    let Some(dir) = DIR.get() else { return };
+    let Some(dir) = DIR.get() else { return false };
     // Keep periodic and shutdown saves in order through publication.
     let mut last = if now {
         LAST.lock().unwrap_or_else(|e| e.into_inner())
@@ -1187,7 +1245,7 @@ pub(crate) fn save(now: bool) {
         match LAST.try_lock() {
             Ok(last) => last,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return,
+            Err(std::sync::TryLockError::WouldBlock) => return false,
         }
     };
     let every = if crate::residency::pressured() {
@@ -1199,7 +1257,7 @@ pub(crate) fn save(now: bool) {
     if !now && (last.is_some_and(|t| t.elapsed() < every)
         || quiet > 0 && crate::host::now_ms() < LOADED_AT.load(Ordering::Relaxed) + quiet)
     {
-        return;
+        return false;
     }
     *last = Some(std::time::Instant::now());
     let library = library();
@@ -1210,6 +1268,7 @@ pub(crate) fn save(now: bool) {
     if let Some(library) = library {
         store_waiting(library);
     }
+    let wrote = wrote_library(&saved);
     let bytes = match saved {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -1217,8 +1276,8 @@ pub(crate) fn save(now: bool) {
             0
         }
     };
-    if !USED_CHANGED.swap(false, Ordering::Relaxed) && bytes == 0 {
-        return;
+    if !USED_CHANGED.swap(false, Ordering::Relaxed) && !wrote {
+        return wrote;
     }
     // Both lists describe title pipelines and stay shared across adapters.
     let used: Vec<String> = used().iter().flatten().cloned().collect();
@@ -1242,6 +1301,7 @@ pub(crate) fn save(now: bool) {
             tracing::warn!(%error, "shared pipeline lists not saved");
         }
     }
+    wrote
 }
 
 fn save_library(library: &Library, now: bool) -> std::io::Result<usize> {
@@ -1712,6 +1772,31 @@ mod tests {
         assert_eq!(zeroed(100).as_deref(), Some(&[0u8; 100][..]));
     }
 
+    /// A blob the host rejected is never saved over: the save writes the
+    /// whole library again, and would replace a cache a later driver may
+    /// still read with this run's empty one.
+    #[test]
+    fn a_rejected_blob_is_never_saved_over() {
+        let cache = Some(PathBuf::from("adapter"));
+        assert_eq!(savable(false, cache.clone()), cache);
+        assert_eq!(savable(true, cache), None);
+    }
+
+    /// A pending NEXT another process owns is read into memory, not mapped:
+    /// a mapped file cannot be renamed over on every Windows version, and
+    /// the mapping would keep reading the old bytes.
+    #[test]
+    fn a_next_blob_that_cannot_be_replaced_is_read_not_mapped() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(NEXT_FILE), b"pending").unwrap();
+        let held = writer(dir.path(), std::time::Duration::ZERO).expect("the writer lock");
+        let blob = read_scoped(dir.path()).unwrap().expect("the pending library");
+        assert!(matches!(blob, Blob::Held(_)), "read, not mapped");
+        assert_eq!(blob.bytes(), b"pending");
+        assert_eq!(std::fs::read(dir.path().join(NEXT_FILE)).unwrap(), b"pending", "not renamed");
+        drop(held);
+    }
+
     /// Names spread over the shards by their first hex digits; a name that
     /// is not hex, and one shard, go to the library.
     #[test]
@@ -1906,6 +1991,7 @@ mod tests {
         // SAFETY: a plain query on a live library.
         assert!(unsafe { library.library.GetSerializedSize() } > 0);
         assert!(matches!(library._blob, Blob::None));
+        assert!(library.refused, "a rejected blob is not saved over");
     }
 
     #[test]
@@ -1991,6 +2077,15 @@ mod tests {
         assert!(blob.bytes().is_empty());
         assert_eq!(save_to, Some(scoped));
         assert!(found);
+    }
+
+    /// Only a positive serialised size is a saved library: `Ok(0)` (compacted,
+    /// nothing added, or the writer lock held) and an error are not.
+    #[test]
+    fn only_a_positive_serialised_size_is_a_saved_library() {
+        assert!(!wrote_library(&Ok(0)));
+        assert!(wrote_library(&Ok(1)));
+        assert!(!wrote_library(&Err(std::io::Error::other("disk full"))));
     }
 
     #[test]

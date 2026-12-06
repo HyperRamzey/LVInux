@@ -310,7 +310,7 @@ fn operands(inst: &Instruction, name: &str, fields: &Fields) -> String {
                     .chain([addr])
                     .chain(data.iter().map(|o| o.to_string()))
                     .chain(saddr.map(|o| match o {
-                        Operand::Scalar { code: NULL, .. } => "off".into(),
+                        Operand::Scalar { code: NULL | 0x7F, .. } => "off".into(),
                         o => o.to_string(),
                     })),
             );

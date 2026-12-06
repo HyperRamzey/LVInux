@@ -86,6 +86,12 @@ use crate::shadow::Shadow;
 const COPIES: u32 = (1 << 12) - 1;
 /// A directory page.
 const PAGE: u64 = 1 << 16;
+/// The most a directory entry's byte offset can name: shaders read the
+/// entry's second dword as a signed 32-bit number
+/// (`emit::lower::memory_entry`), so an offset from 2 GiB up would reach
+/// before the copy. A copy longer than this is windowed: its pages from here
+/// on read zeros and fault.
+const OFFSET_MOST: u64 = 1 << 31;
 /// An arena's bytes.
 const ARENA: u64 = 64 << 20;
 /// What is compared at a time.
@@ -197,6 +203,9 @@ struct Memory {
     packed: HashMap<u64, Packed>,
     /// Their addresses in the order they came, and where the sweep is.
     packed_order: Vec<u64>,
+    /// The addresses listed in `packed_order`: one entry each, however often
+    /// a structure at an address is replaced.
+    packed_listed: std::collections::HashSet<u64>,
     packed_sweep: usize,
     /// Places of pages that are free: the copy, the address in the arena.
     free: Vec<(usize, usize)>,
@@ -305,7 +314,7 @@ struct Taken(std::sync::MutexGuard<'static, Option<Memory>>, std::time::Instant)
 
 fn take() -> Taken {
     let asked = std::time::Instant::now();
-    let guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    let guard = lock_memory();
     WAITED.fetch_add(asked.elapsed().as_nanos() as u64, Relaxed);
     Taken(guard, std::time::Instant::now())
 }
@@ -371,7 +380,6 @@ mod timing {
 
 /// [`MEMORY`], locked; the wait counted in [`timing::WAIT`] when it was not
 /// free at once.
-#[allow(dead_code)]
 fn lock_memory() -> std::sync::MutexGuard<'static, Option<Memory>> {
     match MEMORY.try_lock() {
         Ok(guard) => guard,
@@ -420,6 +428,7 @@ impl Memory {
             windows: 0,
             packed: HashMap::new(),
             packed_order: Vec::new(),
+            packed_listed: std::collections::HashSet::new(),
             packed_sweep: 0,
             free: Vec::new(),
             open: Default::default(),
@@ -517,6 +526,10 @@ impl Memory {
                 let (first, len) = shadow.span();
                 let mut at = first.next_multiple_of(PAGE);
                 while at + PAGE <= first + len && at / PAGE < u64::from(MEMORY_PAGES) - 1 {
+                    if at - first >= OFFSET_MOST {
+                        over_offset(len);
+                        break;
+                    }
                     let entry = self.entry(at / PAGE);
                     // SAFETY: an entry of the directory.
                     if unsafe { entry.read() } == 0 {
@@ -525,9 +538,14 @@ impl Memory {
                     at += PAGE;
                 }
             }
+            let offset = start - shadow.span().0;
+            if offset >= OFFSET_MOST {
+                over_offset(shadow.span().1);
+                return false;
+            }
             // SAFETY: as above.
             if unsafe { self.entry(page).read() } == 0 {
-                close(self.entry(page), n, start - shadow.span().0);
+                close(self.entry(page), n, offset);
             }
             return true;
         }
@@ -631,6 +649,10 @@ impl Memory {
         self.free.push((held.copy, held.at));
         // SAFETY: an entry of the directory, under the mutex.
         unsafe { self.entry(page).write_volatile(0) };
+        // The directory is owned memory ([`Memory::new`]): every write of it
+        // is told, and `retire_faults` reaches here too ([`Memory::gone`]
+        // used to compensate for it alone).
+        crate::watch::owner_wrote(self.entry(page) as usize, 8);
     }
 
     /// The packed structure at `address` is gone: the pages it alone had are
@@ -642,7 +664,6 @@ impl Memory {
             held.owners = held.owners.saturating_sub(1);
             if held.owners == 0 && held.theirs {
                 self.release(page);
-                crate::watch::owner_wrote(self.entry(page) as usize, 8);
             }
         }
         self.stats.gone += 1;
@@ -718,6 +739,7 @@ impl Memory {
             self.packed_sweep = (self.packed_sweep + 1) % self.packed_order.len();
             let address = self.packed_order[self.packed_sweep];
             if !self.packed.contains_key(&address) {
+                self.packed_listed.remove(&address);
                 self.packed_order.swap_remove(self.packed_sweep);
                 if self.packed_order.is_empty() {
                     break;
@@ -746,6 +768,10 @@ impl Memory {
             "title memory by address: the structure builder may store in a title buffer"
         );
         for page in first.div_ceil(PAGE)..(first + len) / PAGE {
+            if page * PAGE - first >= OFFSET_MOST {
+                over_offset(len);
+                break;
+            }
             if self.copy_of(page) == Some(n) {
                 fill(self.entry(page), n, page * PAGE - first);
             }
@@ -873,7 +899,14 @@ impl Memory {
         let last = (address + len - 1) / PAGE;
         if !self.packed.contains_key(&address) {
             self.packed.insert(address, Packed { frame: self.frame, len, header });
-            self.packed_order.push(address);
+            // `replaced` took the structure out of `packed` but left its
+            // address listed ([`Memory::look_again`] is what drops a listed
+            // address): a structure replaced in place must not be listed
+            // again, or `packed_order` grows without bound while the title
+            // streams.
+            if self.packed_listed.insert(address) {
+                self.packed_order.push(address);
+            }
             for page in page..=last {
                 let new = self.copy_of(page).is_none();
                 if new && !self.place(page) {
@@ -1194,8 +1227,22 @@ fn close(entry: *mut u32, n: usize, offset: u64) {
     fill(entry, n | MEMORY_READ_ONLY as usize, offset);
 }
 
+/// A copy's offset no longer fits the directory entry's second dword (a
+/// shader reads it as a signed 32-bit number): [`Memory::map`] windows the
+/// copy at [`OFFSET_MOST`] and its pages from there on read zeros.
+fn over_offset(len: u64) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::warn!(
+            len,
+            "title memory by address: a buffer's copy passes 2 GiB; pages past it read zeros"
+        );
+    });
+}
+
 /// The offset first: a shader that sees the number sees it too.
 fn fill(entry: *mut u32, n: usize, offset: u64) {
+    debug_assert!(offset < OFFSET_MOST, "a directory offset a shader reads as negative");
     // SAFETY: an entry of the directory, under the mutex.
     unsafe {
         entry.add(1).write_volatile(offset as u32);

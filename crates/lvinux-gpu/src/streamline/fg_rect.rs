@@ -322,7 +322,7 @@ impl Bars {
                     self.hysteresis.feed(seen);
                 }
                 self.band = self.hysteresis.active();
-                self.copy(host, list, display[1], camera.depth_inverted(), depth, motion);
+                self.copy(host, list, display[1], depth, motion);
             }
         }
         if self.clear && self.band.is_some() {
@@ -373,7 +373,6 @@ impl Bars {
         host: &crate::host::Host,
         list: &ID3D12GraphicsCommandList,
         display: u32,
-        _inverted: bool,
         depth: (&ID3D12Resource, u32),
         motion: (&ID3D12Resource, u32),
     ) {
@@ -560,7 +559,6 @@ impl Bars {
             }
             _ => once!(warn, format = dd.Format.0, "FSR 3 frame generation: the depth rows outside the rectangle are not cleared (no depth view possible)"),
         }
-        let _ = display;
     }
 }
 

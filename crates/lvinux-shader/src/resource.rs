@@ -79,13 +79,9 @@ pub enum Source {
     /// Dwords `first..` of what the scalar load at `load` reads (see
     /// [`Resources::scalar`] for its address).
     Loaded { load: Site, first: u8 },
-    /// A buffer descriptor built around an address: `bits` OR-ed into
-    /// dword 1 (stride, swizzle), dwords 2 and 3 as given.
-    Built {
-        address: Address,
-        bits: u32,
-        words: [u32; 2],
-    },
+    /// A buffer descriptor built around an address, with dwords 2 and 3 as
+    /// given.
+    Built { address: Address, words: [u32; 2] },
     /// Fixed in the code (an immediate sampler, say).
     Constant(Vec<u32>),
     /// Chosen by control flow: one source per predecessor of `block`, in
@@ -1352,11 +1348,11 @@ impl<'a> Tracer<'a> {
             return Ok(source);
         }
         if let [lo, hi, Term::Const(w2), Term::Const(w3)] = *words {
-            let (mut hi, mut bits) = (hi, 0);
+            let mut hi = hi;
             while let Term::Value(v) = hi
-                && let Some((x, more)) = self.set_bits(v)
+                && let Some(x) = self.set_bits(v)
             {
-                (hi, bits) = (x, bits | more);
+                hi = x;
             }
             let address = self.address(
                 lo,
@@ -1370,7 +1366,6 @@ impl<'a> Tracer<'a> {
             )?;
             return Ok(Source::Built {
                 address,
-                bits,
                 words: [w2, w3],
             });
         }
@@ -1622,12 +1617,13 @@ impl<'a> Tracer<'a> {
         Some((inst.read(Reg::Scc)?, set, clear))
     }
 
-    /// `v` as some other dword with constant bits set.
-    fn set_bits(&self, v: Value) -> Option<(Term, u32)> {
-        if let Some((_, [x, Term::Const(bits)] | [Term::Const(bits), x])) =
+    /// `v` as the dword it was built from by setting constant bits, with the
+    /// set bits dropped.
+    fn set_bits(&self, v: Value) -> Option<Term> {
+        if let Some((_, [x, Term::Const(_)] | [Term::Const(_), x])) =
             self.sop2(v, &["s_or_b32"])
         {
-            return Some((x, bits));
+            return Some(x);
         }
         let inst = self.def(v)?;
         let Fields::Sop {
@@ -1639,8 +1635,8 @@ impl<'a> Tracer<'a> {
             return None;
         };
         match (inst.name(), self.term(inst, src.first()?)?) {
-            ("s_bitset1_b32", Term::Const(bit)) => {
-                Some((self.origin(inst.read(Reg::S(*code))?), 1 << (bit & 31)))
+            ("s_bitset1_b32", Term::Const(_)) => {
+                Some(self.origin(inst.read(Reg::S(*code))?))
             }
             _ => None,
         }
@@ -3218,7 +3214,6 @@ pub(crate) mod tests {
             r.descriptors[0].source,
             Source::Built {
                 address: at(0, 0),
-                bits: 0x10_0000,
                 words: [u32::MAX, 0x1101_4FAC]
             }
         );
@@ -3290,7 +3285,6 @@ pub(crate) mod tests {
             r.descriptors[0].source,
             Source::Built {
                 address: at(0, 0),
-                bits: 0x10_0000,
                 words: [u32::MAX, 0x1101_4FAC]
             }
         );

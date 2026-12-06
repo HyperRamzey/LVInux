@@ -1285,6 +1285,12 @@ fn stub_with(
                 let code = span.get(offset..offset + n)?;
                 let old = i32::from_le_bytes(code.get(disp..disp + 4)?.try_into().ok()?);
                 let target = (at + offset + n) as i64 + i64::from(old);
+                // A branch into the span being replaced cannot keep its target: the
+                // stub copies these instructions elsewhere, and the image's bytes at
+                // `target` become the hook. Leave the site to run as it is.
+                if (at as i64..(at + site.span_len()) as i64).contains(&target) {
+                    return None;
+                }
                 let new = i32::try_from(target - (asm.at + asm.code.len() + n) as i64).ok()?;
                 asm.put(&code[..disp]);
                 asm.put(&new.to_le_bytes());
@@ -2115,6 +2121,22 @@ mod tests {
         assert!(decode(&[0x48, 0x89, 0xd3]).is_none());
         assert!(decode(&[0xf0, 0x48, 0x89, 0x13]).is_none());
         assert!(decode(&[0xc5, 0xfc, 0x10, 0x04, 0x31]).is_none());
+    }
+
+    /// A branch whose target is inside the span being replaced is refused: the stub copies
+    /// the span elsewhere, and once the hook is in, the image's bytes at that target are the
+    /// hook's, not the instruction the branch ran to. A branch to just past the span (the
+    /// `call $+5` shape) is still moved.
+    #[test]
+    fn a_branch_into_the_span_is_not_moved() {
+        // nop; nop; nop; jmp -3 — the branch lands on itself, inside [0, 5).
+        let window = [0x90, 0x90, 0x90, 0xeb, 0xfd];
+        let site = made("branch into its span", &window, &[], 0, &[Insn::Plain(3), Insn::Relative(2, 1)], false);
+        assert!(stub(&site, &window, 0x1_4000_0000, 0x1_3ff0_0000, 0, 0, 0).is_none());
+        // nop; nop; nop; jmp +0 — the target is the byte after the span.
+        let window = [0x90, 0x90, 0x90, 0xe9, 0x00, 0x00, 0x00, 0x00];
+        let site = made("branch past its span", &window, &[], 0, &[Insn::Plain(3), Insn::Relative(5, 1)], false);
+        assert!(stub(&site, &window, 0x1_4000_0000, 0x1_3ff0_0000, 0, 0, 0).is_some());
     }
 
     /// A pool's free-list link, as `lvinux-gpu` gives it to the pool hooks. Only its place is

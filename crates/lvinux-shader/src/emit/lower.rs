@@ -16,7 +16,7 @@ use super::shader::{Shader, flags};
 use crate::ShaderError;
 use crate::gfx10::{Dpp, Fields, NULL, Operand};
 use crate::io::{Attribute, Barycentric, Export, Input, Interp, Io, Target};
-use crate::ir::{EXEC, Exit, Inst, Program, Reg, Value};
+use crate::ir::{EXEC, Inst, Program, Reg, Value};
 use crate::native::{HwStage, NativeProgram, ResourceType, RootType, StageIo, Usage, UsedResource};
 use crate::resource::{Address, CODE, MEMORY, Resources, Role, Site, Source};
 use crate::structure::{Atom, Bool, LaneExit, Structured};
@@ -853,19 +853,30 @@ thread_local! {
     static PAIRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Puts a thread-local lowering switch back when the call it guards returns or unwinds: a
+/// pipeline's build is caught and its thread goes on to other programs.
+struct Restore<F: FnOnce()> {
+    put_back: Option<F>,
+}
+
+impl<F: FnOnce()> Drop for Restore<F> {
+    fn drop(&mut self) {
+        if let Some(put_back) = self.put_back.take() {
+            put_back();
+        }
+    }
+}
+
 /// Lowerings inside `f` on this thread take a console wave64 compute program on a host of
 /// 32-lane waves in the paired form (`lower/paired.rs`): one host wave of 32 threads for each
 /// console wave of 64, each thread two console lanes. The caller (`emit::paired`) has made
 /// every per-lane branch wave-wide. Put back also when `f` panics (a pipeline's build is
 /// caught and its thread goes on to other programs).
 pub(super) fn with_paired_lanes<R>(f: impl FnOnce() -> R) -> R {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            PAIRED.set(self.0);
-        }
-    }
-    let _restore = Restore(PAIRED.replace(true));
+    let was = PAIRED.replace(true);
+    let _restore = Restore {
+        put_back: Some(|| PAIRED.set(was)),
+    };
     f()
 }
 
@@ -873,9 +884,10 @@ pub(super) fn with_paired_lanes<R>(f: impl FnOnce() -> R) -> R {
 /// instead of a group barrier, where not every thread of the group arrives.
 pub(super) fn with_half_meets<R>(f: impl FnOnce() -> R) -> R {
     let was = HALF_MEETS.replace(true);
-    let r = f();
-    HALF_MEETS.set(was);
-    r
+    let _restore = Restore {
+        put_back: Some(|| HALF_MEETS.set(was)),
+    };
+    f()
 }
 
 pub(super) fn half_meets() -> bool {
@@ -885,7 +897,7 @@ pub(super) fn half_meets() -> bool {
 /// LDS dwords a host thread group has (D3D12: 32 KiB).
 const HOST_LDS_DWORDS: u32 = 8192;
 
-/// 人脸重定位计算产生的会合点数量，整个进程共用一个计数器。
+/// Half-meets the last translation emitted, for the whole process ([`meet_sites`]).
 static MEET_SITES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// Of those sites, the ones that order a shader LDS read, and a shader LDS write.
 static MEET_LDS_READS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -913,16 +925,17 @@ pub(super) fn meet_lds_sites() -> (u32, u32) {
 /// waves only.
 pub(super) fn with_pair_meetings<R>(f: impl FnOnce() -> R) -> R {
     let was = PAIR_MEETINGS.replace(true);
-    let r = f();
-    PAIR_MEETINGS.set(was);
-    r
+    let _restore = Restore {
+        put_back: Some(|| PAIR_MEETINGS.set(was)),
+    };
+    f()
 }
 
 /// Polls of a meeting's counter before a host wave goes on without its partner
-/// ([`Lower::meet`]): a partner that never comes (lanes cut out of a loop at
-/// [`LOOP_LIMIT`]) costs wrong values, not a hung card. A poll is a few hundred
-/// nanoseconds; the partner, in the same group on the same unit, is at most a memory
-/// fetch behind.
+/// ([`Lower::meet`] and [`Lower::half_meet_at`]): a partner that never comes (lanes cut out
+/// of a loop at [`LOOP_LIMIT`]) costs wrong values, not a hung card. A poll is a few hundred
+/// nanoseconds; the partner, in the same group on the same unit, is at most a memory fetch
+/// behind.
 const MEETING_POLLS: u32 = 1 << 12;
 
 /// As [`with_local_waves`], with every other use of a lane mask as a number
@@ -934,9 +947,10 @@ const MEETING_POLLS: u32 = 1 << 12;
 /// do not translate otherwise.
 pub(super) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
     let was = LOCAL_ANY.replace(true);
-    let r = with_local_waves(f);
-    LOCAL_ANY.set(was);
-    r
+    let _restore = Restore {
+        put_back: Some(|| LOCAL_ANY.set(was)),
+    };
+    with_local_waves(f)
 }
 
 /// Runs `f` with console wave64 programs on 32-lane hosts lowered with each
@@ -960,16 +974,18 @@ pub(super) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
 /// lanes it holds outside EXEC ([`Lower::mask_dword`]).
 pub(super) fn with_folded<R>(f: impl FnOnce() -> R) -> R {
     let was = FOLDED.replace(true);
-    let r = f();
-    FOLDED.set(was);
-    r
+    let _restore = Restore {
+        put_back: Some(|| FOLDED.set(was)),
+    };
+    f()
 }
 
 pub(super) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {
     let was = LOCAL_WAVES.replace(true);
-    let r = f();
-    LOCAL_WAVES.set(was);
-    r
+    let _restore = Restore {
+        put_back: Some(|| LOCAL_WAVES.set(was)),
+    };
+    f()
 }
 
 /// `LVINUX_F16_NEAREST=1`: the results of 16-bit float operations (`v_add_f16`,
@@ -995,6 +1011,10 @@ thread_local! {
     pub(super) static TEST_FILTER_3D: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// A test's choice for [`uav_order_on`], for its thread only (negative control).
     pub(super) static TEST_UAV_ORDER: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// The poll loop each half-meet emitted, for its test: the block whose conditional
+    /// branch closes it, the wait block it goes back to, and the poll bound.
+    pub(super) static HALF_MEET_LOOPS: std::cell::RefCell<Vec<(usize, usize, u32)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn uav_order_on() -> bool {
@@ -1080,9 +1100,10 @@ thread_local! {
 /// other draw with the first.
 pub fn with_pixel_mask<T>(f: impl FnOnce() -> T) -> T {
     let before = PIXEL_MASK.replace(true);
-    let out = f();
-    PIXEL_MASK.set(before);
-    out
+    let _restore = Restore {
+        put_back: Some(|| PIXEL_MASK.set(before)),
+    };
+    f()
 }
 
 #[cfg(test)]
@@ -1161,9 +1182,10 @@ thread_local! {
 /// [`FIRST_HALF`] (`LVINUX_FIRST_HALF=0`: refused again, as before).
 pub(super) fn with_first_half_pairs<R>(translate: impl FnOnce() -> R) -> R {
     let before = FIRST_HALF_PAIRS.replace(true);
-    let result = translate();
-    FIRST_HALF_PAIRS.set(before);
-    result
+    let _restore = Restore {
+        put_back: Some(|| FIRST_HALF_PAIRS.set(before)),
+    };
+    translate()
 }
 
 /// Whether programs with console lanes in groups of several host waves take their console
@@ -2170,7 +2192,6 @@ impl<'a> Lower<'a> {
         } else {
             let src = Source::Built {
                 address: a,
-                bits: 0,
                 words: [0, 0],
             };
             if let Some(bias) = self.root_bias(a.param) {
@@ -5329,7 +5350,7 @@ impl<'a> Lower<'a> {
         done
     }
 
-    /// 人脸重定位的 128 线程组按每个 32-lane Wave 独立会合；这里生成该 Wave 的等待块。
+    /// The two 32-lane host halves of one console wave meet here, each wave on its own.
     /// One visit of this console wave, in its own pair of LDS dwords, with its own wait block.
     /// The first lane of each half publishes the next count; the other half reads that dword
     /// until the count has reached this visit. A later visit of a loop does not reuse the count.
@@ -5399,7 +5420,15 @@ impl<'a> Lower<'a> {
         let seen = self.s.op(ljoin, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[seen_lane]);
         let ready = self.s.m.cmp(ljoin, pred::IUGE, seen, generation);
         let polled = self.s.m.bin(ljoin, Bin::Add, polls, one);
-        self.s.m.terminate(ljoin, Term::CondBr(ready, done, wait));
+        // Go on after [`MEETING_POLLS`] polls without the partner: its lanes may have left
+        // the program at [`LOOP_LIMIT`] ([`Self::abort_block`]), and a wait that never
+        // finishes would hang the card (the same bound as [`Self::meet`]).
+        let bound = self.s.m.i32(MEETING_POLLS);
+        let tired = self.s.m.cmp(ljoin, pred::IUGE, polled, bound);
+        let go = self.s.m.bin(ljoin, Bin::Or, ready, tired);
+        self.s.m.terminate(ljoin, Term::CondBr(go, done, wait));
+        #[cfg(test)]
+        HALF_MEET_LOOPS.with(|loops| loops.borrow_mut().push((ljoin, wait, MEETING_POLLS)));
         let start = self.s.m.i32(0);
         self.s.m.set_phi(polls, vec![(start, join), (polled, ljoin)]);
         self.cur = done;
@@ -7142,7 +7171,6 @@ impl<'a> Lower<'a> {
     }
 
     // ---- instructions ----
-    // ---- instructions ----
 
     fn inst(&mut self, b: usize, i: usize) -> Result<(), Stop> {
         let inst: &'a Inst = &self.x.p.blocks[b].insts[i];
@@ -7780,8 +7808,6 @@ impl<'a> Lower<'a> {
                 _ => Err(name),
             };
         }
-        let m = &mut self.s.m;
-        let _ = m;
         let (r, scc_value): (V, Option<V>) = match name {
             "s_mov_b32" => (src32(self, 0)?, None),
             "s_movk_i32" => (sext16(self), None),
@@ -13759,10 +13785,12 @@ impl<'a> Lower<'a> {
                     if offset_word && matches!(kind, 5 | 9) {
                         return Err("a cube gather with an offset");
                     }
-                    if matches!(name, "image_gather4_l" | "image_gather4_l_o")
-                        && coords == 2
-                        && spatial == 2
-                    {
+                    if matches!(name, "image_gather4_l" | "image_gather4_l_o") {
+                        // A level can only be read from a 2D or 2D array view: the host's
+                        // gather would silently read level 0 for anything else.
+                        if spatial != 2 {
+                            return Err("a gather at a named level of a resource that is not 2D");
+                        }
                         // The host's gather has no level: it read level 0
                         // where the title names one (the depth pyramid its
                         // occlusion tests read: most of the world was
@@ -13793,6 +13821,21 @@ impl<'a> Lower<'a> {
                             .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
                         let half = self.s.m.f32(0.5f32.to_bits());
                         let one = self.s.m.f32(1.0f32.to_bits());
+                        // A 2D array's slice as the sample would truncate it, held to the
+                        // elements the view has; undef for a plain 2D view.
+                        let slice = if kind == 7 {
+                            let zero_i = self.s.m.i32(0);
+                            let one_i = self.s.m.i32(1);
+                            let s = self.s.m.cast(c, Cast::FpToSi, cs[2], i32t);
+                            let n = self.s.m.extract(c, d, 2);
+                            let last = self.s.m.bin(c, Bin::Sub, n, one_i);
+                            let low = self.s.m.cmp(c, pred::SLT, s, zero_i);
+                            let s = self.s.m.select(c, low, zero_i, s);
+                            let high = self.s.m.cmp(c, pred::SGT, s, last);
+                            self.s.m.select(c, high, last, s)
+                        } else {
+                            iu
+                        };
                         let (mut lo, mut hi) = ([iu; 2], [iu; 2]);
                         for k in 0..2 {
                             let n = self.s.m.extract(c, d, k as u32);
@@ -13822,7 +13865,7 @@ impl<'a> Lower<'a> {
                                 Attr::ReadOnly,
                                 self.s.t.res_ret,
                                 66,
-                                &[h, mip, x, y, iu, iu, iu, iu],
+                                &[h, mip, x, y, slice, iu, iu, iu],
                             );
                             *slot = self.s.m.extract(c, r, ch);
                             read = Some(r);
@@ -15019,7 +15062,6 @@ impl<'a> Lower<'a> {
             }
             LaneExit::Indirect => return Err(unsupported(offset, "an indirect jump")),
         };
-        let _ = Exit::End;
         self.end_exit(b, term)
     }
 
@@ -15175,8 +15217,8 @@ impl<'a> Lower<'a> {
         // loop cut at 64 it ran 90 frames. Raise them again once shaders
         // stop reading data that is not there yet.) A loop whose count the
         // program fixes cannot run away on missing data, so it runs that
-        // count (at most `trips::TRIP_CEILING`): PS_IntegrateEnvBRDF's 256
-        // and 512 samples a texel were cut to 128.
+        // count (at most `trips::TRIP_CEILING`); before `find_trips` did,
+        // PS_IntegrateEnvBRDF's 256 and 512 samples a texel were cut to 128.
         let own = self.trips.get(&h).copied().unwrap_or(0);
         let limit = match super::loop_limit() {
             LOOP_LIMIT if self.s.pixel => own.max(1 << 7),

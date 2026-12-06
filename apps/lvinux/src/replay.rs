@@ -112,7 +112,8 @@ pub(crate) struct Replay {
     #[arg(long)]
     draws: Option<String>,
     /// Say which lists (with --lists: commands) change words of buffers:
-    /// `<resource>:<offset>:<bytes>` (hexadecimal; repeatable).
+    /// `<resource>:<offset>:<bytes>` (the resource as printed, in decimal;
+    /// offset and bytes hexadecimal; repeatable).
     #[arg(long)]
     watch: Vec<String>,
     /// With --diverge-picture and one list in --lists: its commands (`0..900`)
@@ -374,21 +375,23 @@ pub(crate) fn run(r: Replay) -> Result<()> {
     }
     let mut watched = Vec::new();
     for text in &r.watch {
-        let mut n = text
-            .split(':')
-            .map(|p| u64::from_str_radix(p.trim_start_matches("0x"), 16));
-        let mut next = || {
-            n.next()
-                .and_then(Result::ok)
-                .with_context(|| format!("--watch {text}"))
-        };
-        let id = text
-            .split(':')
+        let mut parts = text.split(':');
+        let id: u32 = parts
             .next()
-            .and_then(|p| p.parse().ok())
-            .with_context(|| format!("--watch {text}"))?;
-        let _ = next();
-        watched.push((id, next()?, next()?));
+            .and_then(|p| p.trim().parse().ok())
+            .with_context(|| format!("--watch {text}: <resource> (decimal, as printed)"))?;
+        let mut number = |what: &str| {
+            parts
+                .next()
+                .and_then(|p| u64::from_str_radix(p.trim().trim_start_matches("0x"), 16).ok())
+                .with_context(|| format!("--watch {text}: {what} (hexadecimal)"))
+        };
+        let at = number("offset")?;
+        let len = number("bytes")?;
+        if parts.next().is_some() {
+            anyhow::bail!("--watch {text}: <resource>:<offset>:<bytes>");
+        }
+        watched.push((id, at, len));
     }
     if let Some(runs) = r
         .diverge
@@ -465,10 +468,8 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
         }
     }
     println!("{} containers not found", missing.len());
-    // (`LVINUX_HOST_WAVE=32`: as for a host of 32-lane waves; `LVINUX_HOST_RDNA=0`: not AMD's.)
-    let wave = std::env::var("LVINUX_HOST_WAVE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(64);
-    lvinux_shader::emit::set_host_max_wave(wave);
-    lvinux_shader::emit::set_host_rdna(std::env::var_os("LVINUX_HOST_RDNA").is_none_or(|v| v != "0"));
+    // The same host switches as `translate`, with the same 64-lane, RDNA defaults.
+    crate::host_from_env();
     lvinux_shader::emit::set_view_heap_limit(view_limit);
     lvinux_shader::emit::set_raw_views(raw_views);
     let all: Vec<_> = wanted.iter().collect();

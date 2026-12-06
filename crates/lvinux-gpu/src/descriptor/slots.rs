@@ -36,9 +36,8 @@ pub(crate) struct DynamicSlots {
 /// on the character could pick up another draw's descriptors (blocky,
 /// see-through patches while moving), so the plain scan is the default.
 fn plain() -> bool {
-    if cfg!(test) {
-        return false;
-    }
+    // (The tests run what a title gets too; [`DynamicSlots::bitmap`] runs
+    // the other allocator.)
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LVINUX_SLOTS_BITMAP").is_none_or(|v| v != "1"))
 }
@@ -85,14 +84,24 @@ impl DynamicSlots {
         let end = (at as usize).saturating_add(n as usize).min(taken.len());
         let Some(slots) = taken.get_mut(at as usize..end) else { return 0 };
         let given = slots.iter().filter(|t| **t).count() as u32;
-        slots.fill(false);
-        self.free += given;
-        self.too_long = u32::MAX;
+        // (A release of nothing leaves the watermark, as the pre-#704
+        // allocator did and the bitmap one does.)
+        if given > 0 {
+            slots.fill(false);
+            self.free += given;
+            self.too_long = u32::MAX;
+        }
         given
     }
 
     /// Creates an allocator managing `len` initially free slots (`0..len`).
     pub(crate) fn new(len: u32) -> Self {
+        Self::with(len, plain())
+    }
+
+    /// [`Self::new`] with the allocator `plain` asks for (`false`: the
+    /// bitmap, which a title gets only with `LVINUX_SLOTS_BITMAP=1`).
+    fn with(len: u32, plain: bool) -> Self {
         if len == 0 {
             return Self {
                 len: 0,
@@ -101,7 +110,7 @@ impl DynamicSlots {
                 too_long: u32::MAX,
                 bits: Vec::new(),
                 full: Vec::new(),
-                plain: plain().then(Vec::new),
+                plain: plain.then(Vec::new),
             };
         }
         let words = (len as usize).div_ceil(64);
@@ -123,8 +132,15 @@ impl DynamicSlots {
             too_long: u32::MAX,
             bits,
             full,
-            plain: plain().then(|| vec![false; len as usize]),
+            plain: plain.then(|| vec![false; len as usize]),
         }
+    }
+
+    /// [`Self::new`] with the bitmap allocator, for the tests that compare
+    /// the two.
+    #[cfg(test)]
+    fn bitmap(len: u32) -> Self {
+        Self::with(len, false)
     }
 
     /// Number of free slots remaining.
@@ -1099,5 +1115,58 @@ mod tests {
         // Releasing a genuinely taken slot resets `too_long`.
         assert_eq!(s.release(8, 4), 4);
         assert_eq!(s.too_long, u32::MAX);
+    }
+
+    /// What a title gets by default is the plain allocator (the bitmap only
+    /// with `LVINUX_SLOTS_BITMAP=1`). The tests used to get the bitmap
+    /// whatever the title got, so the shipped one was never run here.
+    #[test]
+    fn the_shipped_allocator_is_the_plain_one_unless_asked() {
+        assert_eq!(
+            DynamicSlots::new(8).plain.is_some(),
+            plain(),
+            "`new` must follow `plain()` in tests too"
+        );
+        assert!(DynamicSlots::bitmap(8).plain.is_none(), "the bitmap must be reachable");
+    }
+
+    /// Both allocators give the same slot, cursor and refusal for the same
+    /// asks: the bitmap is opt-in and must not change behaviour.
+    #[test]
+    fn the_bitmap_allocator_keeps_the_plain_ones_state() {
+        let mut rng = Rng::new(0xA11C_E5EE_D001_2345);
+        for cap in [0u32, 1, 2, 63, 64, 65, 129, 1_000] {
+            let mut shipped = DynamicSlots::new(cap);
+            let mut bitmap = DynamicSlots::bitmap(cap);
+            let mut live: Vec<(u32, u32)> = Vec::new();
+            for step in 0..2_000 {
+                let n = 1 + rng.range(8);
+                let got = shipped.alloc(n);
+                assert_eq!(got, bitmap.alloc(n), "alloc({n}) at cap={cap} step={step}");
+                if let Some(first) = got {
+                    live.push((first, n));
+                }
+                if step % 3 == 2 && !live.is_empty() {
+                    let (at, len) = live.swap_remove(rng.range(live.len() as u32) as usize);
+                    let shift = rng.range(3);
+                    assert_eq!(
+                        shipped.release(at, len + shift),
+                        bitmap.release(at, len + shift),
+                        "release({at}, {}) at cap={cap} step={step}",
+                        len + shift
+                    );
+                }
+                assert_eq!(shipped.free(), bitmap.free(), "free at cap={cap} step={step}");
+                assert_eq!(shipped.cursor, bitmap.cursor, "cursor at cap={cap} step={step}");
+                assert_eq!(shipped.too_long, bitmap.too_long, "too_long at cap={cap} step={step}");
+                for slot in 0..cap {
+                    assert_eq!(
+                        shipped.is_taken(slot),
+                        bitmap.is_taken(slot),
+                        "slot {slot} at cap={cap} step={step}"
+                    );
+                }
+            }
+        }
     }
 }

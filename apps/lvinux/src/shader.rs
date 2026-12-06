@@ -80,11 +80,20 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
     let mut t = Totals::default();
     // `LVINUX_SHADER_ONLY=<hash>,<hash>`: only the containers with these hashes (the 16
     // digits a run's log names a shader by); `LVINUX_SHADER_SAVE=<folder>`: each one's
-    // bytes written there as `<hash>.bin`.
+    // bytes written there as `<hash>.bin`, on its own or with ONLY. The folder is
+    // resolved once, through the policy check: the bytes are game-derived, so they
+    // never go into the repository (as `translate`'s warm does).
     let only: Option<Vec<String>> = std::env::var("LVINUX_SHADER_ONLY")
         .ok()
         .map(|v| v.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect());
-    let save = std::env::var_os("LVINUX_SHADER_SAVE").map(PathBuf::from);
+    let save = match std::env::var_os("LVINUX_SHADER_SAVE") {
+        Some(dir) => {
+            let path = PathBuf::from(dir);
+            lvinux_core::ensure_outside_repo(&path)?;
+            Some(path)
+        }
+        None => None,
+    };
     for root in &paths {
         for entry in walkdir::WalkDir::new(root)
             .into_iter()
@@ -107,15 +116,17 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                     eprintln!("corrupt record {}{}", path.display(), source.label());
                     continue;
                 };
-                if let Some(only) = &only {
-                    let hash = blake3::hash(&bytes).to_hex();
-                    if !only.iter().any(|h| h == &hash[..16]) {
-                        continue;
-                    }
-                    if let Some(dir) = &save {
-                        std::fs::create_dir_all(dir)?;
-                        std::fs::write(dir.join(format!("{}.bin", &hash[..16])), &bytes)?;
-                    }
+                // The hash names the container in a run's log; computed when either
+                // switch needs it. SAVE writes every container, ONLY or not.
+                let hash = (only.is_some() || save.is_some()).then(|| blake3::hash(&bytes).to_hex());
+                if let Some(only) = &only
+                    && !hash.as_ref().is_some_and(|h| only.iter().any(|o| o == &h[..16]))
+                {
+                    continue;
+                }
+                if let (Some(dir), Some(hash)) = (&save, &hash) {
+                    std::fs::create_dir_all(dir)?;
+                    std::fs::write(dir.join(format!("{}.bin", &hash[..16])), &bytes)?;
                 }
                 let Ok(container) = Container::parse(&bytes) else {
                     continue;

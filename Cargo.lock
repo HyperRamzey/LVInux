@@ -325,6 +325,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "blake3",
+ "lvinux-core",
  "lvinux-formats",
  "lvinux-pipeline",
  "lvinux-shader",

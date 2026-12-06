@@ -316,10 +316,16 @@ pub extern "system" fn WSAConnectByList(
 ) -> i32 {
     if !list.is_null() {
         // SAFETY: the title passes a `SOCKET_ADDRESS_LIST`.
-        let entries = unsafe {
-            let count = usize::try_from(list.cast::<i32>().read()).unwrap_or(0);
-            std::slice::from_raw_parts(list.add(8).cast::<SocketAddress>(), count)
-        };
+        let count = unsafe { list.cast::<i32>().read() };
+        // A negative or absurd count must not become an unbounded slice.
+        // (0x1000 candidates is already far beyond any title's list.)
+        if !(0..=0x1000).contains(&count) {
+            wsa_error(WSAEINVAL);
+            return 0;
+        }
+        // SAFETY: the count was just bounded; the list holds that many entries.
+        let entries =
+            unsafe { std::slice::from_raw_parts(list.add(8).cast::<SocketAddress>(), count as usize) };
         if !entries
             .iter()
             .all(|e| reachable("network connect blocked", e.addr, e.len))

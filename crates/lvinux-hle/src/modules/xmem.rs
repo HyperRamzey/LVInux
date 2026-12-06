@@ -19,7 +19,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_COMMITMENT_LIMIT, ERROR_NOT_ENOUGH_MEMORY, HANDLE, INVALID_HANDLE_VALUE,
+    SetLastError,
 };
 use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
 use windows_sys::Win32::System::IO::DeviceIoControl;
@@ -1209,6 +1210,24 @@ impl Pages {
         used.sort_unstable();
         free_run(used, len)
     }
+
+    /// The largest run of at most `n` free numbers, without taking it.
+    fn largest_run(&self, n: usize) -> usize {
+        let bump = PAGE_LIMIT.saturating_sub(self.next_page) / FRAMES;
+        if bump >= n {
+            return n;
+        }
+        largest_free_run(self.pages.keys().copied(), n)
+    }
+
+    /// The longest run of at most `n` numbers: its first, and how many.
+    fn take_up_to(&mut self, n: usize) -> Option<(usize, usize)> {
+        let got = self.largest_run(n);
+        if got == 0 {
+            return None;
+        }
+        Some((self.take(got)?, got))
+    }
 }
 
 /// The lowest `start` from [`FIRST_PAGE`] where `len` (a multiple of
@@ -1223,6 +1242,22 @@ fn free_run(used: impl IntoIterator<Item = usize>, len: usize) -> Option<usize> 
         start = start.max(at.checked_add(FRAMES)?);
     }
     None
+}
+
+/// The largest run of at most `n` free page numbers from [`FIRST_PAGE`] to
+/// [`PAGE_LIMIT`], spaced [`FRAMES`] apart.
+fn largest_free_run(used: impl IntoIterator<Item = usize>, n: usize) -> usize {
+    let mut used: Vec<usize> = used.into_iter().collect();
+    used.sort_unstable();
+    let mut best = 0;
+    let mut start = FIRST_PAGE;
+    for at in used.into_iter().chain([PAGE_LIMIT]) {
+        if at > start {
+            best = best.max((at - start) / FRAMES);
+        }
+        start = start.max(at.saturating_add(FRAMES));
+    }
+    best.min(n)
 }
 
 /// Where the title sees its pages: [`Physical::views`] the other way.
@@ -1385,7 +1420,60 @@ fn page_table_mut() -> RwLockWriteGuard<'static, Pages> {
     PAGES.write().unwrap_or_else(|e| e.into_inner())
 }
 
-/// `count` is in and out (pages wanted, pages given); all or nothing here.
+/// The counts to attempt for an allocation of `n` pages, largest first: the
+/// request, then halves down to one. What the host will back is not knowable
+/// without trying, and a failed mapping costs nothing.
+fn halvings(n: usize) -> impl Iterator<Item = usize> {
+    std::iter::successors(Some(n), |&n| (n > 1).then_some(n / 2))
+}
+
+/// `make` tried with `n` pages, then with its halvings, until it succeeds:
+/// the made value and the count that fit. A requested file backing is
+/// fail-closed: its first failure is reported, never retried against the
+/// pagefile.
+fn backed_within<T>(
+    n: usize,
+    file_backed: bool,
+    mut make: impl FnMut(usize) -> io::Result<T>,
+) -> Option<(T, usize)> {
+    for n in halvings(n) {
+        match make(n) {
+            Ok(made) => return Some((made, n)),
+            Err(error) => {
+                tracing::warn!(n, file_backed, %error, "XMemAllocatePhysicalPages failed");
+                if file_backed {
+                    return None;
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The largest section of up to `n` pages the host will back, with the page
+/// count it holds.
+fn section_for(n: usize, dir: Option<&Path>) -> Option<(Arc<Section>, usize)> {
+    // `n` starts at a checked multiple of `PAGE` and only halves.
+    backed_within(n, dir.is_some(), |n| Section::new(n * PAGE, n, dir))
+        .map(|(section, n)| (Arc::new(section), n))
+}
+
+/// [`XMemAllocatePhysicalPages`]'s failure result: no page could be given.
+/// `count` is the caller's checked non-null in/out count.
+fn no_pages(count: *mut usize) -> BOOL {
+    // SAFETY: checked non-null; the contract writes the pages given.
+    unsafe {
+        count.write(0);
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+    }
+    0
+}
+
+/// `count` is in and out (pages wanted, pages given). The XMem contract is
+/// partial allocation: TRUE with the number of 64 KiB pages the host could
+/// give, FALSE with `ERROR_NOT_ENOUGH_MEMORY` and zero only when it could
+/// give none. A requested file backing is fail-closed: a failed file-backed
+/// section is reported, never retried against the pagefile.
 pub extern "system" fn XMemAllocatePhysicalPages(
     flags: u64,
     count: *mut usize,
@@ -1395,25 +1483,26 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         return 0;
     }
     // SAFETY: checked non-null.
-    let n = unsafe { *count };
-    let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
-        return 0;
-    };
+    let wanted = unsafe { *count };
+    if wanted == 0 || wanted.checked_mul(PAGE).is_none() {
+        return no_pages(count);
+    }
     // The configured directory applies only under Wine. Native Windows
     // retains its existing pagefile sections even if it reads the same
     // cross-platform configuration.
     let dir = on_wine().then(|| PAGE_FILES.get()).flatten().map(PathBuf::as_path);
-    let section = match Section::new(size, n, dir) {
-        Ok(section) => Arc::new(section),
-        Err(error) => {
-            tracing::warn!(n, file_backed = dir.is_some(), %error, "XMemAllocatePhysicalPages failed");
-            // Requested file backing is fail-closed: never retry this large
-            // allocation against the pagefile and consume the host's RAM.
-            // SAFETY: checked non-null.
-            unsafe { count.write(0) };
-            return 0;
-        }
+    // The number space is a second limit. The take below is authoritative;
+    // this keeps a section from being made for pages that cannot be numbered.
+    let fit = page_table().largest_run(wanted);
+    if fit == 0 {
+        // The title keeps 21 bits of a number (`FRAMES`).
+        tracing::warn!(wanted, "XMemAllocatePhysicalPages: out of page numbers");
+        return no_pages(count);
+    }
+    let Some((section, n)) = section_for(fit, dir) else {
+        return no_pages(count);
     };
+    let size = n * PAGE;
     if dir.is_some() {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
@@ -1425,7 +1514,8 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         });
     }
     tracing::debug!(
-        n,
+        wanted,
+        pages = n,
         flags = format_args!("{flags:#x}"),
         "XMemAllocatePhysicalPages"
     );
@@ -1439,15 +1529,14 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     );
     lvinux_gpu::procmem::section_made(size as u64);
     let mut table = page_table_mut();
-    let Some(first) = table.take(n) else {
+    // The estimate above can lose a race with another allocation: give what
+    // is left rather than nothing.
+    let Some((first, got)) = table.take_up_to(n) else {
         drop(table);
-        // The title keeps 21 bits of a number (`FRAMES`).
         tracing::warn!(n, "XMemAllocatePhysicalPages: out of page numbers");
-        // SAFETY: checked non-null. The section goes with `section`.
-        unsafe { count.write(0) };
-        return 0;
+        return no_pages(count);
     };
-    for index in 0..n {
+    for index in 0..got {
         let slice = Slice {
             section: section.clone(),
             index,
@@ -1458,12 +1547,15 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // a mapping call, which takes them.
     drop(table);
     if trace_sections() {
-        tracing::info!(section = section.handle as usize, first_page = first, pages = n, "xmem physical pages allocated");
+        tracing::info!(section = section.handle as usize, first_page = first, pages = got, "xmem physical pages allocated");
     }
-    for index in 0..n {
-        // SAFETY: the title passes room for `n` page numbers.
+    for index in 0..got {
+        // SAFETY: the title passes room for the pages it asked for; `got` is
+        // at most that.
         unsafe { pages.add(index).write(first + index * FRAMES) };
     }
+    // SAFETY: checked non-null. The contract: pages wanted, pages given.
+    unsafe { count.write(got) };
     1
 }
 
@@ -2101,7 +2193,11 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
             tracing::warn!(page = pages[i], "XMemMapPhysicalPages: unknown page");
             return std::ptr::null_mut();
         };
-        // One view per run of consecutive slices of one section.
+        // One view per run of consecutive slices of one section, where the
+        // whole run is this call's to take ([`place_run`]); else a view a
+        // page. A run that spans placeholders of its own (a page of it was
+        // unmapped before) cannot be one view: mapped page by page rather
+        // than failing the call with part of it changed.
         let run = 1 + slices[i + 1..]
             .iter()
             .zip(1..)
@@ -2111,7 +2207,15 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
                 })
             })
             .count();
-        if !place(&mut physical, base + i * PAGE, run * PAGE, first, lazy.then_some(Soft::NotedPool)) {
+        let mut consecutive = Vec::with_capacity(run);
+        for (k, slice) in slices[i..i + run].iter().enumerate() {
+            let Some(slice) = slice.clone() else {
+                tracing::warn!(page = pages[i + k], "XMemMapPhysicalPages: unknown page");
+                return std::ptr::null_mut();
+            };
+            consecutive.push(slice);
+        }
+        if !place_run(&mut physical, base + i * PAGE, &consecutive, lazy.then_some(Soft::NotedPool)) {
             return std::ptr::null_mut();
         }
         i += run;
@@ -2244,37 +2348,15 @@ fn alias_held(physical: &mut Physical, to: usize, from: usize, len: usize, runs_
         MAPPING[15].fetch_add(slices.len() as u64, Ordering::Relaxed);
         MAPPING[16].fetch_add((slices.len() - runs.len()) as u64, Ordering::Relaxed);
     }
-    if runs_in_one && lazy.is_none() {
-        // One view per run of consecutive section pages, where its
-        // addresses are one placeholder or can be joined into one; else a
-        // view a page, as before.
+    if runs_in_one {
+        // One view per run of consecutive section pages, where the whole run
+        // is this call's to take and can be one view ([`place_run`]); else a
+        // view a page, as before. The books-only views of the soft path take
+        // runs too: one entry a run, split by [`unmap`] as a host view is.
         let mut k = 0;
         for run in runs {
-            let base = to + k * PAGE;
-            let len = run * PAGE;
-            // The early `return false` is deliberate: a failed view of the whole run ends the call,
-            // as everywhere else here; only a `one_placeholder` refusal falls into the page-by-page
-            // fallback below (with `quiet`, and only there). `map` alone would retry a failure there.
-            #[allow(clippy::needless_bool)]
-            let one = run > 1
-                && if one_placeholder(physical, base, len) {
-                    if !map(physical, base, len, slices[k].clone()) {
-                        return false;
-                    }
-                    true
-                } else {
-                    // Memory no view of ours left holes in: mostly part of
-                    // one placeholder the title reserved, which is cut there
-                    // (else nothing is changed, and it goes page by page).
-                    (k..k + run).all(|page| !physical.holes.contains_key(&(to + page * PAGE)))
-                        && map_as(physical, base, len, slices[k].clone(), true)
-                };
-            if !one {
-                for page in k..k + run {
-                    if !map(physical, to + page * PAGE, PAGE, slices[page].clone()) {
-                        return false;
-                    }
-                }
+            if !place_run(physical, to + k * PAGE, &slices[k..k + run], lazy) {
+                return false;
             }
             k += run;
         }
@@ -2345,6 +2427,92 @@ fn runs_of(slices: &[Slice]) -> Vec<usize> {
     runs
 }
 
+/// Whether the run `[base, base + len)` can be one view now, and how
+/// ([`place_run`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunCover {
+    /// No view of ours overlaps the run and no hole of ours lies in it: it
+    /// can be cut out of the placeholder the title reserved there.
+    Fresh,
+    /// Holes of ours tile it exactly: joined into one placeholder, it can be
+    /// one view.
+    Tiled,
+    /// A hole of ours lies in it without tiling it, or a view of ours
+    /// overlaps it: one view would take pages that are not this run's to
+    /// take, or land on a live view. A view a page.
+    Split,
+}
+
+/// How the run at `[base, base + len)` may be one view. Only where the whole
+/// run is one request's to take: a view of ours overlapping any of it is
+/// somebody else's (the caller unmaps the range first; a straddler it left
+/// is cut and its stays mapped again by [`unmap`]), and a hole of ours
+/// inside it means the memory there is not one placeholder of ours to cut.
+/// Holes that tile the run exactly are the exception: joined into one
+/// (`one_placeholder`), they are a placeholder of exactly the run.
+fn run_cover(physical: &Physical, base: usize, len: usize) -> RunCover {
+    let end = base + len;
+    // Views do not overlap: the view whose base is nearest before `end` is
+    // the only one that can reach into the run.
+    if physical
+        .views
+        .range(..end)
+        .next_back()
+        .is_some_and(|(at, (size, _))| *at + size > base)
+    {
+        return RunCover::Split;
+    }
+    if !physical.holes.keys().any(|&at| base <= at && at < end) {
+        return RunCover::Fresh;
+    }
+    // Holes of ours in the run: one view only where they tile it from its
+    // first page on, so that joining them leaves exactly the run.
+    let mut at = base;
+    while at < end {
+        match physical.holes.get(&at) {
+            Some(&size) if size > 0 && at + size <= end => at += size,
+            _ => return RunCover::Split,
+        }
+    }
+    RunCover::Tiled
+}
+
+/// Maps `slices` (consecutive pages of one section) at `[base, ...)`: one
+/// view for the whole run where the whole run is this call's to take and can
+/// be one view ([`run_cover`]; holes tiling it are joined into one first),
+/// else a view a page, as before. `lazy`: in the books alone, as [`place`].
+///
+/// A run view is only used where the run is mapped by one request: a later
+/// partial request finds it whole in [`unmap`], which takes the whole view
+/// away and maps what stays of it again. A run that cannot be one view goes
+/// a page at a time, so a change inside it never lands on a live view and
+/// never covers a page that is not the request's.
+fn place_run(physical: &mut Physical, base: usize, slices: &[Slice], lazy: Option<Soft>) -> bool {
+    if slices.len() == 1 {
+        return place(physical, base, PAGE, slices[0].clone(), lazy);
+    }
+    let len = slices.len() * PAGE;
+    let cover = run_cover(physical, base, len);
+    // A failed attempt inserts no view (`map_as` unmaps the view again when
+    // its commit fails; `map_lazy` falls back to `map`), so the page-by-page
+    // mapping below starts with no view over the run. `quiet`: a run that is
+    // not one placeholder goes page by page below, which says what fails if
+    // anything does.
+    let one = cover != RunCover::Split
+        && (cover != RunCover::Tiled || one_placeholder(physical, base, len))
+        && match lazy {
+            Some(who) => map_lazy(physical, base, len, slices[0].clone(), Some(who)),
+            None => map_as(physical, base, len, slices[0].clone(), true),
+        };
+    if one {
+        return true;
+    }
+    slices
+        .iter()
+        .enumerate()
+        .all(|(k, slice)| place(physical, base + k * PAGE, PAGE, slice.clone(), lazy))
+}
+
 /// Whether a page-mapping copy ([`map_alias`]) shows a run of consecutive
 /// section pages through one view rather than a view a page
 /// (`LVINUX_MAP_RUNS=1`; off by default: one view a page, as before).
@@ -2356,6 +2524,12 @@ fn runs_of(slices: &[Slice]) -> Vec<usize> {
 /// the copies' pages continue a run. What it may cost: a later change of a
 /// single page inside such a view unmaps all of it and maps the rest again
 /// (`unmap`), three calls where one page alone took one.
+///
+/// The soft path ([`soft_views`]) takes runs too: a run of copies is one
+/// entry in our books ([`map_lazy`]) and no view of the host's, split by
+/// [`unmap`] as a host view is. A run is used only where the whole run is
+/// one request's to take and can be one view ([`run_cover`]); a hole of
+/// ours inside it, or a view of ours overlapping it, maps a page at a time.
 fn alias_runs() -> bool {
     static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("LVINUX_MAP_RUNS").is_some_and(|v| v == "1"));
     *ON
@@ -4702,6 +4876,46 @@ mod tests {
         assert_eq!((p >> 4 & 0x1f_ffff) << 4, p);
     }
 
+    #[test]
+    fn allocation_gives_the_largest_run_that_fits() {
+        let f = |k: usize| FIRST_PAGE + k * FRAMES;
+        // The bump region answers without scanning.
+        let table = Pages {
+            next_page: FIRST_PAGE,
+            pages: HashMap::new(),
+        };
+        assert_eq!(table.largest_run(5), 5);
+        // Past the title's 21 bits, the largest free run is measured.
+        assert_eq!(largest_free_run([], 10), 10);
+        assert_eq!(largest_free_run([f(0)], usize::MAX), (PAGE_LIMIT - f(1)) / FRAMES);
+        assert_eq!(
+            largest_free_run([f(0), PAGE_LIMIT - FRAMES], usize::MAX),
+            (PAGE_LIMIT - FRAMES - f(1)) / FRAMES
+        );
+        // The take hands out exactly the measured run.
+        let mut table = Pages {
+            next_page: PAGE_LIMIT,
+            pages: HashMap::new(),
+        };
+        assert_eq!(table.take_up_to(8), Some((FIRST_PAGE, 8)));
+        assert_eq!(table.take_up_to(0), None);
+    }
+
+    #[test]
+    fn allocation_shrinks_to_what_the_host_backs() {
+        assert_eq!(halvings(100).collect::<Vec<_>>(), vec![100, 50, 25, 12, 6, 3, 1]);
+        // The host backs 30 pages: 100 shrinks to 25, not to nothing.
+        let made = backed_within(100, false, |n| {
+            if n > 30 { Err(io::Error::other("no room")) } else { Ok(n) }
+        });
+        assert_eq!(made, Some((25, 25)));
+        // A file-backed request is fail-closed: one attempt, no retry.
+        let made = backed_within(100, true, |n| {
+            if n > 30 { Err(io::Error::other("no room")) } else { Ok(n) }
+        });
+        assert_eq!(made, None);
+    }
+
     fn files_in(dir: &Path) -> usize {
         std::fs::read_dir(dir).unwrap().count()
     }
@@ -5261,6 +5475,118 @@ mod tests {
             XMemMapPhysicalPages(p, 4, std::ptr::null());
         }
         assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+    }
+
+    /// A run of consecutive pages mapped as one view is split exactly by a
+    /// later partial change: a mapping inside it, an unmap of part of it, an
+    /// unmap of all of it. Every page is left in exactly one view, never in
+    /// two; where the whole run is unmapped, none. The same for the views
+    /// kept in our books alone (the soft path, `LVINUX_MAP_RUNS=1` with
+    /// `LVINUX_SOFT_VIEWS=copies`): one entry a run, cut as a host view is.
+    #[test]
+    fn a_run_view_is_split_exactly_by_a_later_partial_change() {
+        let mut pages = [0usize; 4];
+        let mut n = 4;
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+        let mut other = [0usize; 2];
+        let mut m = 2;
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut m, other.as_mut_ptr()), 1);
+        let reserve = || XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        let at = |p: *mut c_void, page: usize| p.wrapping_byte_add(page * PAGE);
+        // For each page of `[from, from + len)`: every view holding it. More
+        // than one is a page covered twice; none is a page in a placeholder.
+        let holders = |from: usize, len: usize| -> Vec<Vec<(usize, usize)>> {
+            let physical = physical();
+            let mut out: Vec<Vec<(usize, usize)>> = vec![Vec::new(); len / PAGE];
+            for (&at, &(size, _)) in physical.views.range(..from + len) {
+                if at + size <= from {
+                    continue;
+                }
+                let mut page = at.max(from);
+                while page < (at + size).min(from + len) {
+                    out[(page - from) / PAGE].push((at, size));
+                    page += PAGE;
+                }
+            }
+            out
+        };
+        let view = |base: *mut c_void, len: usize| physical().views.get(&(base as usize)).map(|v| v.0) == Some(len);
+        let once = |from: usize, len: usize| {
+            for (page, holding) in holders(from, len).into_iter().enumerate() {
+                assert_eq!(holding.len(), 1, "page {page} of {from:#x} is in {} views: {holding:?}", holding.len());
+            }
+        };
+        let (a, b, c, d, e, f) = (reserve(), reserve(), reserve(), reserve(), reserve(), reserve());
+
+        // A run mapped by one call: one view of four pages.
+        assert_eq!(map_pages(a, 4, pages.as_ptr(), false), a);
+        assert!(view(a, 4 * PAGE));
+        once(a as usize, 4 * PAGE);
+        // A later call maps two pages inside the run: the view is cut, and
+        // what stays of it on either side is mapped again, each with its own
+        // pages.
+        assert_eq!(map_pages(at(a, 1), 2, other.as_ptr(), false), at(a, 1));
+        assert!(view(a, PAGE) && view(at(a, 1), 2 * PAGE) && view(at(a, 3), PAGE));
+        once(a as usize, 4 * PAGE);
+
+        // An unmap of part of a run: the ends stay, the pages between are
+        // placeholders again, and the ends keep their bytes.
+        assert_eq!(map_pages(b, 4, pages.as_ptr(), false), b);
+        for k in 0..4 {
+            // SAFETY: mapped read-write.
+            unsafe { at(b, k).cast::<u8>().write(30 + k as u8) };
+        }
+        assert_eq!(map_pages(at(b, 1), 2, std::ptr::null(), false), at(b, 1));
+        assert!(view(b, PAGE) && view(at(b, 3), PAGE));
+        let holding = holders(b as usize, 4 * PAGE);
+        assert!(holding[1].is_empty() && holding[2].is_empty());
+        assert_eq!((holding[0].len(), holding[3].len()), (1, 1));
+        // SAFETY: the ends are still mapped.
+        assert_eq!(unsafe { b.cast::<u8>().read() }, 30);
+        // SAFETY: as above.
+        assert_eq!(unsafe { at(b, 3).cast::<u8>().read() }, 33);
+
+        // An unmap of the whole run: no view left, one placeholder of it.
+        assert_eq!(map_pages(c, 4, pages.as_ptr(), false), c);
+        assert_eq!(map_pages(c, 4, std::ptr::null(), false), c);
+        assert!(holders(c as usize, 4 * PAGE).iter().all(|holding| holding.is_empty()));
+        assert_eq!(physical().holes.get(&(c as usize)), Some(&(4 * PAGE)));
+
+        // The same in the books alone: a run is one entry, and a partial
+        // unmap leaves the ends as entries, the pages between as
+        // placeholders.
+        assert_eq!(map_pages(d, 4, pages.as_ptr(), true), d);
+        assert_eq!(physical().views.get(&(d as usize)).map(|v| v.0), Some(4 * PAGE));
+        assert_eq!(map_pages(at(d, 1), 2, std::ptr::null(), true), at(d, 1));
+        assert!(view(d, PAGE) && view(at(d, 3), PAGE));
+        let holding = holders(d as usize, 4 * PAGE);
+        assert!(holding[1].is_empty() && holding[2].is_empty());
+        assert_eq!((holding[0].len(), holding[3].len()), (1, 1));
+
+        // A page-mapping copy of a run, in the books alone: one entry of
+        // four pages, split by an unmap inside it into its ends, with each
+        // piece's pages from the right page of the section.
+        assert_eq!(map_pages(e, 4, pages.as_ptr(), false), e);
+        assert!(alias_as(f as u64, e as u64, 4 * PAGE as u64, true, true));
+        let lazy = |base: *mut c_void| {
+            LAZY.read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&(base as usize))
+                .map(|v| v.0)
+        };
+        assert_eq!(lazy(f), Some(4 * PAGE));
+        assert!(alias_as(at(f, 1) as u64, 0, PAGE as u64, true, true));
+        assert_eq!((lazy(f), lazy(at(f, 2))), (Some(PAGE), Some(2 * PAGE)));
+        assert!(view(f, PAGE) && view(at(f, 2), 2 * PAGE));
+        let holding = holders(f as usize, 4 * PAGE);
+        assert!(holding[1].is_empty());
+        assert_eq!((holding[0].len(), holding[2].len(), holding[3].len()), (1, 1, 1));
+
+        for p in [a, b, c, d, e, f] {
+            map_pages(p, 4, std::ptr::null(), true);
+        }
+        assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+        assert_eq!(XMemFreePhysicalPages(2, other.as_ptr()), 1);
     }
 
     /// A remap that cannot serve every page number leaves the title's memory

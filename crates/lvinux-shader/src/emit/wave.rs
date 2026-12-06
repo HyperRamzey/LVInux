@@ -158,9 +158,16 @@ pub(crate) fn sections(p: &Program, block: usize) -> HashMap<usize, Section> {
     while i < insts.len() {
         let inst = &insts[i];
         // EXEC becomes every lane: `s_or_saveexec -1` or `s_nand_saveexec 0`.
+        // A 32-bit saveexec cannot set EXEC_HI, so it does not make a wave64
+        // program's whole wave active: entered with the high half clear it
+        // holds at most 32 lanes, and `simulate` would count all 64. Leaving
+        // the start without a section shape keeps that code from being turned
+        // into a reduction or prefix over lanes the console had masked off.
         let all = match inst.name() {
-            "s_or_saveexec_b64" | "s_or_saveexec_b32" => Some(Operand::Const(193)),
-            "s_nand_saveexec_b64" | "s_nand_saveexec_b32" => Some(Operand::Const(128)),
+            "s_or_saveexec_b64" => Some(Operand::Const(193)),
+            "s_nand_saveexec_b64" => Some(Operand::Const(128)),
+            "s_or_saveexec_b32" if !p.wave64 => Some(Operand::Const(193)),
+            "s_nand_saveexec_b32" if !p.wave64 => Some(Operand::Const(128)),
             _ => None,
         };
         let start = all.is_some_and(
@@ -1335,6 +1342,37 @@ mod tests {
         assert_eq!(found, Some(whole));
         // Lane 0 has the first half's alone: still a lane read.
         assert_eq!(read(0).0, None);
+    }
+
+    /// A 32-bit saveexec cannot set EXEC_HI: in a wave64 program it does not
+    /// make the console's whole wave active, so no section shape is extracted
+    /// from it (the simulation would otherwise count all 64 lanes). A wave32
+    /// program's `_b32` saveexec is its whole wave, and stays a section.
+    #[test]
+    fn wave64_refuses_a_saveexec_b32_section_start() {
+        for (save, source) in [(0x3D, 193), (0x41, 128)] {
+            let words = [
+                sop1(0, save, source), // s_or_saveexec_b32 / s_nand_saveexec_b32 s0, ...
+                vop1(1, 0x01, 128),    // v_mov_b32 v1, 0
+                sop1(EXEC, 0x03, 0),   // s_mov_b32 exec_lo, s0
+            ];
+            let p32 = build(&words, false);
+            let found = sections(&p32, 0);
+            assert_eq!(found.len(), 1, "a wave32 saveexec {save:#x} is a section");
+            let v1 = p32.blocks[0]
+                .insts
+                .iter()
+                .find(|i| i.name() == "v_mov_b32")
+                .and_then(|i| i.write(Reg::V(1)))
+                .expect("the section's v_mov_b32");
+            assert_eq!(found[&0].shapes.get(&v1), Some(&Shape::K(0)));
+
+            let p64 = build(&words, true);
+            assert!(
+                sections(&p64, 0).is_empty(),
+                "a saveexec {save:#x} cannot set EXEC_HI: no wave64 section shape"
+            );
+        }
     }
 
     /// `WaveActiveSum` of 16-bit floats, as compiled in

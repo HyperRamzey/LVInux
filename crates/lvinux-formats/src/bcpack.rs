@@ -1629,8 +1629,11 @@ const G: u8 = 1;
 const B: u8 = 2;
 const D: Run = r(3, 0, 0, 5);
 
-/// The header after the mode bits, per mode 1-14. Modes 13 and 14 write the
-/// high base bits in ascending order (what the console's packer does).
+/// The header after the mode bits, per mode 1-14. Modes 13 and 14 store
+/// their high base bits most-significant first, unlike every other field:
+/// DirectXTex `ms_aDesc` lists mode 13 as `RW11, RW10` and mode 14 as
+/// `RW15, RW14, RW13, RW12, RW11, RW10` (bcdec reads the same bits with
+/// `bcdec__bitstream_read_bits_r`).
 #[rustfmt::skip]
 const BC6_LAYOUT: [&[Run]; 15] = [
     &[],
@@ -1699,12 +1702,16 @@ const BC6_LAYOUT: [&[Run]; 15] = [
         r(G, 0, 10, 1), r(B, 1, 0, 9), r(B, 0, 10, 1),
     ],
     &[
-        r(R, 0, 0, 10), r(G, 0, 0, 10), r(B, 0, 0, 10), r(R, 1, 0, 8), r(R, 0, 10, 2), r(G, 1, 0, 8),
-        r(G, 0, 10, 2), r(B, 1, 0, 8), r(B, 0, 10, 2),
+        r(R, 0, 0, 10), r(G, 0, 0, 10), r(B, 0, 0, 10), r(R, 1, 0, 8), r(R, 0, 11, 1), r(R, 0, 10, 1),
+        r(G, 1, 0, 8), r(G, 0, 11, 1), r(G, 0, 10, 1), r(B, 1, 0, 8), r(B, 0, 11, 1), r(B, 0, 10, 1),
     ],
     &[
-        r(R, 0, 0, 10), r(G, 0, 0, 10), r(B, 0, 0, 10), r(R, 1, 0, 4), r(R, 0, 10, 6), r(G, 1, 0, 4),
-        r(G, 0, 10, 6), r(B, 1, 0, 4), r(B, 0, 10, 6),
+        r(R, 0, 0, 10), r(G, 0, 0, 10), r(B, 0, 0, 10), r(R, 1, 0, 4),
+        r(R, 0, 15, 1), r(R, 0, 14, 1), r(R, 0, 13, 1), r(R, 0, 12, 1), r(R, 0, 11, 1), r(R, 0, 10, 1),
+        r(G, 1, 0, 4),
+        r(G, 0, 15, 1), r(G, 0, 14, 1), r(G, 0, 13, 1), r(G, 0, 12, 1), r(G, 0, 11, 1), r(G, 0, 10, 1),
+        r(B, 1, 0, 4),
+        r(B, 0, 15, 1), r(B, 0, 14, 1), r(B, 0, 13, 1), r(B, 0, 12, 1), r(B, 0, 11, 1), r(B, 0, 10, 1),
     ],
 ];
 
@@ -2625,6 +2632,50 @@ mod tests {
             out.copy_from_slice(&w.v.to_le_bytes());
         }
 
+        /// Scalar BC2 reconstruction: explicit 4-bit alpha predicted from the
+        /// referenced record, colour endpoints from the same reference, and
+        /// colour indices from a separate reference plus the rank table.
+        fn bc2<'a>(
+            records: impl Iterator<Item = &'a [u8]>,
+            out: impl Iterator<Item = &'a mut [u8]>,
+        ) -> Result<(), Error> {
+            let zero = ([0u8; 16], [0u8; 6], [0u8; 16]);
+            let mut history = vec![zero; HISTORY];
+            for (i, (s, block)) in records.zip(out).enumerate() {
+                let (ep_ref, ix_ref) = references(s, true);
+                let ep = *pick_ref(i, ep_ref, &history, &bc2_tables::DICTIONARY, &zero);
+                let ix = *pick_ref(i, ix_ref, &history, &bc2_tables::DICTIONARY, &zero);
+                let mut state = zero;
+                let mut alpha = 0u64;
+                for p in 0..16 {
+                    state.0[p] = ep.0[p].wrapping_add(zz(s[4 + p], 4)) & 15;
+                    alpha |= u64::from(state.0[p] ^ 8) << (4 * p);
+                }
+                for c in 0..3u32 {
+                    let bits = if c == 1 { 6 } else { 5 };
+                    let mask = ((1u16 << bits) - 1) as u8;
+                    for e in 0..2usize {
+                        let p = 3 * e + c as usize;
+                        state.1[p] =
+                            ep.1[p].wrapping_add(zz(s[20 + 2 * c as usize + e], bits)) & mask;
+                    }
+                }
+                for q in 0..4usize {
+                    let base = (q >> 1) * 8 + (q & 1) * 2;
+                    for (k, offset) in [0, 1, 4, 5].into_iter().enumerate() {
+                        let p = base + offset;
+                        state.2[p] = ix.2[p]
+                            .wrapping_add(bc2_tables::RANK[usize::from(s[26 + q])][k])
+                            & 3;
+                    }
+                }
+                block[..8].copy_from_slice(&alpha.to_le_bytes());
+                bc1_color(&state.1, &state.2, &mut block[8..]);
+                history[i % HISTORY] = state;
+            }
+            Ok(())
+        }
+
         fn bc6<'a>(
             records: impl Iterator<Item = &'a [u8]>,
             out: impl Iterator<Item = &'a mut [u8]>,
@@ -2744,7 +2795,7 @@ mod tests {
         ) -> Result<(), Error> {
             let block = match bc {
                 1 | 4 => 8,
-                3 | 5 | 6 | 7 => 16,
+                2 | 3 | 5 | 6 | 7 => 16,
                 _ => return Err(Error("unsupported BC format")),
             };
             if dst.is_empty() || !dst.len().is_multiple_of(block) {
@@ -2753,11 +2804,13 @@ mod tests {
             let blocks = dst.len() / block;
             let (widths, per): (&[u8], usize) = match bc {
                 1 => (&BC1_WIDTHS, 1),
+                2 => (&BC2_WIDTHS, 2),
                 3 => (&BC3_WIDTHS, 2),
                 4 => (&BC4_WIDTHS, 1),
                 5 => (&BC5_WIDTHS, 2),
                 6 => (&BC6_WIDTHS, 2),
-                _ => (&BC7_WIDTHS, 2),
+                7 => (&BC7_WIDTHS, 2),
+                _ => return Err(Error("unsupported BC format")),
             };
             let stride = widths.len() * per;
             let mut records = vec![0u8; blocks * stride];
@@ -2771,11 +2824,13 @@ mod tests {
             let t = tables;
             match bc {
                 1 => plain(records, out, &t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack),
+                2 => bc2(records, out),
                 3 => plain(records, out, &t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack),
                 4 => plain(records, out, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
                 5 => plain(records, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
                 6 => bc6(records, out, &t.bc6),
-                _ => bc7(records, out, t),
+                7 => bc7(records, out, t),
+                _ => Err(Error("unsupported BC format")),
             }
         }
     }
@@ -3175,7 +3230,7 @@ mod tests {
         assert!(decode(4, &src, &mut dst[..12], &t).is_err());
         assert!(decode(4, &src, &mut [], &t).is_err());
         assert!(decode(4, &src, &mut vec![0u8; 65 * 8], &t).is_err());
-        // Unsupported formats, bad tables.
+        // A BC4 stream is not a valid BC2 stream; bad tables are refused.
         assert!(decode(2, &src, &mut dst, &t).is_err());
         assert!(Tables::parse(&[0; 16]).is_err());
         let mut no_tiling = tables();
@@ -3197,7 +3252,7 @@ mod tests {
                     seed as u8
                 })
                 .collect();
-            for bc in [1, 3, 4, 5, 6, 7] {
+            for bc in [1, 2, 3, 4, 5, 6, 7] {
                 let mut dst = vec![0u8; 16 * (1 + round % 40)];
                 let _ = decode(bc, &src, &mut dst, &t);
             }
@@ -3363,15 +3418,17 @@ mod tests {
             .collect()
     }
 
-    /// Pseudo-random valid records for any BC format (1, 3, 4, 5, 6, 7) and any `Tables`.
+    /// Pseudo-random valid records for any supported BC format (1-7) and any `Tables`.
     fn valid_records_for(bc: u8, t: &Tables, blocks: usize, seed_init: u64) -> Vec<Vec<u8>> {
         let (widths, per): (&[u8], usize) = match bc {
             1 => (&BC1_WIDTHS, 1),
+            2 => (&BC2_WIDTHS, 2),
             3 => (&BC3_WIDTHS, 2),
             4 => (&BC4_WIDTHS, 1),
             5 => (&BC5_WIDTHS, 2),
             6 => (&BC6_WIDTHS, 2),
-            _ => (&BC7_WIDTHS, 2),
+            7 => (&BC7_WIDTHS, 2),
+            _ => panic!("no valid-record generator for BC format {bc}"),
         };
         let valid_ctrl7: Vec<u16> = (0..512u16)
             .filter(|&c| t.ctrl7_meta[usize::from(c)].ctrl != 0)
@@ -3463,6 +3520,7 @@ mod tests {
         ] {
             for (bc, widths, per, block_bytes) in [
                 (1u8, &BC1_WIDTHS[..], 1usize, 8usize),
+                (2, &BC2_WIDTHS[..], 2, 16),
                 (3, &BC3_WIDTHS[..], 2, 16),
                 (4, &BC4_WIDTHS[..], 1, 8),
                 (5, &BC5_WIDTHS[..], 2, 16),
@@ -3622,6 +3680,50 @@ mod tests {
         }
     }
 
+    /// Modes 13 and 14 store their high base bits most-significant first,
+    /// unlike every other BC6H field. Pinned from the public layout
+    /// (DirectXTex `BC6HBC7.cpp` `ms_aDesc`: mode 13 `{RW,11}, {RW,10}`;
+    /// mode 14 `{RW,15}` down to `{RW,10}`; bcdec reads the same bits with
+    /// `bcdec__bitstream_read_bits_r`), so this needs no golden fixture.
+    #[test]
+    fn bc6_modes_13_and_14_pack_high_base_bits_most_significant_first() {
+        fn runs(mode: usize, ch: u8) -> Vec<(u8, u8, u8)> {
+            BC6_LAYOUT[mode]
+                .iter()
+                .filter(|run| run.ch == ch)
+                .map(|run| (run.ep, run.first, run.len))
+                .collect()
+        }
+        for ch in [R, G, B] {
+            assert_eq!(
+                runs(13, ch),
+                [(0, 0, 10), (1, 0, 8), (0, 11, 1), (0, 10, 1)],
+                "mode 13 channel {ch}"
+            );
+            assert_eq!(
+                runs(14, ch),
+                [
+                    (0, 0, 10),
+                    (1, 0, 4),
+                    (0, 15, 1),
+                    (0, 14, 1),
+                    (0, 13, 1),
+                    (0, 12, 1),
+                    (0, 11, 1),
+                    (0, 10, 1),
+                ],
+                "mode 14 channel {ch}"
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "no valid-record generator for BC format 8")]
+    fn valid_records_for_refuses_an_unknown_format() {
+        let t = Tables::parse(&tables()).unwrap();
+        let _ = valid_records_for(8, &t, 1, 0);
+    }
+
     /// Identical error behavior on truncated, corrupt, invalid mode/ctrl, and noise inputs.
     #[test]
     fn oracle_parity_errors_and_noise() {
@@ -3634,6 +3736,7 @@ mod tests {
         // 1. Truncated valid streams across strip boundaries for all 6 formats.
         for (bc, widths, per, block_bytes) in [
             (1u8, &BC1_WIDTHS[..], 1usize, 8usize),
+            (2, &BC2_WIDTHS[..], 2, 16),
             (3, &BC3_WIDTHS[..], 2, 16),
             (4, &BC4_WIDTHS[..], 1, 8),
             (5, &BC5_WIDTHS[..], 2, 16),
@@ -3714,7 +3817,7 @@ mod tests {
             } else {
                 (&synth, &synth_ref)
             };
-            for bc in [1u8, 3, 4, 5, 6, 7] {
+            for bc in [1u8, 2, 3, 4, 5, 6, 7] {
                 let block_bytes = if matches!(bc, 1 | 4) { 8 } else { 16 };
                 let blocks = 1 + (round % 40);
                 let mut got = vec![0u8; blocks * block_bytes];

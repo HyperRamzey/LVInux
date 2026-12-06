@@ -39,6 +39,13 @@ in [Mandy #2567](https://github.com/ProjectLeonida/mandy/pull/2567), revision
 `cb947eac0d1b46ac8a5938d06a17fe7bd95cfe12`. The source is GPL-3.0-or-later,
 as is this repository. Implementation and review were AI-assisted with Codex.
 
+The fixture those hashes came from (`tests/fixtures/bcpack-standalone.txt`) is
+not in this tree. The pull request is DMCA-blocked and the file is no longer
+served, so no SHA-256 can be recorded and the pinned hashes cannot be
+re-derived here. They are provenance-only: they record what the upstream
+oracle produced. A mismatch is a prompt to inspect the change against the
+format, not proof that the change is wrong.
+
 The public MIT BC2 format constants and reconstruction originate in
 [Xbox2Windows #3293](https://github.com/R0Y00/Xbox2Windows/pull/3293), revision
 `d049001ab9a906588f47868277b77e9a00e27053`. Only the BC2 companion constants
@@ -83,6 +90,25 @@ padding, nonzero tails, output canaries and malformed input. The scalar test
 oracle uses division and full-request records; it is separate from the packed
 strip path. The former test encoder's filler fragments are removed because a
 finished lane now stops requesting bytes.
+
+### BC6H mode 13 and 14 base bits
+
+BC6H stores the high base bits of modes 13 and 14 most-significant first:
+DirectXTex's `ms_aDesc` lists mode 13 as `RW11, RW10` and mode 14 as `RW15`
+down to `RW10`, and consumes that table by stream bit position; bcdec reads
+the same fields with `bcdec__bitstream_read_bits_r`. Every other BC6H field
+is LSB-first. The decoder previously packed them LSB-first as well.
+
+Because the 1,076 pinned hashes were produced before this correction, 66 no
+longer match: 29 `bc6-mode13-partition*`, all 32 `bc6-mode14-partition*`
+(three mode 13 partitions do not discriminate) and five multi-block
+`bc6-random-*` streams that contain those modes. Those expectations came
+through the same ascending order, so they cannot supply the corrected bytes,
+and the upstream fixture is unavailable. They stay pinned in
+`bcpack_goldens/bc6.rs`; `STALE_BC6_BASE_ORDER` in `bcpack_goldens.rs` names
+them and requires each to still differ from its pinned hash. The other 1,010
+hashes still match exactly, and the format order itself is pinned fixture-free
+by `bc6_modes_13_and_14_pack_high_base_bits_most_significant_first`.
 
 Run the SDK-free checks with:
 

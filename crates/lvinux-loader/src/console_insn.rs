@@ -211,7 +211,11 @@ fn sse4a_stub(at: usize, len: usize, what: ConsoleOnly, stub: usize) -> Option<V
 /// `at` is in the title's code, which stays mapped.
 unsafe fn patch_sse4a(at: usize, code: &[u8], what: ConsoleOnly) -> bool {
     let len = code.len();
-    if !(5..=16).contains(&len) || (at & 15) + len > 16 {
+    // 5..=8: the register and immediate forms are at most 6 bytes, and up to 8 with
+    // prefixes. A longer encoding (redundant prefixes) is emulated each time instead:
+    // reserving a stub here only to fall through to the `_ => false` below leaked stub
+    // space on every fault.
+    if !(5..=8).contains(&len) || (at & 15) + len > 16 {
         return false;
     }
     let Some(stub) = put_stub(at, |stub| sse4a_stub(at, len, what, stub)) else {
@@ -512,16 +516,29 @@ mod sites {
 
 fn readable(va: usize, bytes: usize) -> bool {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
+    let Some(end) = va.checked_add(bytes) else { return false };
     // SAFETY: plain data filled in by the query.
     let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
     let found = unsafe { VirtualQuery(va as *const _, &mut m, size_of_val(&m)) } != 0;
     ASKED.fetch_add(1, Relaxed);
-    found && m.State == MEM_COMMIT && m.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 && m.BaseAddress as usize + m.RegionSize >= va + bytes
+    found && m.State == MEM_COMMIT && m.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 && (m.BaseAddress as usize).saturating_add(m.RegionSize) >= end
+}
+
+/// How many of `most` bytes at `va` are readable, one at a time: an instruction may cross a
+/// boundary between two views of the image (one page each), and asking about its whole length
+/// in one region refused bytes the CPU had already fetched.
+fn readable_prefix(va: usize, most: usize) -> usize {
+    let mut n = 0;
+    while n < most && readable(va + n, 1) {
+        n += 1;
+    }
+    n
 }
 
 fn writable(va: usize, bytes: usize) -> bool {
-    writable_to(va, va + bytes) == Some(va + bytes)
+    let Some(end) = va.checked_add(bytes) else { return false };
+    writable_to(va, end) == Some(end)
 }
 
 /// Where the committed, writable memory that `va` lies in ends, at most `end`; None if `va`
@@ -574,10 +591,10 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     let n = match known.iter().find(|&&(at, n)| at == rip && n > 0) {
         Some(&(_, n)) => n,
         None => {
-            if !readable(rip, 1) {
+            let n = readable_prefix(rip, 16);
+            if n == 0 {
                 return 0;
             }
-            let n = (1..=16).rev().find(|&n| readable(rip, n)).unwrap_or(0);
             if remembers() {
                 let mut known = known;
                 known.rotate_right(1);
@@ -607,17 +624,36 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     match what {
         ConsoleOnly::Ud2 => return 0,
         ConsoleOnly::Clwb => {
-            // nothing to write back on the PC: patched to NOPs, no exception next time
-            use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
-            let mut old = 0u32;
-            let _one = PATCHING.lock().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: the instruction's own bytes, made writable for the patch and restored.
-            unsafe {
-                if VirtualProtect(rip as *const _, len, PAGE_EXECUTE_READWRITE, &mut old) != 0 {
-                    std::slice::from_raw_parts_mut(rip as *mut u8, len).fill(0x90);
-                    VirtualProtect(rip as *const _, len, old, &mut old);
-                }
+            // Nothing to write back on the PC: patched to NOPs, no exception next time.
+            // Through `patch`, which stores one 16-byte word atomically and flushes the
+            // instruction cache: another title thread may be running this same clwb while we
+            // replace it, and a byte-wise fill could be fetched half-written. `patch` takes
+            // the PATCHING lock itself, so it is not held here. A clwb crossing a 16-byte
+            // boundary is left as it is and emulated again, one exception each time.
+            macro_rules! nop {
+                ($n:literal) => {
+                    if len == $n
+                        // SAFETY: the instruction's own bytes, where the CPU just fetched them.
+                        && unsafe { patch::<$n>(rip, code[..$n].try_into().unwrap(), [0x90; $n]) }
+                    {
+                        #[cfg(feature = "diagnostics")]
+                        sites::patched();
+                    }
+                };
             }
+            nop!(4);
+            nop!(5);
+            nop!(6);
+            nop!(7);
+            nop!(8);
+            nop!(9);
+            nop!(10);
+            nop!(11);
+            nop!(12);
+            nop!(13);
+            nop!(14);
+            nop!(15);
+            nop!(16);
         }
         ConsoleOnly::Monitorx | ConsoleOnly::Mwaitx => {
             // Without a prefix, so 3 bytes: replaced, the next pass does not fault.
@@ -1059,13 +1095,13 @@ mod tests {
         }
     }
 
-    /// A loop of a form the stub lacks takes no room. It faults again at every pass, and
-    /// each try reserved a region of its own: here `cmp rax, rax`, which the decoder takes as
-    /// a loop against rax but the stub refuses.
+    /// `cmp rax, rax` is not a loop (its `jb` is not taken), so the decoder steps over the
+    /// clzero alone, and a loop of a form the stub lacks takes no room: it faults again at
+    /// every pass, and each try reserved a region of its own.
     #[test]
-    fn a_loop_the_stub_cannot_take_reserves_no_room() {
+    fn a_compare_against_rax_is_not_taken_as_a_loop() {
         let code = [0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x48, 0x39, 0xc0, 0x72, 0xf4];
-        assert_eq!(decode::decode(&code), Some((ConsoleOnly::ClzeroLoop { end_reg: 0 }, 12)));
+        assert_eq!(decode::decode(&code), Some((ConsoleOnly::Clzero, 3)));
         let page = [0u8; 64];
         let at = (page.as_ptr() as usize).next_multiple_of(16);
         let regions = || STUBS.lock().unwrap_or_else(|e| e.into_inner()).len();

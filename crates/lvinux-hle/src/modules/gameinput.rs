@@ -1232,6 +1232,24 @@ extern "system" fn timestamp(_: This) -> u64 {
     now()
 }
 
+/// `LVINUX_PCL_MARKERS=1`: send Streamline's controller-input-sample latency
+/// marker when a poll hands the title a reading it has not been given before
+/// (a new sample, not every poll). `eControllerInputSample` is the only live
+/// input marker (`eInputSample` is deprecated), so a keyboard or mouse
+/// reading marks too. Read once.
+static PCL_MARKERS: LazyLock<bool> =
+    LazyLock::new(|| std::env::var_os("LVINUX_PCL_MARKERS").is_some_and(|v| v == "1"));
+
+/// Per slot: the sequence of the newest reading marked as an input sample.
+/// A slot's sequences start at 1, so 0 means none marked yet.
+static MARKED: [AtomicU64; DEVICES] = [const { AtomicU64::new(0) }; DEVICES];
+
+/// Whether `sequence` is newer than the reading last marked in `marked`, and
+/// records it. The poll thread numbers a slot's readings consecutively.
+fn new_sample(marked: &AtomicU64, sequence: u64) -> bool {
+    marked.swap(sequence, Ordering::Relaxed) != sequence
+}
+
 extern "system" fn current_reading(
     this: This,
     kind: u32,
@@ -1264,7 +1282,24 @@ extern "system" fn current_reading(
         sequence = found.map(|r| r.sequence),
         "current reading"
     );
-    hand(out, found)
+    let hr = hand(out, found);
+    // Input sampling: the title has just been handed a reading. Mark a new
+    // sample (the poll thread numbers a slot's readings consecutively), not
+    // every poll of the same one, behind `LVINUX_PCL_MARKERS`.
+    if hr == S_OK
+        && *PCL_MARKERS
+        && let Some(reading) = found
+        && let Some(slot) = hub.index(reading.device)
+        && new_sample(&MARKED[slot], reading.sequence)
+    {
+        // `present_begins` marks the same frame (`frames_begun`), so the
+        // input and present markers share Streamline's frame token.
+        lvinux_gpu::streamline::pcl_marker(
+            lvinux_gpu::streamline::CONTROLLER_INPUT_SAMPLE,
+            lvinux_gpu::frames_begun(),
+        );
+    }
+    hr
 }
 
 /// The reading after (`forward`) or before `reference` on its device.
@@ -5652,6 +5687,15 @@ mod tests {
         assert!(lx < 0.0 && ly < 0.0);
         let (lx_inv, ly_inv) = map_drag_stick_fallback(10, -20, 2.5, true);
         assert!((lx_inv + lx).abs() < 1e-6 && (ly_inv + ly).abs() < 1e-6);
+    }
+
+    #[test]
+    fn an_input_sample_is_marked_once() {
+        let marked = AtomicU64::new(0);
+        assert!(new_sample(&marked, 1), "a slot's first reading is a new sample");
+        assert!(!new_sample(&marked, 1), "polling the same reading again is not");
+        assert!(new_sample(&marked, 2), "the next reading is");
+        assert!(!new_sample(&marked, 2));
     }
 }
 

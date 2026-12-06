@@ -163,29 +163,56 @@ fn relaunch_args(
     out
 }
 
-/// Splits the title's command-line tail into arguments, keeping double-quoted
-/// strings together (including empty ones). Windows command lines quote only
-/// with `"`: an apostrophe is ordinary text, as in `O'Brien`.
+/// Splits the title's command-line tail into arguments with the
+/// `CommandLineToArgvW` rules, keeping double-quoted strings together
+/// (including empty ones). Windows command lines quote only with `"`: an
+/// apostrophe is ordinary text, as in `O'Brien`. A run of backslashes before
+/// a quote is halved and the quote delimits; an odd run leaves the odd
+/// backslash and makes the quote literal (`2n` and `2n+1` in the CRT's rule).
 fn split_args(args: &str) -> Vec<String> {
+    let args: Vec<char> = args.chars().collect();
     let mut out = Vec::new();
     let mut current = String::new();
     let mut quoted = false;
     let mut started = false;
-    for c in args.chars() {
-        match c {
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            '\\' => {
+                let start = i;
+                while i < args.len() && args[i] == '\\' {
+                    i += 1;
+                }
+                let count = i - start;
+                if args.get(i) == Some(&'"') {
+                    current.extend(std::iter::repeat_n('\\', count / 2));
+                    if count % 2 == 0 {
+                        quoted = !quoted;
+                    } else {
+                        current.push('"');
+                    }
+                    i += 1;
+                } else {
+                    current.extend(std::iter::repeat_n('\\', count));
+                }
+                started = true;
+            }
             '"' => {
                 quoted = !quoted;
                 started = true;
+                i += 1;
             }
             c if !quoted && c.is_whitespace() => {
                 if started {
                     out.push(std::mem::take(&mut current));
                     started = false;
                 }
+                i += 1;
             }
             c => {
                 current.push(c);
                 started = true;
+                i += 1;
             }
         }
     }
@@ -373,6 +400,20 @@ mod tests {
         .map(Into::into)
         .into();
         assert_eq!(again, expected, "the requested exe and quoted args survive");
+    }
+
+    #[test]
+    fn arguments_split_with_the_windows_backslash_rules() {
+        // One backslash before a quote: the quote is literal, not a delimiter.
+        assert_eq!(split_args(r#"a\"b"#), [r#"a"b"#]);
+        // Two: one backslash, and the quote toggles quoting.
+        assert_eq!(split_args(r#"a\\"b"#), [r"a\b"]);
+        // Three: one backslash and a literal quote.
+        assert_eq!(split_args(r#"a\\\"b"#), [r#"a\"b"#]);
+        // A quoted argument keeps a literal quote and the spaces around it.
+        assert_eq!(split_args(r#""a b\" c"#), [r#"a b" c"#]);
+        // An apostrophe is ordinary text; empty quotes make an empty argument.
+        assert_eq!(split_args(r#""O'Brien" "" x"#), [r"O'Brien", "", "x"]);
     }
 
     #[test]

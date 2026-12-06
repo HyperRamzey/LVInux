@@ -611,7 +611,9 @@ $config = [ordered]@{
 
 # `play` reads the F1 menu's saved choices over its options (settings() in play.rs).
 $menuNotes = New-Object System.Collections.Generic.List[string]
-$menuFile = Join-Path $env:LOCALAPPDATA 'lvinux\lvinux-settings.txt'
+# `lvinux play` reads LVINUX_HOME\lvinux-settings.txt when LVINUX_HOME is set.
+$menuHome = if ($env:LVINUX_HOME) { $env:LVINUX_HOME } else { Join-Path $env:LOCALAPPDATA 'lvinux' }
+$menuFile = Join-Path $menuHome 'lvinux-settings.txt'
 if (Test-Path -LiteralPath $menuFile) {
     $saved = @{}
     foreach ($l in Get-Content -LiteralPath $menuFile) {
@@ -646,7 +648,9 @@ if ($Dlss -ne 'off') {
     $sl = @()
     if ($env:LVINUX_STREAMLINE_DIR) { $sl += $env:LVINUX_STREAMLINE_DIR }
     $here = Split-Path -Parent $lvinux
-    $sl += (Join-Path $env:LOCALAPPDATA 'lvinux\nvidia-sdk\Streamline\bin\x64'), (Join-Path $here 'nvidia-sdk\Streamline\bin\x64'), $here
+    $sl += (Join-Path $env:LOCALAPPDATA 'lvinux\nvidia-sdk\Streamline\bin\x64')
+    if ($env:LVINUX_HOME) { $sl += (Join-Path $env:LVINUX_HOME 'nvidia-sdk\Streamline\bin\x64') }
+    $sl += (Join-Path $here 'nvidia-sdk\Streamline\bin\x64'), $here
     if (-not ($sl | Where-Object { Test-Path -LiteralPath (Join-Path $_ 'sl.interposer.dll') })) {
         throw "no NVIDIA files (sl.interposer.dll) for -Dlss ${Dlss}: run 'lvinux get-dlss' first, or use -Dlss off"
     }

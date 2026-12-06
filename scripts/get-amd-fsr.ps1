@@ -8,6 +8,9 @@ param(
     [string]$Tag = 'v2.4.0',
     [string]$To = ''
 )
+# A failed Move-Item must stop the script: with the default (Continue) it went
+# on to report the stale file's size and "Done." with the wrong DLL in place.
+$ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 $bin = if ($To) { $To } else { Join-Path (Resolve-Path (Join-Path $PSScriptRoot '..')).Path 'amd-sdk\FidelityFX\bin' }
@@ -45,6 +48,8 @@ foreach ($name in $files.Keys) {
         throw "$name is not the file this build was tested with (SHA-256 $hash); not kept"
     }
     Move-Item $part $to -Force
+    $installed = (Get-FileHash $to -Algorithm SHA256).Hash
+    if ($installed -ne $files[$name]) { throw "$name did not land at ${to} (SHA-256 $installed)" }
     $len = (Get-Item $to).Length
     Write-Host ("  {0}  {1}" -f $name, $(if ($len -ge 1MB) { '{0:N1} MB' -f ($len / 1MB) } else { '{0:N0} KB' -f ($len / 1KB) }))
 }

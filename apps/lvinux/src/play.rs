@@ -287,7 +287,7 @@ pub(crate) struct Play {
     #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u32).range(1..=1000))]
     fps: u32,
     /// Add or override a switch, as often as needed: `--set LVINUX_X=1`.
-    #[arg(long = "set", value_name = "NAME=VALUE")]
+    #[arg(long = "set", value_name = "NAME=VALUE", value_parser = crate::switches::switch_arg)]
     more: Vec<String>,
     /// Make every shader before the title starts (`lvinux preload`, as the
     /// F1 menu's "PRELOAD SHADERS" does): a while, maybe long.
@@ -403,13 +403,20 @@ fn without_verbatim_prefix(path: &Path) -> PathBuf {
     }
 }
 
-/// `%LOCALAPPDATA%\lvinux`, or the folder `LVINUX_HOME` names.
+/// `%LOCALAPPDATA%\lvinux`, or the folder `LVINUX_HOME` names. Everything
+/// under it is written at a start (logs, settings, bindings, fetched SDKs), so
+/// it must be outside the source tree — `LVINUX_HOME=<repo>` would otherwise
+/// put game-derived files there (asset policy rule #1,
+/// `docs/asset-policy.md`).
 fn home() -> Result<PathBuf> {
-    if let Some(home) = lvinux_core::config::home_override() {
-        return Ok(home);
-    }
-    let base = std::env::var_os("LOCALAPPDATA").context("no %LOCALAPPDATA% to keep settings and logs in")?;
-    Ok(PathBuf::from(base).join("lvinux"))
+    let home = if let Some(home) = lvinux_core::config::home_override() {
+        home
+    } else {
+        let base = std::env::var_os("LOCALAPPDATA").context("no %LOCALAPPDATA% to keep settings and logs in")?;
+        PathBuf::from(base).join("lvinux")
+    };
+    lvinux_core::ensure_outside_repo(&home)?;
+    Ok(home)
 }
 
 /// `lvinux pads`: the pad settings `lvinux-settings.txt` holds (`LVINUX_PAD_BUTTONS`,
@@ -526,7 +533,9 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     let (mut dlss_on, mut framegen_x) = (false, None);
     if pc_fsr {
         set("LVINUX_PC_FSR", "1");
-        set("LVINUX_DLSS_MODE", "quality");
+        // The PC upscaler takes `--dlss`'s mode as its own, as play-foxhound.ps1
+        // does; with DLSS off, quality is the only size asked for.
+        set("LVINUX_DLSS_MODE", if dlss == "off" { "quality" } else { dlss });
     }
     if !pc_fsr && dlss != "off"
         && let Some(dir) = streamline
@@ -600,7 +609,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     set("LVINUX_MENU_FRAMEGEN", &menu_framegen.to_string());
     set("LVINUX_MENU_FG_TYPE", fg_type);
     set("LVINUX_MENU_FPS", &fps.to_string());
-    if !dlss_on {
+    if !dlss_on && !pc_fsr {
         let mut off = Vec::new();
         if fg_type != "dlss" && (framegen || o.framegen_ready && !o.no_framegen_ready) {
             off.push("FRAME GEN OFF: DLSS IS OFF (FSR 3 NEEDS DLSS'S UPSCALING)");
@@ -630,31 +639,14 @@ fn stamp(seconds: u64) -> String {
     format!("{year:04}{month:02}{day:02}-{:02}{:02}{:02}", rest / 3600, rest % 3600 / 60, rest % 60)
 }
 
-/// A new log file's name under `logs`, the ten newest of ours kept. The
-/// process id is part of it: two starts in one second (a test beside a
-/// player's own start, 2026-11-26) had the same name, and one of them was
-/// left without a log.
+/// A new log file's name under `logs`, the ten newest kept (see
+/// [`crate::logs`], ordered by modification time: the pre-2026-11-27 `play-`
+/// names and today's do not sort side by side).
 fn log_file(logs: &Path) -> Result<PathBuf> {
-    std::fs::create_dir_all(logs).with_context(|| format!("creating {}", logs.display()))?;
-    let mut old: Vec<PathBuf> = std::fs::read_dir(logs)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        // ("play-": the name before 2026-11-27; it sorts first, so goes first.)
-        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(LOG_PREFIX) || n.to_string_lossy().starts_with("play-")))
-        .collect();
-    old.sort();
-    for gone in old.iter().rev().skip(9) {
-        let _ = std::fs::remove_file(gone);
-    }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    Ok(logs.join(format!("{LOG_PREFIX}{}-{}.log", stamp(now), std::process::id())))
+    crate::logs::new_file(logs, &stamp(now), std::process::id())
+        .with_context(|| format!("creating {}", logs.display()))
 }
-
-/// The start of the built-in launcher's log names (scripts\play-foxhound.ps1's
-/// are `lvinux-nvidia-<date>-<time>.log`, kept apart from these).
-const LOG_PREFIX: &str = "lvinux-nvidia-play-";
 
 /// Runs the fetcher: NVIDIA's files from NVIDIA's GitHub into `to`.
 fn fetch(to: &Path) -> Result<()> {
@@ -1462,8 +1454,10 @@ fn quoted(text: &str) -> String {
 /// The arguments the warm-up and the F1 menu's restarts start the title
 /// again with (`LVINUX_MENU_ARGS`, after `& $env:LVINUX_MENU_PLAY` in PowerShell):
 /// this start's own options, so those given on the command line (`--series-s`,
-/// `--dlss`, `--framegen`, `--set` ...) are kept. Values saved in the F1 menu
-/// still win over them, as at every start. A preload is not asked again.
+/// `--dlss`, `--framegen`, `--set` ...) are kept. The F1 menu's saved console,
+/// resolution, DLSS and frame generation choices win over the plain options, as
+/// at every start; a `--set` switch wins over the saved file, since it is
+/// applied after the menu's lines. A preload is not asked again.
 fn restart_args(o: &Play) -> String {
     let mut args = vec!["play".to_owned(), "$env:LVINUX_MENU_EXE".to_owned()];
     if o.series_s {
@@ -1785,13 +1779,18 @@ mod tests {
         let mut options = options();
         options.fg_type = "fsr4".to_owned();
         options.framegen = Some(2);
-        let (settings, _) = settings(&options, &[], None);
-        assert_eq!(settings["LVINUX_PC_FSR"], "1");
-        assert_eq!(settings["LVINUX_FSR_FRAMEGEN"], "4");
-        assert_eq!(settings["LVINUX_DLSS_MODE"], "quality");
-        assert_eq!(settings["LVINUX_MENU_FRAMEGEN"], "2");
-        assert!(!settings.contains_key("LVINUX_DLSS"));
-        assert!(!settings.contains_key("LVINUX_FRAMEGEN"));
+        let (fsr4, _) = settings(&options, &[], None);
+        assert_eq!(fsr4["LVINUX_PC_FSR"], "1");
+        assert_eq!(fsr4["LVINUX_FSR_FRAMEGEN"], "4");
+        assert_eq!(fsr4["LVINUX_DLSS_MODE"], "quality");
+        assert_eq!(fsr4["LVINUX_MENU_FRAMEGEN"], "2");
+        assert!(!fsr4.contains_key("LVINUX_DLSS"));
+        assert!(!fsr4.contains_key("LVINUX_FRAMEGEN"));
+        // `--dlss` picks the PC upscaler's size too, as play-foxhound.ps1 does.
+        let mut performance = options.clone();
+        performance.dlss = "performance".to_owned();
+        let (settings, _) = settings(&performance, &[], None);
+        assert_eq!(settings["LVINUX_DLSS_MODE"], "performance");
     }
 
     #[test]
@@ -1806,6 +1805,10 @@ mod tests {
         // DLSS off chosen, at the game's own 720: only frame generation is lost
         let said = note(&o, "LVINUX_MENU_DLSS=off\r\nLVINUX_MENU_S_RES=720\r\n", Some(Path::new("x"))).unwrap();
         assert!(said.contains("FRAME GEN OFF") && !said.contains("SERIES S PICTURE"), "{said}");
+        // FSR 4 on AMD's PC upscaler: no DLSS, but frame generation is FSR 4's.
+        let mut o = options();
+        (o.fg_type, o.framegen, o.dlss) = ("fsr4".to_owned(), Some(2), "quality".to_owned());
+        assert_eq!(note(&o, "", None), None);
     }
 
     #[test]
@@ -1923,6 +1926,16 @@ LVINUX_MENU_S_RES=360
         assert_eq!((get("LVINUX_DLSS"), get("LVINUX_FRAMEGEN")), (None, None));
         assert_eq!(get("LVINUX_FRAME_INTERVAL_US"), Some("33333"));
         assert_eq!((get("LVINUX_AMBIENT"), get("LVINUX_NEW")), (Some("0"), Some("2")));
+    }
+
+    /// `--set` is applied after the F1 menu's lines, so it wins over them (the
+    /// plain options are the other way round: the menu's saved choices win).
+    #[test]
+    fn set_wins_over_the_menu_file() {
+        let mut o = options();
+        o.more = vec!["LVINUX_AMBIENT=1".to_owned()];
+        let (s, _) = settings(&o, &parse_menu("LVINUX_AMBIENT=0.5\r\n"), None);
+        assert_eq!(s["LVINUX_AMBIENT"], "1");
     }
 
     #[test]

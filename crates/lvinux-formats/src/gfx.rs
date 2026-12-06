@@ -265,8 +265,8 @@ pub struct Movie<'a> {
 
 impl<'a> Movie<'a> {
     /// Lists the tags of `bytes`. `None` when they are not an uncompressed
-    /// movie, the length in the header is not theirs, or a tag runs past
-    /// the end.
+    /// movie, the length in the header is not theirs, the frame rectangle
+    /// does not fit, or a tag runs past the end.
     #[must_use]
     pub fn parse(bytes: &'a [u8]) -> Option<Self> {
         if !names_movie(bytes.first_chunk()?, bytes.len()) {
@@ -276,6 +276,9 @@ impl<'a> Movie<'a> {
         // frame rate and the frame count follow it.
         let field_bits = usize::from(bytes.get(8)? >> 3);
         let first = 8 + (5 + 4 * field_bits).div_ceil(8) + 4;
+        if first > bytes.len() {
+            return None;
+        }
         let tags = tags(bytes, first..bytes.len())?;
         let mut shape_counts = HashMap::new();
         let shapes = tags.iter().filter(|tag| tag.code == DEFINE_SHAPE_3);
@@ -659,6 +662,23 @@ mod tests {
         assert_eq!(tags(&bytes, 0..1), None);
         let huge = [0xFF, 0x09, 0xFF, 0xFF, 0xFF, 0xFF];
         assert_eq!(tags(&huge, 0..huge.len()), None);
+    }
+
+    #[test]
+    fn a_header_too_short_for_the_frame_rectangle_is_refused() {
+        // The RECT width byte says 31-bit fields, so the rectangle needs 17
+        // bytes after the header, but the movie is only 9 bytes long.
+        let short = b"GFX\x0b\x09\0\0\0\xf8".to_vec();
+        assert!(Movie::parse(&short).is_none());
+
+        // The same header with room for the rectangle, rate and frame count
+        // (and an end tag after them) parses.
+        let mut long = short.clone();
+        long.extend([0; 20]);
+        long.extend(tag(END, &[]));
+        let len = u32::try_from(long.len()).unwrap().to_le_bytes();
+        long[4..8].copy_from_slice(&len);
+        assert!(Movie::parse(&long).is_some());
     }
 
     #[test]

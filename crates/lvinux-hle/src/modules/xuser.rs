@@ -156,8 +156,9 @@ extern "system" fn get_state(_: This, _: Handle, out: *mut u32) -> HRESULT {
     put(out, 0)
 }
 /// The user's gamertag as the component asked for (`XUserGamertagComponent`):
-/// it has no suffix, so the modern suffix is empty and every other component
-/// (classic, modern, unique modern) is the name itself.
+/// it has no suffix, so the modern suffix is empty and every other valid
+/// component (classic, modern, unique modern) is the name itself. The enum
+/// is only 0..=3; anything else is an invalid argument.
 extern "system" fn get_gamertag(
     _: This,
     _: Handle,
@@ -169,7 +170,8 @@ extern "system" fn get_gamertag(
     const MODERN_SUFFIX: u32 = 2;
     let text = match component {
         MODERN_SUFFIX => "",
-        _ => GAMERTAG,
+        0..=3 => GAMERTAG,
+        _ => return xasync::E_INVALIDARG,
     };
     put_string(text, size, buffer, used)
 }
@@ -594,6 +596,14 @@ mod tests {
         assert_eq!(
             get(this, handle, 0, 2, name.as_mut_ptr(), &mut used),
             E_NOT_SUFFICIENT_BUFFER
+        );
+        // The modern suffix (2) is the empty string; a value past the enum
+        // is an invalid argument, not a silent gamertag.
+        assert_eq!(get(this, handle, 2, 16, name.as_mut_ptr(), &mut used), S_OK);
+        assert_eq!(&name[..used], b"\0");
+        assert_eq!(
+            get(this, handle, 4, 16, name.as_mut_ptr(), &mut used),
+            xasync::E_INVALIDARG
         );
 
         type Age = extern "system" fn(This, Handle, *mut u32) -> HRESULT;

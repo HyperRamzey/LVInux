@@ -65,6 +65,7 @@ const RESOURCE_IIDS: [Iid; 4] = [
     PAGEABLE_IIDS[2],
 ];
 
+const KIB_4: u64 = 4 << 10;
 const KIB_64: u64 = 64 << 10;
 const MIB_4: u64 = 4 << 20;
 
@@ -203,6 +204,17 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
     .ok()
 }
 
+/// D3D12's resource placement alignments: 0, 4 KiB (small resources),
+/// 64 KiB and 4 MiB.
+fn resource_alignment(alignment: u64) -> bool {
+    matches!(alignment, 0 | KIB_4 | KIB_64 | MIB_4)
+}
+
+/// D3D12's heap alignments: 0, 64 KiB and 4 MiB.
+fn heap_alignment(alignment: u64) -> bool {
+    matches!(alignment, 0 | KIB_64 | MIB_4)
+}
+
 /// Bytes and alignment a resource takes: buffers their width (64 KiB
 /// aligned), textures their console layout (formats it does not know:
 /// every mip of every array slice and sample, packed, 64 KiB aligned),
@@ -238,11 +250,18 @@ fn footprint(desc: &ResourceDesc) -> Option<AllocationInfo> {
     if bytes == 0 {
         return None;
     }
-    let minimum = if desc.sample_count > 1 { MIB_4 } else { KIB_64 };
-    let alignment = desc.alignment.max(minimum);
-    if !alignment.is_power_of_two() {
+    // Anything outside D3D12's set is an invalid description.
+    if !resource_alignment(desc.alignment) {
         return None;
     }
+    let minimum = if desc.sample_count > 1 { MIB_4 } else { KIB_64 };
+    // A small resource keeps its 4 KiB alignment; every other request takes
+    // at least the default placement alignment.
+    let alignment = if desc.alignment == KIB_4 && desc.sample_count <= 1 {
+        KIB_4
+    } else {
+        desc.alignment.max(minimum)
+    };
     Some(AllocationInfo {
         size: bytes.checked_next_multiple_of(KIB_64)?,
         alignment,
@@ -253,10 +272,10 @@ fn footprint(desc: &ResourceDesc) -> Option<AllocationInfo> {
 /// alignment. Unknown formats can use the generic size estimate for resource
 /// allocation, but the estimate cannot prove that title memory is absent.
 fn layout_footprint(desc: &ResourceDesc, layout: &texture::Texture) -> Option<AllocationInfo> {
-    let alignment = desc.alignment.max(layout.alignment);
-    if !alignment.is_power_of_two() {
+    if !resource_alignment(desc.alignment) {
         return None;
     }
+    let alignment = desc.alignment.max(layout.alignment);
     Some(AllocationInfo { size: layout.size.checked_next_multiple_of(alignment)?, alignment })
 }
 
@@ -794,24 +813,29 @@ pub(crate) fn view_format(this: This) -> Option<u32> {
 /// typeless depth resources.
 pub(crate) const DEPTH_FORMATS: [(u32, u32); 4] = [(20, 19), (40, 39), (45, 44), (55, 53)];
 
-/// Mip levels, the full chain for 0.
-fn mip_count(desc: &ResourceDesc) -> u32 {
+/// Mip levels, the full chain for 0. `pub(crate)` for `list.rs`, whose
+/// destination-level arithmetic must read a description the same way.
+pub(crate) fn mip_count(desc: &ResourceDesc) -> u32 {
+    match desc.mip_levels {
+        0 => full_mip_count(desc),
+        n => u32::from(n),
+    }
+}
+
+/// The levels of the full chain (`MipLevels` 0): one for each halving of the
+/// largest dimension, down to 1.
+fn full_mip_count(desc: &ResourceDesc) -> u32 {
     let depth = if desc.dimension == TEXTURE_3D {
         u64::from(desc.depth_or_array_size)
     } else {
         1
     };
-    match desc.mip_levels {
-        0 => {
-            64 - desc
-                .width
-                .max(u64::from(desc.height))
-                .max(depth)
-                .max(1)
-                .leading_zeros()
-        }
-        n => u32::from(n),
-    }
+    64 - desc
+        .width
+        .max(u64::from(desc.height))
+        .max(depth)
+        .max(1)
+        .leading_zeros()
 }
 
 #[repr(C)]
@@ -950,17 +974,25 @@ impl PlacedFootprint {
 fn subresource(desc: &ResourceDesc, index: u32) -> Option<(PlacedFootprint, u32, u64)> {
     const PITCH: u64 = 256;
     if desc.dimension == BUFFER {
+        let pitch = desc.width.checked_next_multiple_of(PITCH)?;
         let footprint = PlacedFootprint {
             offset: 0,
             format: 0,
             width: u32::try_from(desc.width).ok()?,
             height: 1,
             depth: 1,
-            row_pitch: u32::try_from(desc.width.next_multiple_of(PITCH)).ok()?,
+            row_pitch: u32::try_from(pitch).ok()?,
         };
         return (index == 0).then_some((footprint, 1, desc.width));
     }
+    // An explicit level count past the full chain is an invalid
+    // description: all-ones, not a plausible footprint (and a shift by 64
+    // would panic in a diagnostic build).
+    let full = full_mip_count(desc);
     let mips = mip_count(desc);
+    if mips == 0 || mips > full {
+        return None;
+    }
     let slices = if desc.dimension == TEXTURE_3D {
         1
     } else {
@@ -968,33 +1000,40 @@ fn subresource(desc: &ResourceDesc, index: u32) -> Option<(PlacedFootprint, u32,
     };
     let mip = index % mips;
     let plane = index / mips / slices;
-    let depth_stencil = matches!(desc.format, 19..=22 | 44..=47);
+    // The console's 16-bit depth with stencil (118-120) is two planes too:
+    // R16 depth and R8 stencil, as its shaders write 16-bit steps.
+    let depth_stencil = matches!(desc.format, 19..=22 | 44..=47 | 118..=120);
     // Each plane contains all the mip levels and array slices. Depth and
     // stencil copies use separate formats and 512-byte row alignment.
     let (format, pitch_alignment) = match (depth_stencil, plane) {
-        (true, 0) => (39, 512), // DXGI_FORMAT_R32_TYPELESS
-        (true, 1) => (60, 512), // DXGI_FORMAT_R8_TYPELESS
+        (true, 0) if (118..=120).contains(&desc.format) => (53, 512), // DXGI_FORMAT_R16_TYPELESS
+        (true, 0) => (39, 512),                                      // DXGI_FORMAT_R32_TYPELESS
+        (true, 1) => (60, 512),                                      // DXGI_FORMAT_R8_TYPELESS
         (false, 0) => (desc.format, PITCH),
         _ => return None,
     };
     let (element, block_width, block_height) = texel_block(format)?;
-    let width = (desc.width >> mip).max(1).next_multiple_of(block_width);
+    let width = (desc.width >> mip)
+        .max(1)
+        .checked_next_multiple_of(block_width)?;
     let height = (u64::from(desc.height) >> mip)
         .max(1)
-        .next_multiple_of(block_height);
+        .checked_next_multiple_of(block_height)?;
     let depth = if desc.dimension == TEXTURE_3D {
-        (u32::from(desc.depth_or_array_size) >> mip).max(1)
+        // In 64 bits: the shift is bounded by the full chain of the largest
+        // dimension, which may be the width.
+        u32::try_from((u64::from(desc.depth_or_array_size) >> mip).max(1)).ok()?
     } else {
         1
     };
-    let row_size = width / block_width * element;
+    let row_size = (width / block_width).checked_mul(element)?;
     let footprint = PlacedFootprint {
         offset: 0,
         format,
         width: u32::try_from(width).ok()?,
         height: u32::try_from(height).ok()?,
         depth,
-        row_pitch: u32::try_from(row_size.next_multiple_of(pitch_alignment)).ok()?,
+        row_pitch: u32::try_from(row_size.checked_next_multiple_of(pitch_alignment)?).ok()?,
     };
     Some((footprint, u32::try_from(height / block_height).ok()?, row_size))
 }
@@ -1022,12 +1061,23 @@ pub(crate) extern "system" fn copyable_footprints(
         let one = desc.and_then(|d| subresource(d, first + i));
         let (layout, row_count, row_size) = match one {
             Some((mut footprint, row_count, row_size)) => {
-                let offset = end.next_multiple_of(PLACEMENT);
-                footprint.offset = base.wrapping_add(offset);
-                let pitch = u64::from(footprint.row_pitch);
-                let lines = u64::from(row_count) * u64::from(footprint.depth);
-                end = offset + pitch * lines.saturating_sub(1) + row_size;
-                (footprint, row_count, row_size)
+                let placed = end.checked_next_multiple_of(PLACEMENT).and_then(|offset| {
+                    let pitch = u64::from(footprint.row_pitch);
+                    let lines = u64::from(row_count).checked_mul(u64::from(footprint.depth))?;
+                    let span = pitch.checked_mul(lines.saturating_sub(1))?.checked_add(row_size)?;
+                    offset.checked_add(span).map(|next| (offset, next))
+                });
+                match placed {
+                    Some((offset, next)) => {
+                        footprint.offset = base.wrapping_add(offset);
+                        end = next;
+                        (footprint, row_count, row_size)
+                    }
+                    None => {
+                        known = false;
+                        (NO_FOOTPRINT, u32::MAX, u64::MAX)
+                    }
+                }
             }
             None => {
                 known = false;
@@ -1187,18 +1237,48 @@ fn place<'a>(
             };
         };
         tracing::debug!(?desc, ?one, "allocation info");
-        let offset = total.size.next_multiple_of(one.alignment);
+        // Each resource's size is padded to its own alignment before the
+        // next begins, and the aggregate is rounded to the largest
+        // alignment: Microsoft's example, two 64 KiB resources and one 4 MiB
+        // one give 12 MiB with the large one in the middle, 8 MiB otherwise.
+        let placed = one.size.checked_next_multiple_of(one.alignment).and_then(|size| {
+            let offset = total.size.checked_next_multiple_of(one.alignment)?;
+            let end = offset.checked_add(size)?;
+            Some((size, offset, end))
+        });
+        let Some((size, offset, end)) = placed else {
+            tracing::warn!(?desc, "allocation size overflows");
+            each(
+                i,
+                AllocationInfo1 {
+                    offset: u64::MAX,
+                    alignment: 0,
+                    size: u64::MAX,
+                },
+            );
+            return AllocationInfo {
+                size: u64::MAX,
+                alignment: 0,
+            };
+        };
         each(
             i,
             AllocationInfo1 {
                 offset,
                 alignment: one.alignment,
-                size: one.size,
+                size,
             },
         );
-        total.size = offset + one.size;
+        total.size = end;
         total.alignment = total.alignment.max(one.alignment);
     }
+    let Some(size) = total.size.checked_next_multiple_of(total.alignment) else {
+        return AllocationInfo {
+            size: u64::MAX,
+            alignment: 0,
+        };
+    };
+    total.size = size;
     total
 }
 
@@ -1264,7 +1344,9 @@ fn resource_attributes(info: AllocationInfo, heap_kind: u32) -> u64 {
     const DEFAULT_HEAP: u32 = 1;
     let pages: u64 = if info.size >= 2 << 20 { 2 } else { 1 };
     let memory: u64 = if heap_kind == DEFAULT_HEAP { 1 } else { 3 };
-    let alignment = u64::from(info.alignment.max(1).trailing_zeros());
+    // Bits 24-28 hold log2 of the alignment: a 4 GiB alignment would set
+    // bit 32, the memory-type field's first bit.
+    let alignment = u64::from(info.alignment.max(1).trailing_zeros().min(31));
     GRAPHICS_ALLOCATOR | pages << 14 | alignment << 24 | memory << 29
 }
 
@@ -1354,7 +1436,7 @@ pub(crate) extern "system" fn create_heap(
         flags = format_args!("{:#x}", desc.flags),
         "heap"
     );
-    if desc.alignment != 0 && !desc.alignment.is_power_of_two() {
+    if !heap_alignment(desc.alignment) {
         return E_INVALIDARG;
     }
     let info = AllocationInfo {
@@ -2124,11 +2206,11 @@ fn alias_with<R>(this: This, found: impl FnOnce(This) -> R) -> Option<R> {
 /// textures that read as noise or black where the title rendered them.
 #[cfg(windows)]
 fn placed_inside_target(address: u64, this: This) {
-    let hit = {
-        let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-        targets.range(..address).next_back().map(|(&start, &other)| (start, other))
-    };
-    let Some((start, other)) = hit else {
+    // Held to the end: a texture leaves the table and is freed in its
+    // `Drop`, so the target must not be dereferenced after the guard goes
+    // (as `alias_with`).
+    let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((start, other)) = targets.range(..address).next_back().map(|(&start, &other)| (start, other)) else {
         return;
     };
     let (r, o) = (resource(this), resource(other as This));
@@ -2426,7 +2508,7 @@ fn hosted_with(
             KINDS[0].fetch_add(1, Relaxed);
             KINDS[1].fetch_add(host.bytes, Relaxed);
         }
-        if r.host.gone.load(Relaxed) {
+        if r.host.gone.swap(false, Relaxed) {
             KINDS[4].fetch_add(1, Relaxed);
             KINDS[5].fetch_add(host.bytes, Relaxed);
         }
@@ -2609,10 +2691,6 @@ fn room_allowed(credited: bool, budget: u64, used: u64, guard_on: bool) -> bool 
     credited && !(guard_on && real_budget_blocks(credited, budget, used))
 }
 
-/// `LVINUX_TEXTURE_FIRST_UPLOAD_MB` (default 128, 0..=512), the bounded
-/// allowance over the normal 72% line for slots that draw black until they
-/// have a host texture. 0 keeps the old strict line.
-#[cfg(windows)]
 /// The bytes of the card's budget first uploads leave free
 /// (`LVINUX_TEXTURE_KEEP_FREE_MB`, default 512; 0: no such reserve, as
 /// before). A run that ran to its budget had the driver refuse a command
@@ -2646,6 +2724,9 @@ fn dynamic_texture_cap(memory: Option<[u64; 4]>) -> Option<u64> {
     Some(budget.saturating_sub(keep).saturating_sub(others))
 }
 
+/// `LVINUX_TEXTURE_FIRST_UPLOAD_MB` (default 128, 0..=512), the bounded
+/// allowance over the normal 72% line for slots that draw black until they
+/// have a host texture. 0 keeps the old strict line.
 fn first_upload_allowance_mb() -> u64 {
     static ALLOWANCE_MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *ALLOWANCE_MB.get_or_init(|| {
@@ -2686,7 +2767,7 @@ pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64) -> b
     // A card that runs out of its budget mid-frame has the driver refuse a
     // command list and the run ends there (2026-11-30: 8 GiB card, texture
     // copies 5.1 GiB of 7.4 GiB, "a host command list did not reset
-    // (0x8007000E)"). Keep `LVINUX_TEXTURE_KEEP_FREE_MB` (1 GiB by
+    // (0x8007000E)"). Keep `LVINUX_TEXTURE_KEEP_FREE_MB` (512 MB by
     // default, 0: off as before) of the card's budget free: the cap for the
     // host copies is what the budget leaves after the other card bytes
     // (render targets, buffers, scratch) and that reserve, so it moves with
@@ -2699,13 +2780,10 @@ pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64) -> b
             return false;
         }
     }
-    // One look at the free part of the texture heaps: the same bytes are
-    // subtracted from `used` below, and are what a placed texture takes before
-    // a new block is asked for (pool.rs `texture_room`).
+    // One look at the free part of the texture heaps: the bytes a placed
+    // texture takes before a new block is asked for (pool.rs `texture_room`),
+    // and what the over-budget decision weighs below (issue #1496).
     let free_blocks = crate::pool::texture_room();
-    let counted = memory.map_or(0, |[_, used, ..]| {
-        used.saturating_sub(free_blocks) + crate::shadow::card_room_kept() + targets_room_kept(memory)
-    });
     let why = first_upload_decision(
         memory,
         reserve,
@@ -2713,7 +2791,6 @@ pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64) -> b
         texture_budget_limit().is_some(),
         mb,
         filled,
-        counted,
         free_blocks,
         // Only looked at over budget (issue #1496); a walk of every block's
         // ranges under the pool's lock otherwise.
@@ -2760,7 +2837,6 @@ fn first_upload_decision(
     explicit_limit: bool,
     allowance_mb: u64,
     filled: u64,
-    _counted: u64,
     free_blocks: u64,
     widest_free: u64,
 ) -> FirstUpload {
@@ -2795,8 +2871,7 @@ fn first_upload_decision(
     // charging the upload to that sum refused 60,000 faces in five seconds,
     // though nothing they needed would have grown the card's use. Only bytes
     // past the free blocks can ask for a new heap; those still have to fit
-    // under the budget. `counted` is kept for diagnostics and the line, not
-    // charged twice.
+    // under the budget.
     //
     // `free_blocks` overstates that room, though: it counts pieces given back
     // that rest for 2.5 s (pool.rs `REST`) and free space split into ranges
@@ -3207,6 +3282,18 @@ pub(crate) fn copy_state(this: This) -> Option<(u8, u64, u64)> {
 /// pages, some 20,000 questions), one per level and array slice more for
 /// one that is not. Not measured: a tenth to half a second is expected,
 /// and the line says what it took. No line is begun while one is walking.
+/// Clears the card accounting line's `WALKING` when the walk ends: on a
+/// panic too, which used to leave the line off for the rest of the run.
+#[cfg(windows)]
+struct Walking(&'static std::sync::atomic::AtomicBool);
+
+#[cfg(windows)]
+impl Drop for Walking {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 #[cfg(windows)]
 pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>, gone: Vec<(u64, u64)>) {
     use std::sync::atomic::Ordering::Relaxed;
@@ -3248,6 +3335,7 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
     let video = crate::host::host().and_then(|h| h.video_memory());
     let noted_us = began.elapsed().as_micros() as u64;
     let walk = move || {
+        let _walking = Walking(&WALKING);
         fn texels(m: &texture::Mip) -> u64 {
             u64::from(m.width) * u64::from(m.height) * u64::from(m.depth)
         }
@@ -3356,7 +3444,6 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
              {made} made in all; noting took {noted_us} us on the frame's thread, the walk {walk_ms} ms on its own; of the host \
              copies {by_level_n} are made level by level and hold {by_level_mb} MB of tiles (in the MB alive, not in the levels not mapped)"
         );
-        WALKING.store(false, Relaxed);
     };
     if std::thread::Builder::new().name("card accounting".into()).spawn(walk).is_err() {
         WALKING.store(false, Relaxed);
@@ -3672,8 +3759,13 @@ pub(crate) fn let_go_idle() {
         }
         let gone = {
             let mut made = if unmapped_only {
-                let Ok(made) = r.host.made.try_lock() else { continue };
-                made
+                match r.host.made.try_lock() {
+                    Ok(made) => made,
+                    // A panic left the lock poisoned; the copy is still
+                    // reclaimable (as `grow_small` recovers it).
+                    Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) => continue,
+                }
             } else {
                 r.host.made.lock().unwrap_or_else(|e| e.into_inner())
             };
@@ -4827,19 +4919,8 @@ pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
 }
 
 /// A host texture like the title's: same description, in GPU memory,
-/// without the console's layout and flags.
-#[cfg(windows)]
-#[allow(dead_code)]
-fn host_texture(
-    desc: &ResourceDesc,
-    state: u32,
-    clear: *const c_void,
-) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
-    host_texture_as(desc, state, clear, false, None).map(|(t, _)| t)
-}
-
-/// [`host_texture`]; `reserved`: without memory of its own, to be given
-/// tiles level by level (`crate::tiles`).
+/// without the console's layout and flags. `reserved`: without memory of its
+/// own, to be given tiles level by level (`crate::tiles`).
 #[cfg(windows)]
 fn host_texture_as(
     desc: &ResourceDesc,
@@ -5619,10 +5700,22 @@ pub(crate) fn host_target<'a>(this: This, sub: u32) -> Option<(&'a windows::Win3
         return None;
     }
     let r = resource(this);
-    let levels = u32::from(r.desc.mip_levels).max(1);
+    // `MipLevels` 0 is the full chain, not one level.
+    let levels = mip_count(&r.desc).max(1);
     // SAFETY: a live texture.
     let d = unsafe { texture.GetDesc() };
-    let host_levels = u32::from(d.MipLevels).max(1);
+    let host_levels = if d.MipLevels == 0 {
+        let depth = if d.Dimension == windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+            u32::from(d.DepthOrArraySize)
+        } else {
+            1
+        };
+        // 64 bits: `Width` is a u64, and the chain of a 1-texel side is 1.
+        64 - d.Width.max(u64::from(d.Height)).max(u64::from(depth)).max(1).leading_zeros()
+    } else {
+        u32::from(d.MipLevels)
+    }
+    .max(1);
     let slices = if d.Dimension == windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE3D {
         1
     } else {
@@ -5684,14 +5777,38 @@ pub(crate) fn placed_twins(this: This) -> Vec<(This, u32)> {
     map.range((address, [0; 14])..=(address, [u32::MAX; 14]))
         .filter(|&((_, k), &r)| {
             r != this as usize
+                // The same dimension (word 0: 2D, 3D, buffer) and sample
+                // count (word 9), not just the same extents.
+                && k[0] == words[0]
+                && k[9] == words[9]
                 && (k[4], k[5], k[6]) == (words[4], words[5], words[6])
                 && k[7] & 0xFFFF == words[7] & 0xFFFF
                 && (1..=words[7] >> 16).contains(&(k[7] >> 16))
                 && block(k[8]).is_some()
                 && block(k[8]) == block(words[8])
         })
-        .map(|((_, k), &r)| (r as This, k[7] >> 16))
+        .map(|((_, k), &r)| (r as This, placed_levels(k)))
         .collect()
+}
+
+/// The levels of a placed description ([`ResourceDesc`] read as words), the
+/// full chain for `MipLevels` 0: the same count [`mip_count`] gives the
+/// title's own description, so a twin whose `MipLevels` is 0 is not taken
+/// for one level.
+#[cfg(windows)]
+fn placed_levels(k: &[u32; 14]) -> u32 {
+    let levels = k[7] >> 16;
+    if levels > 0 {
+        return levels;
+    }
+    let width = u64::from(k[4]) | (u64::from(k[5]) << 32);
+    let height = u64::from(k[6]);
+    let depth = if k[0] == TEXTURE_3D {
+        u64::from(k[7] & 0xFFFF)
+    } else {
+        1
+    };
+    64 - width.max(height).max(depth).max(1).leading_zeros()
 }
 
 /// The resource for a texture placed at `address` with the resource
@@ -5883,15 +6000,23 @@ extern "system" fn resource_query(this: This, iid: *const Iid, out: *mut This) -
 pub(crate) extern "system" fn resource_release(this: This) -> u32 {
     object::release_boxed::<Resource>(this)
 }
-/// Memory is always mapped (subresources are not told apart yet); a null
+/// Memory is always mapped, subresource 0's pointer at the resource's
+/// start. The console's tiled layout gives no offset for another
+/// subresource here, so `Map` of one fails (`E_INVALIDARG`, an invalid
+/// subresource) rather than hand back level 0's memory for it. A null
 /// `out` only asks for residency.
-extern "system" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *mut u8) -> HRESULT {
+extern "system" fn map(this: This, sub: u32, _read: *const c_void, out: *mut *mut u8) -> HRESULT {
+    if sub != 0 {
+        return E_INVALIDARG;
+    }
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a pointer.
         unsafe { out.write(resource(this).data()) };
     }
     S_OK
 }
+/// The memory is mapped for the resource's life: there is no written range
+/// to record, and `Unmap` drops nothing.
 extern "system" fn unmap(_: This, _sub: u32, _written: *const c_void) {}
 extern "system" fn resource_desc(this: This, out: *mut ResourceDesc) {
     if !out.is_null() {
@@ -8089,7 +8214,6 @@ float4 lit() : SV_Target { return 1.0; }
                 false,
                 128,
                 filled,
-                counted,
                 blocks,
                 blocks
             ),
@@ -8131,7 +8255,6 @@ float4 lit() : SV_Target { return 1.0; }
                 false,
                 128,
                 filled,
-                counted_old,
                 blocks,
                 blocks
             ),
@@ -8145,7 +8268,6 @@ float4 lit() : SV_Target { return 1.0; }
                 false,
                 128,
                 filled,
-                counted_new,
                 blocks,
                 blocks
             ),
@@ -8163,7 +8285,6 @@ float4 lit() : SV_Target { return 1.0; }
                 false,
                 128,
                 filled,
-                counted_new,
                 blocks,
                 blocks
             ),
@@ -8181,11 +8302,8 @@ float4 lit() : SV_Target { return 1.0; }
         let budget = 7070 * MIB;
         let used = 7743 * MIB;
         let free_blocks = 893 * MIB;
-        let buffers = 59 * MIB;
-        let targets = 407 * MIB;
         let filled = 1922 * MIB;
         let reserve = MIB;
-        let counted = used - free_blocks + buffers + targets;
         assert!(used >= budget && free_blocks >= reserve);
         assert_eq!(
             super::first_upload_decision(
@@ -8195,13 +8313,12 @@ float4 lit() : SV_Target { return 1.0; }
                 false,
                 128,
                 filled,
-                counted,
                 free_blocks,
                 free_blocks
             ),
             super::FirstUpload::Allow
         );
-        // The window's cap is the free blocks, not zero from `budget - counted`.
+        // The window's cap is the free blocks, not zero from a counted total.
         let cap = super::first_upload_headroom_from(
             Some([budget, used, 0, 0]),
             128,
@@ -8234,7 +8351,6 @@ float4 lit() : SV_Target { return 1.0; }
                 false,
                 128,
                 filled,
-                0,
                 free_blocks,
                 widest,
             )
@@ -8271,7 +8387,7 @@ float4 lit() : SV_Target { return 1.0; }
         let free = 10 * MIB;
         let filled = 100 * MIB;
         let decide = |bytes, widest| {
-            super::first_upload_decision(memory, bytes, false, false, 128, filled, 0, free, widest)
+            super::first_upload_decision(memory, bytes, false, false, 128, filled, free, widest)
         };
         assert_eq!(decide(free, free), super::FirstUpload::Allow);
         assert_eq!(decide(free + 1, free), super::FirstUpload::WholeCard);
@@ -8288,29 +8404,29 @@ float4 lit() : SV_Target { return 1.0; }
         let memory = Some([budget, 6172 * MIB, 539 * MIB, 149 * MIB]);
         let ceiling = super::room_line(budget).saturating_add(128 * MIB).min(budget / 100 * 80);
         assert_eq!(
-            super::first_upload_decision(memory, 0, false, true, 128, 0, 0, 0, 0),
+            super::first_upload_decision(memory, 0, false, true, 128, 0, 0, 0),
             super::FirstUpload::ExplicitBudget
         );
         assert_eq!(
-            super::first_upload_decision(None, 0, false, false, 128, 0, 0, 0, 0),
+            super::first_upload_decision(None, 0, false, false, 128, 0, 0, 0),
             super::FirstUpload::NoMemory
         );
         assert_eq!(
-            super::first_upload_decision(memory, 0, false, false, 0, 0, 0, 0, 0),
+            super::first_upload_decision(memory, 0, false, false, 0, 0, 0, 0),
             super::FirstUpload::AllowanceOff
         );
         assert_eq!(
-            super::first_upload_decision(memory, 0, false, false, 128, ceiling, 0, 0, 0),
+            super::first_upload_decision(memory, 0, false, false, 128, ceiling, 0, 0),
             super::FirstUpload::FilledCeiling
         );
         // 880 MiB past the 6,172 MiB in use needs a new block and reaches the
         // 7,051 MiB budget; a byte that fits in free blocks would not.
         assert_eq!(
-            super::first_upload_decision(memory, 880 * MIB, false, false, 128, 0, 0, 0, 0),
+            super::first_upload_decision(memory, 880 * MIB, false, false, 128, 0, 0, 0),
             super::FirstUpload::WholeCard
         );
         assert_eq!(
-            super::first_upload_decision(memory, 0, true, false, 128, ceiling, budget, 0, 0),
+            super::first_upload_decision(memory, 0, true, false, 128, ceiling, 0, 0),
             super::FirstUpload::Allow
         );
     }
@@ -8860,13 +8976,127 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(
             out2,
             AllocationInfo {
-                size: lin_off + linear_fp.size,
+                // The aggregate is rounded to the largest alignment.
+                size: (lin_off + linear_fp.size).next_multiple_of(KIB_64),
                 alignment: KIB_64,
             }
         );
         assert_eq!(each3[0].offset, 0);
         assert_eq!(each3[1].offset, buf_off);
         assert_eq!(each3[2].offset, lin_off);
+    }
+
+    /// Microsoft's `GetResourceAllocationInfo` example: two tiny 64 KiB
+    /// resources and one tiny 4 MiB one give 12 MiB with the 4 MiB one in
+    /// the middle, 8 MiB with it first. Each size is padded to its own
+    /// alignment and the aggregate to the largest.
+    #[test]
+    fn a_placed_chain_pads_each_size_to_its_alignment() {
+        let small = || ResourceDesc { alignment: KIB_64, ..buffer(1) };
+        let large = || ResourceDesc { alignment: MIB_4, ..buffer(1) };
+        let mut each = Vec::new();
+        let total = place([small(), large(), small()].iter(), |i, info| each.push((i, info)));
+        assert_eq!(
+            total,
+            AllocationInfo {
+                size: 12 << 20,
+                alignment: MIB_4,
+            }
+        );
+        assert_eq!(each.iter().map(|&(i, _)| i).collect::<Vec<_>>(), [0, 1, 2]);
+        assert_eq!(
+            each.iter().map(|&(_, one)| one.offset).collect::<Vec<_>>(),
+            [0, 4 << 20, 8 << 20]
+        );
+        assert_eq!(
+            each.iter().map(|&(_, one)| one.size).collect::<Vec<_>>(),
+            [KIB_64, MIB_4, KIB_64]
+        );
+
+        each.clear();
+        let total = place([large(), small(), small()].iter(), |i, info| each.push((i, info)));
+        assert_eq!(
+            total,
+            AllocationInfo {
+                size: 8 << 20,
+                alignment: MIB_4,
+            }
+        );
+        let offsets: Vec<u64> = each.iter().map(|&(_, one)| one.offset).collect();
+        assert_eq!(offsets, [0, 4 << 20, (4 << 20) + KIB_64]);
+        assert_eq!(
+            each.iter().map(|&(_, one)| one.size).collect::<Vec<_>>(),
+            [MIB_4, KIB_64, KIB_64]
+        );
+    }
+
+    /// The console's 16-bit depth with stencil (118-120) is two planes on
+    /// the host: R16 depth and R8 stencil, each 512-byte pitched, not one
+    /// combined 3-byte plane.
+    #[test]
+    fn a_16_bit_depth_texture_has_a_depth_and_a_stencil_plane() {
+        let desc = texture(256, 256, 118, 1);
+        let (depth, rows, row_size) = subresource(&desc, 0).expect("the depth plane");
+        assert_eq!((depth.format, depth.row_pitch), (53, 512));
+        assert_eq!((row_size, rows), (512, 256));
+        let (stencil, rows, row_size) = subresource(&desc, 1).expect("the stencil plane");
+        assert_eq!((stencil.format, stencil.row_pitch), (60, 512));
+        assert_eq!((row_size, rows), (256, 256));
+        assert!(subresource(&desc, 2).is_none(), "a third plane");
+    }
+
+    /// A title's explicit level count past the full chain is an invalid
+    /// description: no footprint (all-ones to the caller), not a shift of 64
+    /// or a footprint of zeros.
+    #[test]
+    fn a_level_count_past_the_full_chain_has_no_footprint() {
+        let too_many = ResourceDesc { mip_levels: 1000, ..texture(256, 256, 28, 1) };
+        assert!(subresource(&too_many, 0).is_none());
+        // The full chain of 256 is 9 levels; 9 is still valid.
+        assert!(subresource(&ResourceDesc { mip_levels: 9, ..texture(256, 256, 28, 1) }, 8).is_some());
+        assert!(subresource(&ResourceDesc { mip_levels: 9, ..texture(256, 256, 28, 1) }, 9).is_none());
+    }
+
+    /// A twin description whose `MipLevels` is 0 has the full chain, not
+    /// one level: [`placed_levels`] reads it as [`mip_count`] reads the
+    /// title's. Words: dimension 0, width 4/5, height 6, depth|levels 7.
+    #[cfg(windows)]
+    #[test]
+    fn a_twin_with_no_level_count_has_the_full_chain() {
+        let mut words = [0u32; 14];
+        words[0] = 3; // TEXTURE_2D
+        words[4] = 256;
+        words[6] = 256;
+        assert_eq!(placed_levels(&words), 9, "256x256, MipLevels 0");
+        words[7] = 5 << 16;
+        assert_eq!(placed_levels(&words), 5, "an explicit count");
+        words[0] = TEXTURE_3D;
+        words[4] = 1;
+        words[6] = 1;
+        words[7] = 64; // depth 64, MipLevels 0
+        assert_eq!(placed_levels(&words), 7, "64 deep");
+    }
+
+    /// Only D3D12's placement alignments are accepted: 0/4 KiB/64 KiB/4 MiB
+    /// for a resource, 0/64 KiB/4 MiB for a heap. 128 KiB used to be taken
+    /// (and 4 GiB overflowed the allocator's 5-bit log2 field).
+    #[test]
+    fn only_d3d12_placement_alignments_are_accepted() {
+        assert!(resource_alignment(0));
+        assert!(resource_alignment(KIB_4));
+        assert!(resource_alignment(KIB_64));
+        assert!(resource_alignment(MIB_4));
+        assert!(!resource_alignment(128 << 10));
+        assert!(!resource_alignment(1 << 30));
+        assert!(!resource_alignment(1 << 32));
+        assert!(heap_alignment(0) && heap_alignment(KIB_64) && heap_alignment(MIB_4));
+        assert!(!heap_alignment(KIB_4), "a heap is never 4 KiB aligned");
+        assert!(!heap_alignment(128 << 10));
+        assert!(footprint(&ResourceDesc { alignment: 128 << 10, ..buffer(1) }).is_none());
+        assert_eq!(
+            footprint(&ResourceDesc { alignment: KIB_4, ..buffer(1) }).map(|f| f.alignment),
+            Some(KIB_4)
+        );
     }
 
     /// A copy into title subresource `sub` lands in the host copy's level
@@ -8902,7 +9132,9 @@ float4 lit() : SV_Target { return 1.0; }
         use windows::Win32::Graphics::Direct3D12::{
             D3D12_FEATURE_DATA_FORMAT_INFO, D3D12_FEATURE_FORMAT_INFO, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
         };
-        let host = crate::host::host().expect("D3D12 test device");
+        let Some(host) = crate::host::host() else {
+            return;
+        };
         struct Texture(This);
         impl Drop for Texture {
             fn drop(&mut self) {

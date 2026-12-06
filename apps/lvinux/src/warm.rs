@@ -54,6 +54,32 @@ fn done_names<'a>(text: &'a str, marks: &str) -> HashSet<&'a str> {
     text.lines().filter_map(|line| line.split_once(' ').filter(|(of, _)| *of == marks).map(|(_, name)| name)).collect()
 }
 
+/// Writes the done lines for `taken` only when the library save reported success: a mark
+/// promises the saved `host-pipelines.bin` has the pipeline, and a later pass trusts it. On
+/// a failed save nothing is written, and the folder and the count of unmarked pipelines are
+/// said instead.
+fn write_marks(
+    saved: bool,
+    taken: &[usize],
+    names: &std::collections::HashMap<usize, String>,
+    marks: &str,
+    out: &mut impl Write,
+    library_dir: &Path,
+) -> std::io::Result<()> {
+    if saved {
+        for name in taken.iter().filter_map(|n| names.get(n)) {
+            writeln!(out, "{marks} {name}")?;
+        }
+    } else {
+        eprintln!(
+            "host pipeline library not saved to {}: {} pipelines left unmarked",
+            library_dir.display(),
+            taken.len()
+        );
+    }
+    Ok(())
+}
+
 /// The pipelines of `candidates` (numbers in the file) to make: those whose
 /// name (`names`, parallel to `candidates`) is not in `done` (unless
 /// `again`), each name once, and those with no name (made as before: one
@@ -359,7 +385,8 @@ fn fill_library(
     const SAVE_EVERY: usize = 1000;
     let began = Instant::now();
     let cfg = lvinux_core::Config::load()?;
-    known::use_library(cfg.cache_subdir("shaders")?);
+    let library_dir = cfg.cache_subdir("shaders")?;
+    known::use_library(library_dir.clone());
     let threads = std::env::var("LVINUX_WARM_LIBRARY_THREADS")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
@@ -370,11 +397,8 @@ fn fill_library(
     let flush = || {
         // Taken before the save: everything in the list was stored before it was put there.
         let taken = std::mem::take(&mut *lock(&pending));
-        known::keep_library();
-        let mut out = lock(done_out);
-        for name in taken.iter().filter_map(|n| names.get(n)) {
-            let _ = writeln!(out, "{marks} {name}");
-        }
+        let saved = known::keep_library();
+        let _ = write_marks(saved, &taken, names, marks, &mut *lock(done_out), &library_dir);
     };
     println!("host pipeline library: making {} pipelines on {threads} threads", made.len());
     std::thread::scope(|s| {
@@ -427,7 +451,8 @@ fn library_workers(jobs: Option<usize>, pipelines: usize) -> usize {
 pub fn into_library(jobs: Option<usize>) -> Result<()> {
     let dir = folder()?;
     let cfg = lvinux_core::Config::load()?;
-    known::use_library(cfg.cache_subdir("shaders")?);
+    let library_dir = cfg.cache_subdir("shaders")?;
+    known::use_library(library_dir.clone());
     let keys = known::keys(&dir);
     let read = |file: &str| std::fs::read_to_string(dir.join(file)).unwrap_or_default();
     let (bad, early, slow) = (read("warm-bad.txt"), read("early-pipelines.txt"), read("slow-pipelines.txt"));
@@ -463,13 +488,17 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
             });
         }
     });
-    known::keep_library();
-    println!(
-        "{} of {} in the pipeline library in {:.0} s",
-        made.load(Ordering::Relaxed),
-        all.len(),
-        began.elapsed().as_secs_f64()
-    );
+    let saved = known::keep_library();
+    let (made, total) = (made.load(Ordering::Relaxed), all.len());
+    if saved {
+        println!("{made} of {total} in the pipeline library in {:.0} s", began.elapsed().as_secs_f64());
+    } else {
+        // What this pass made is in this process only: say so rather than report it kept.
+        eprintln!(
+            "the pipeline library was not saved to {}: {made} of {total} made this pass are not kept",
+            library_dir.display()
+        );
+    }
     Ok(())
 }
 
@@ -583,6 +612,19 @@ mod tests {
         assert_eq!(library_workers(Some(64), 3), 3);
         assert_eq!(library_workers(Some(2), 9), 2);
         assert_eq!(library_workers(Some(0), 1), 1);
+    }
+
+    /// A mark promises the saved library has the pipeline: without a save none is
+    /// written, so a later pass makes those pipelines again instead of trusting them.
+    #[test]
+    fn marks_are_written_only_after_a_save() {
+        let names: std::collections::HashMap<usize, String> = [(1, "a".to_owned()), (2, "b".to_owned())].into();
+        let mut saved = Vec::new();
+        write_marks(true, &[1, 2], &names, "m", &mut saved, std::path::Path::new("lib")).unwrap();
+        assert_eq!(String::from_utf8(saved).unwrap(), "m a\nm b\n");
+        let mut unsaved = Vec::new();
+        write_marks(false, &[1, 2], &names, "m", &mut unsaved, std::path::Path::new("lib")).unwrap();
+        assert!(unsaved.is_empty(), "{}", String::from_utf8_lossy(&unsaved));
     }
 
     #[test]

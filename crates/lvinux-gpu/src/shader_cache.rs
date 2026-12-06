@@ -1091,7 +1091,6 @@ mod tests {
             "LVINUX_PROBE",
             "LVINUX_REF_VS",
             "LVINUX_REF_PS",
-            "LVINUX_SHADER_SOURCE_HASH",
             "LVINUX_SHADER_SWITCHES",
             "LVINUX_REQUIRE_HW_GPU",
         ];

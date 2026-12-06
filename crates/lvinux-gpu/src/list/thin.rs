@@ -125,6 +125,8 @@ impl Front {
         {
             recording.abandoned.store(true, Release);
         }
+        // The tail is never translated now: what it names is ours to drop.
+        reclaim(&self.words);
         self.words.clear();
         self.last = None;
     }
@@ -447,7 +449,15 @@ impl Recording {
 impl Drop for Recording {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
-        give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
+        // Chunks handed over but never translated (the recording was let go
+        // of first) still name boxes of ours; `kept` ones were walked by
+        // [`translate`], which took them.
+        let mut streams: Vec<Vec<u64>> = inner.chunks.drain(..).collect();
+        for stream in &streams {
+            reclaim(stream);
+        }
+        streams.extend(std::mem::take(&mut inner.kept));
+        give_back(streams);
         if inner.back != 0 {
             if !inner.closed {
                 // Left in the middle.
@@ -466,6 +476,30 @@ fn give_back(streams: Vec<Vec<u64>>) {
             s.clear();
             words.push(s);
         }
+    }
+}
+
+/// Drops the boxed upload blocks and work of ours a stream that will not be
+/// translated names. [`translate`] takes them as it walks a stream; a
+/// recording let go of before then ([`Front::leave`], [`Recording::drop`])
+/// would otherwise leak one box per occurrence.
+fn reclaim(stream: &[u64]) {
+    let mut i = 0;
+    while i < stream.len() {
+        let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
+        if i + 1 + len > stream.len() {
+            break;
+        }
+        if let Some(&word) = stream.get(i + 1) {
+            if op == UPLOAD {
+                // SAFETY: made by `allocate_upload`, named once.
+                drop(unsafe { Box::from_raw(word as *mut Upload) });
+            } else if op == EXTERNAL {
+                // SAFETY: made by `put_external`, named once.
+                drop(unsafe { Box::from_raw(word as *mut super::External) });
+            }
+        }
+        i += 1 + len;
     }
 }
 

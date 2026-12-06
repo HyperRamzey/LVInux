@@ -120,21 +120,29 @@ const VERBATIM: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u1
 /// host's MAX_PATH limit (248 characters for a directory, 260 for a file).
 const LONG: usize = 248;
 
+/// The `\\?\` form of a host root. Windows rejects `\\?\` before a UNC path;
+/// the verbatim spelling of one is `\\?\UNC\server\share`.
+fn verbatim_root(root: &[u16]) -> Vec<u16> {
+    if root.starts_with(&VERBATIM) {
+        return root.to_vec();
+    }
+    match root.strip_prefix(&[u16::from(b'\\'); 2][..]) {
+        Some(unc) => {
+            let mut out = VERBATIM.to_vec();
+            out.extend("UNC\\".encode_utf16());
+            out.extend_from_slice(unc);
+            out
+        }
+        None => [&VERBATIM[..], root].concat(),
+    }
+}
+
 /// `root` and the title's `tail` as a `\\?\` path. That form turns off the
 /// host's own clean-up, so `/` becomes `\` and `.` and `..` are resolved
 /// here (`..` stops at the root).
 fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
     let backslash = u16::from(b'\\');
-    let mut out = if root.starts_with(&VERBATIM) {
-        root.to_vec()
-    } else if let Some(unc) = root.strip_prefix(&[backslash; 2][..]) {
-        let mut out = VERBATIM.to_vec();
-        out.extend("UNC\\".encode_utf16());
-        out.extend_from_slice(unc);
-        out
-    } else {
-        [&VERBATIM[..], root].concat()
-    };
+    let mut out = verbatim_root(root);
     while out.last() == Some(&backslash) {
         out.pop();
     }
@@ -201,14 +209,16 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
         out.push(0);
         return Some(out);
     }
+    // The host root in the form the title's path needs: a verbatim title
+    // path keeps `\\?\`, including `\\?\UNC\...` for a UNC root.
+    let host_root = if prefix.is_empty() { root.to_vec() } else { verbatim_root(root) };
     // `..` stops at the drive's root, as it does on the console and in the
     // verbatim form above. The host's own clean-up of a plain path clamps
     // `..` at the host volume's root instead, so a title path with enough of
     // them would leave the folder the drive stands for (a save file written
     // beside its own).
     if let Some((parts, trailing)) = clean_path(tail) {
-        let mut out = prefix.to_vec();
-        out.extend_from_slice(root);
+        let mut out = host_root.clone();
         for part in parts {
             out.push(b'\\'.into());
             out.extend_from_slice(part);
@@ -219,8 +229,7 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
         out.push(0);
         return Some(out);
     }
-    let mut out = prefix.to_vec();
-    out.extend_from_slice(root);
+    let mut out = host_root;
     // `X:` and `X:name` are relative to the root.
     if !tail.first().is_some_and(|c| SEPARATORS.contains(c)) {
         out.push(b'\\'.into());
@@ -767,13 +776,19 @@ fn narrow_ptr(host: &Option<Vec<u8>>, title: *const c_char) -> *const c_char {
 /// A volume root on a virtual drive (`G:\`) as the root of the host volume
 /// its folder is on (`C:\`); calls that want a root refuse a folder.
 fn host_volume_root(path: &mut Option<Vec<u16>>) {
-    if let Some(host) = path
-        && let [letter, colon, sep, ..] = host[..]
-        && colon == u16::from(b':')
-        && SEPARATORS.contains(&sep)
-    {
-        *host = vec![letter, colon, sep, 0];
+    let Some(host) = path.as_deref() else {
+        return;
+    };
+    // A translated verbatim root (`\\?\C:\folder`) reaches these calls in
+    // that form; the drive is behind the prefix, and the call wants a root.
+    let body = host.strip_prefix(&VERBATIM[..]).unwrap_or(host);
+    let [letter, colon, sep, ..] = body else {
+        return;
+    };
+    if *colon != u16::from(b':') || !SEPARATORS.contains(sep) {
+        return;
     }
+    *path = Some(vec![*letter, *colon, *sep, 0]);
 }
 
 pub extern "system" fn SetCurrentDirectoryW(path: *const u16) -> i32 {
@@ -1365,13 +1380,11 @@ pub extern "system" fn ReadFile(
     done
 }
 
-/// The host CRT reads large requests straight into the caller's buffer
-/// through the kernel, whose write fails on a guarded block instead of
-/// faulting into the guard. So the bytes are read beside, a chunk at a time
-/// (a caller may ask for far more than the file holds), and copied in from
-/// user mode, where a guarded block faults into the guard like the title's
-/// own writes. Returns the items read, as the CRT does; the bytes of a
-/// partial last item are copied too, as the CRT leaves them.
+/// The host CRT reads straight into the caller's buffer through the kernel.
+/// The destination is opened for the duration of the call (`kernel_writing`),
+/// so a block the GPU side has left guarded does not fail the kernel's write;
+/// the guard is re-armed when `fread` returns, exactly as for [`ReadFile`].
+/// Returns the items read, as the CRT does.
 pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File) -> usize {
     let _writing = lvinux_gpu::kernel_writing(buffer as usize, size.saturating_mul(count));
     host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize)(
@@ -1767,6 +1780,27 @@ mod tests {
         assert_eq!(
             verbatim(&w(r"\\server\share\")[..15], &w("/x/../../y")[..10]),
             w(r"\\?\UNC\server\share\y")[..22].to_vec()
+        );
+        // A verbatim title path over a UNC host root takes the `\\?\UNC\`
+        // spelling, not `\\?\\\server`.
+        mount_at('h', Path::new(r"\\server\share"));
+        assert_eq!(
+            tr(r"\\?\H:\folder\file".into()),
+            Some(r"\\?\UNC\server\share\folder\file".into())
+        );
+    }
+
+    #[test]
+    fn a_verbatim_root_reduces_to_its_drive() {
+        let mut p = Some(w(r"\\?\C:\folder\file"));
+        host_volume_root(&mut p);
+        assert_eq!(p.as_deref().map(text), Some(r"C:\".into()));
+        // A UNC root is not a drive; it is left alone.
+        let mut p = Some(w(r"\\?\UNC\server\share\folder"));
+        host_volume_root(&mut p);
+        assert_eq!(
+            p.as_deref().map(text),
+            Some(r"\\?\UNC\server\share\folder".into())
         );
     }
 

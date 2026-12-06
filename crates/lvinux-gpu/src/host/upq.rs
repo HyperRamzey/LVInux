@@ -92,7 +92,11 @@ fn make_queue(device: &ID3D12Device) -> Option<Queue> {
     };
     match made {
         Ok(q) => {
-            tracing::info!("LVINUX_UPLOAD_QUEUE=1: independent buffer copy queue ready");
+            match threshold() {
+                Some(0) => tracing::info!("LVINUX_UPLOAD_QUEUE=1: independent buffer copy queue ready"),
+                Some(mib) => tracing::info!("LVINUX_UPLOAD_QUEUE at {} MiB: independent buffer copy queue ready", mib >> 20),
+                None => tracing::info!("independent buffer copy queue ready"),
+            }
             Some(q)
         }
         Err(e) => {

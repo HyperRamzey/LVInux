@@ -35,10 +35,13 @@ const MOST_TEXTURE_DROP: u32 = 2;
 /// `LVINUX_TEXTURE_DETAIL` is read once, at the first look.
 static FIRST_LOOK: std::sync::Once = std::sync::Once::new();
 
-/// Bytes of title memory the drop has kept out of host copies since the
-/// start. For [`ask_texture_drop`]'s line alone: `levels_from(base)` already
-/// makes `host.bytes`, `KINDS`, `HELD` and `room()` weigh the copy that was
-/// made, so accounting reads no second counter.
+/// Bytes of title memory kept out of host copies when they were made since
+/// the start, cumulative: a copy later replaced by a finer one (the player
+/// turning texture detail down again) does not subtract what the coarser one
+/// avoided, so the figure is "avoided at copy time", not a current saving.
+/// For [`ask_texture_drop`]'s line alone: `levels_from(base)` already makes
+/// `host.bytes`, `KINDS`, `HELD` and `room()` weigh the copy that was made,
+/// so accounting reads no second counter.
 static NOT_COPIED: AtomicU64 = AtomicU64::new(0);
 
 /// Counts bytes of title memory a host copy did not read for the player's
@@ -47,7 +50,8 @@ pub(crate) fn note_not_copied(bytes: u64) {
     NOT_COPIED.fetch_add(bytes, Relaxed);
 }
 
-/// Bytes of title memory the drop has kept out of host copies since the start.
+/// Bytes of title memory kept out of the host copies made since the start
+/// (cumulative, "avoided at copy time": see [`NOT_COPIED`]).
 pub(crate) fn not_copied() -> u64 {
     NOT_COPIED.load(Relaxed)
 }
@@ -63,7 +67,7 @@ pub fn ask_texture_drop(levels: u32) {
     }
     TEXTURE_DROP.store(levels, Relaxed);
     tracing::info!(
-        "texture detail: host copies begin {levels} level(s) below the title's choice ({} MB of title memory not copied so far)",
+        "texture detail: host copies begin {levels} level(s) below the title's choice ({} MB of title memory kept out of copies made so far)",
         not_copied() >> 20
     );
     #[cfg(windows)]

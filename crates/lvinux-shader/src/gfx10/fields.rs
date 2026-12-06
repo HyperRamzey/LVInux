@@ -406,7 +406,13 @@ impl Instruction {
                 }
             }
             Encoding::Flat | Encoding::Global | Encoding::Scratch => {
-                let saddr = (w1 >> 16 & 0x7F) as u8;
+                // 0x7f disables the SGPR base exactly as `NULL` does (RDNA2
+                // ISA Table 102). LLVM's gfx10 encoder writes `NULL` for the
+                // off form; 0x7f is the gfx9/ISA spelling.
+                let saddr = match (w1 >> 16 & 0x7F) as u8 {
+                    0x7F => NULL,
+                    code => code,
+                };
                 let glc = bit(w0, 16);
                 let n = data_dwords(name);
                 let (load, atomic) = (name.contains("_load_"), name.contains("_atomic_"));
@@ -875,5 +881,38 @@ fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
         whole + 2 * derivs.div_ceil(2) + packed.div_ceil(2)
     } else {
         whole + 2 * derivs + packed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::gfx10::{decode, Encoding, Fields, Operand, NULL};
+
+    /// A global or scratch load with SADDR disabled. LLVM's gfx10 encoder
+    /// writes `NULL` for the off form; the ISA also allows 0x7f, and both must
+    /// decode as an address in VGPRs with no SGPR base.
+    #[test]
+    fn saddr_0x7f_decodes_as_off_like_null() {
+        for (seg, encoding, name) in [
+            (1u32, Encoding::Scratch, "scratch_load_dword"),
+            (2u32, Encoding::Global, "global_load_dword"),
+        ] {
+            // Encoding 0x37 at 31:26, load_dword (12) at 24:18, segment at
+            // 15:14; the second dword is vaddr v1 with SADDR 0x7f.
+            let words = [0xDC30_0000u32 | seg << 14, 0x007F_0001, 0xBF81_0000];
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let inst = &decode(&code).unwrap()[0];
+            assert_eq!(inst.encoding, encoding);
+            assert_eq!(inst.name(), Some(name));
+            let Fields::Flat { addr, saddr, .. } = inst.fields(false) else {
+                panic!("{:?}", inst.fields(false));
+            };
+            // The address takes the VGPR pair for a global and one VGPR
+            // (a 32-bit offset) for scratch; the base dword count follows.
+            let (addr_dwords, saddr_dwords) = if seg == 2 { (2, 2) } else { (1, 1) };
+            assert_eq!(addr, Some(Operand::Vector { reg: 1, dwords: addr_dwords }));
+            assert_eq!(saddr, Some(Operand::Scalar { code: NULL, dwords: saddr_dwords }));
+            assert!(inst.text(false).ends_with(", off"), "{}", inst.text(false));
+        }
     }
 }

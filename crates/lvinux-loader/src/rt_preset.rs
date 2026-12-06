@@ -391,8 +391,9 @@ unsafe fn apply_at(base: usize, size: usize, site_at: usize, which: Which) -> Pa
         return Patched::Differs;
     };
 
-    // The entry starts 0x60 into a page and spans two, so both endpoints are made
-    // writable and each original protection is kept for the restore (as frame_rate does).
+    // The entry starts 0x860 into its page (`PRESET_AT & 0xfff`) and ends in the same
+    // one (`0x860 + PRESET_LEN = 0x960`), so both endpoints are made writable and each
+    // original protection is kept for the restore (as frame_rate does).
     let mut saved: [(usize, u32); 2] = [(0, 0); 2];
     let mut saved_len = 0;
     for page in [at, at + PRESET_LEN - 1] {

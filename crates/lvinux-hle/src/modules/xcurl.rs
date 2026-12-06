@@ -547,7 +547,14 @@ const CURLUE_OK: UrlCode = 0;
 const CURLUE_BAD_HANDLE: UrlCode = 1;
 const CURLUE_BAD_PARTPOINTER: UrlCode = 2;
 const CURLUE_MALFORMED_INPUT: UrlCode = 3;
+const CURLUE_BAD_PORT_NUMBER: UrlCode = 4;
 const CURLUE_UNKNOWN_PART: UrlCode = 9;
+
+/// `curl_url_set` flags this build honours (curl 7.76 `urlapi.h` values).
+const CURLU_DEFAULT_SCHEME: c_uint = 1 << 2;
+const CURLU_URLENCODE: c_uint = 1 << 7;
+const CURLU_APPENDQUERY: c_uint = 1 << 8;
+const CURLU_GUESS_SCHEME: c_uint = 1 << 9;
 /// The "no such part" code of part `index`: `CURLUE_NO_SCHEME` (10) and on
 /// for scheme, user, password, options, host and port, then query and
 /// fragment; the zone id answers as the options do.
@@ -563,6 +570,106 @@ fn no_part(index: usize) -> UrlCode {
 const URL: c_int = 0;
 const PARTS: usize = 11;
 
+/// `Curl_isunreserved`: the bytes `CURLU_URLENCODE` copies through unchanged.
+fn unreserved(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
+}
+
+/// `CURLU_URLENCODE` for one part, as curl 7.76's `curl_url_set` does it:
+/// spaces become `+` in a query, `/` survives in a path, and the first `=`
+/// survives in an appended query.
+fn encode_part(value: &str, plus: bool, skip_slash: bool, skip_first_equals: bool) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(value.len());
+    let mut first_equals = skip_first_equals;
+    for &b in value.as_bytes() {
+        if b == b' ' && plus {
+            out.push('+');
+        } else if unreserved(b) || (b == b'/' && skip_slash) || (b == b'=' && first_equals) {
+            if b == b'=' {
+                first_equals = false;
+            }
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0xf) as usize] as char);
+        }
+    }
+    out
+}
+
+/// `CURLU_URLENCODE` for a whole URL's path, as curl 7.76's `strcpy_url`
+/// does it: printable bytes pass, a space is `%20` before `?` and `+` after.
+fn encode_whole_path(path: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(path.len());
+    let mut before_query = true;
+    for &b in path.as_bytes() {
+        match b {
+            b'?' => {
+                before_query = false;
+                out.push('?');
+            }
+            b' ' if before_query => out.push_str("%20"),
+            b' ' => out.push('+'),
+            b if b < 0x20 || b == 0x7f || b >= 0x80 => {
+                out.push('%');
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0xf) as usize] as char);
+            }
+            b => out.push(b as char),
+        }
+    }
+    out
+}
+
+/// The port syntax of curl 7.76's `Curl_parse_port`: decimal only, 1..=65535,
+/// with leading zeroes dropped.
+fn port_number(text: &str) -> Option<u32> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: u32 = text.parse().ok()?;
+    (1..=0xffff).contains(&n).then_some(n)
+}
+
+/// A `CURLUPART_PORT` value as curl 7.76 accepts it: `strtol`-style leading
+/// digits in range, and anything after them is malformed rather than a port.
+fn port_part(text: &str) -> Result<u32, UrlCode> {
+    let text = text.strip_prefix('+').unwrap_or(text);
+    let digits = text.bytes().take_while(|b| b.is_ascii_digit()).count();
+    let n: u64 = text
+        .get(..digits)
+        .and_then(|d| d.parse().ok())
+        .ok_or(CURLUE_BAD_PORT_NUMBER)?;
+    if n == 0 || n > 0xffff {
+        return Err(CURLUE_BAD_PORT_NUMBER);
+    }
+    if digits != text.len() {
+        return Err(CURLUE_MALFORMED_INPUT);
+    }
+    Ok(n as u32)
+}
+
+/// The legacy `CURLU_GUESS_SCHEME` table.
+fn guess_scheme(host: &str) -> &'static str {
+    let host = host.to_ascii_lowercase();
+    for (prefix, scheme) in [
+        ("ftp.", "ftp"),
+        ("dict.", "dict"),
+        ("ldap.", "ldap"),
+        ("imap.", "imap"),
+        ("smtp.", "smtp"),
+        ("pop3.", "pop3"),
+    ] {
+        if host.starts_with(prefix) {
+            return scheme;
+        }
+    }
+    "http"
+}
+
 #[derive(Clone, Default)]
 pub struct Url {
     /// By `CURLUPart` (the whole URL, 0, is made of the others).
@@ -571,9 +678,16 @@ pub struct Url {
 
 impl Url {
     /// `scheme://[user[:password]@]host[:port][/path][?query][#fragment]`.
-    fn parse(&mut self, url: &str) -> bool {
-        let Some((scheme, rest)) = url.split_once("://") else {
-            return false;
+    /// A URL without a scheme is accepted when `flags` names one
+    /// (`CURLU_DEFAULT_SCHEME`, `CURLU_GUESS_SCHEME`), as curl does.
+    fn parse(&mut self, url: &str, flags: c_uint) -> UrlCode {
+        let explicit = url.split_once("://");
+        let had_scheme = explicit.is_some();
+        let (scheme, rest) = match explicit {
+            Some((scheme, rest)) => (Some(scheme), rest),
+            None if flags & CURLU_DEFAULT_SCHEME != 0 => (Some("https"), url),
+            None if flags & CURLU_GUESS_SCHEME != 0 => (None, url),
+            None => return CURLUE_MALFORMED_INPUT,
         };
         let (rest, fragment) = rest.split_once('#').map_or((rest, None), |(a, b)| (a, Some(b)));
         let (rest, query) = rest.split_once('?').map_or((rest, None), |(a, b)| (a, Some(b)));
@@ -583,24 +697,70 @@ impl Url {
             Some(u) => u.split_once(':').map_or((Some(u), None), |(a, b)| (Some(a), Some(b))),
             None => (None, None),
         };
-        let (host, port) = match host_port.rsplit_once(':') {
-            Some((h, p)) if !p.contains(']') && p.bytes().all(|b| b.is_ascii_digit()) => (h, Some(p)),
-            _ => (host_port, None),
+        // The port rule of curl 7.76's `Curl_parse_port`: a colon with
+        // nothing after it is dropped when the URL had a scheme, a first
+        // character that is not a digit is a bad port, and the number is
+        // decimal 1..=65535 with leading zeroes removed.
+        let (host, port) = if host_port.starts_with('[') {
+            let Some(end) = host_port.find(']') else {
+                return CURLUE_MALFORMED_INPUT;
+            };
+            let (host, after) = host_port.split_at(end + 1);
+            match after {
+                "" => (host, None),
+                _ => {
+                    let Some(port) = after.strip_prefix(':') else {
+                        return CURLUE_MALFORMED_INPUT;
+                    };
+                    if port.is_empty() {
+                        if !had_scheme {
+                            return CURLUE_BAD_PORT_NUMBER;
+                        }
+                        (host, None)
+                    } else {
+                        match port_number(port) {
+                            Some(port) => (host, Some(port.to_string())),
+                            None => return CURLUE_BAD_PORT_NUMBER,
+                        }
+                    }
+                }
+            }
+        } else if let Some((host, port)) = host_port.split_once(':') {
+            if port.is_empty() {
+                if !had_scheme {
+                    return CURLUE_BAD_PORT_NUMBER;
+                }
+                (host, None)
+            } else if !port.as_bytes()[0].is_ascii_digit() {
+                return CURLUE_BAD_PORT_NUMBER;
+            } else {
+                match port_number(port) {
+                    Some(port) => (host, Some(port.to_string())),
+                    None => return CURLUE_BAD_PORT_NUMBER,
+                }
+            }
+        } else {
+            (host_port, None)
         };
         if host.is_empty() {
-            return false;
+            return CURLUE_MALFORMED_INPUT;
         }
+        let scheme = scheme.map(str::to_owned).unwrap_or_else(|| guess_scheme(host).to_owned());
         let owned = |s: Option<&str>| s.map(str::to_owned);
         self.parts = Default::default();
-        self.parts[1] = Some(scheme.to_owned());
+        self.parts[1] = Some(scheme);
         self.parts[2] = owned(user);
         self.parts[3] = owned(password);
         self.parts[5] = Some(host.to_owned());
-        self.parts[6] = owned(port);
-        self.parts[7] = Some(path.to_owned());
+        self.parts[6] = port;
+        self.parts[7] = Some(if flags & CURLU_URLENCODE != 0 {
+            encode_whole_path(path)
+        } else {
+            path.to_owned()
+        });
         self.parts[8] = owned(query);
         self.parts[9] = owned(fragment);
-        true
+        CURLUE_OK
     }
 
     fn whole(&self) -> Option<String> {
@@ -650,8 +810,10 @@ pub extern "C" fn curl_url_dup(u: *mut Url) -> *mut Url {
     url(u).map_or(std::ptr::null_mut(), |u| Box::into_raw(Box::new(u.clone())))
 }
 /// `curl_url_set(url, part, content, flags)`: a whole URL is split into its
-/// parts; null content clears a part.
-pub extern "C" fn curl_url_set(u: *mut Url, what: c_int, content: *const c_char, _flags: c_uint) -> UrlCode {
+/// parts; null content clears a part. Honours `CURLU_DEFAULT_SCHEME`,
+/// `CURLU_GUESS_SCHEME`, `CURLU_URLENCODE` and `CURLU_APPENDQUERY` for the
+/// parts curl applies them to, and validates ports as curl does.
+pub extern "C" fn curl_url_set(u: *mut Url, what: c_int, content: *const c_char, flags: c_uint) -> UrlCode {
     let Some(u) = url(u) else {
         return CURLUE_BAD_HANDLE;
     };
@@ -661,13 +823,52 @@ pub extern "C" fn curl_url_set(u: *mut Url, what: c_int, content: *const c_char,
     let value = text(content).map(|c| c.to_string_lossy().into_owned());
     if what == URL {
         return match value {
-            Some(v) if u.parse(&v) => CURLUE_OK,
-            Some(_) => CURLUE_MALFORMED_INPUT,
+            Some(v) => u.parse(&v, flags),
             None => {
                 *u = Url::default();
                 CURLUE_OK
             }
         };
+    }
+    // A port is never URL-encoded; curl normalises it to a decimal number.
+    if index == 6 {
+        return match value {
+            Some(v) => match port_part(&v) {
+                Ok(port) => {
+                    u.parts[6] = Some(port.to_string());
+                    CURLUE_OK
+                }
+                Err(code) => code,
+            },
+            None => {
+                u.parts[6] = None;
+                CURLUE_OK
+            }
+        };
+    }
+    let value = value.map(|v| {
+        if flags & CURLU_URLENCODE != 0 && index != 1 {
+            encode_part(
+                &v,
+                index == 8,
+                index == 7,
+                index == 8 && flags & CURLU_APPENDQUERY != 0,
+            )
+        } else {
+            v
+        }
+    });
+    if index == 8 && flags & CURLU_APPENDQUERY != 0 && let Some(v) = value {
+        let query = match u.parts[8].take() {
+            Some(old) if !old.is_empty() => {
+                // curl only adds '&' when the old query does not end in one.
+                let separator = if old.ends_with('&') { "" } else { "&" };
+                format!("{old}{separator}{v}")
+            }
+            _ => v,
+        };
+        u.parts[8] = Some(query);
+        return CURLUE_OK;
     }
     u.parts[index] = value;
     CURLUE_OK
@@ -953,5 +1154,54 @@ mod tests {
         assert_eq!(text(info.version).unwrap().to_bytes(), b"7.76.0");
         // SAFETY: the protocol list is NULL-terminated.
         assert_eq!(text(unsafe { *info.protocols }).unwrap().to_bytes(), b"http");
+    }
+
+    #[test]
+    fn url_flags_and_ports_follow_curl() {
+        let u = curl_url();
+        let get = |what| {
+            let mut out = std::ptr::null_mut();
+            (curl_url_get(u, what, &mut out, 0), (!out.is_null()).then(|| taken(out)))
+        };
+        // No scheme: only accepted with a flag that names one (curl 7.76).
+        assert_eq!(curl_url_set(u, URL, c"example.com/x".as_ptr(), 0), CURLUE_MALFORMED_INPUT);
+        assert_eq!(
+            curl_url_set(u, URL, c"example.com/x".as_ptr(), CURLU_DEFAULT_SCHEME),
+            CURLUE_OK
+        );
+        assert_eq!(get(1), (CURLUE_OK, Some("https".into())));
+        assert_eq!(get(URL), (CURLUE_OK, Some("https://example.com/x".into())));
+        assert_eq!(
+            curl_url_set(u, URL, c"ftp.example.com/x".as_ptr(), CURLU_GUESS_SCHEME),
+            CURLUE_OK
+        );
+        assert_eq!(get(1), (CURLUE_OK, Some("ftp".into())));
+        assert_eq!(
+            curl_url_set(u, URL, c"example.com/x".as_ptr(), CURLU_GUESS_SCHEME),
+            CURLUE_OK
+        );
+        assert_eq!(get(1), (CURLUE_OK, Some("http".into())));
+        // Ports: decimal, 1..=65535, leading zeroes dropped.
+        for bad in [c"http://host:0/x", c"http://host:99999/x", c"http://host:abc/x"] {
+            assert_eq!(curl_url_set(u, URL, bad.as_ptr(), 0), CURLUE_BAD_PORT_NUMBER);
+        }
+        assert_eq!(curl_url_set(u, URL, c"http://host:0080/x".as_ptr(), 0), CURLUE_OK);
+        assert_eq!(get(6), (CURLUE_OK, Some("80".into())));
+        assert_eq!(curl_url_set(u, 6, c"70000".as_ptr(), 0), CURLUE_BAD_PORT_NUMBER);
+        assert_eq!(curl_url_set(u, 6, c"80x".as_ptr(), 0), CURLUE_MALFORMED_INPUT);
+        assert_eq!(curl_url_set(u, 6, c"8080".as_ptr(), 0), CURLUE_OK);
+        assert_eq!(get(6), (CURLUE_OK, Some("8080".into())));
+        // URLENCODE: query spaces are '+', '=' is encoded unless appended.
+        assert_eq!(curl_url_set(u, 8, c"a b=c".as_ptr(), CURLU_URLENCODE), CURLUE_OK);
+        assert_eq!(get(8), (CURLUE_OK, Some("a+b%3dc".into())));
+        assert_eq!(
+            curl_url_set(u, 8, c"d=e".as_ptr(), CURLU_URLENCODE | CURLU_APPENDQUERY),
+            CURLUE_OK
+        );
+        assert_eq!(get(8), (CURLUE_OK, Some("a+b%3dc&d=e".into())));
+        // A path keeps its slashes.
+        assert_eq!(curl_url_set(u, 7, c"/a b/c".as_ptr(), CURLU_URLENCODE), CURLUE_OK);
+        assert_eq!(get(7), (CURLUE_OK, Some("/a%20b/c".into())));
+        curl_url_cleanup(u);
     }
 }

@@ -158,9 +158,9 @@ impl Heap {
 static POOL: Mutex<Vec<Option<Heap>>> = Mutex::new(Vec::new());
 
 /// `count` tiles of one heap, in as many runs as it takes, the lowest free
-/// tiles first (single free tiles are used up before a long run is cut):
-/// the heap, its place in the pool and the runs (first tile, tiles). A new
-/// heap is made when no heap has that many free.
+/// tiles first: the lowest-address run is cut down until it is used up, then
+/// the next. The heap, its place in the pool and the runs (first tile,
+/// tiles). A new heap is made when no heap has that many free.
 fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u32, u32)>)> {
     if count == 0 || count > HEAP_TILES {
         return None;
@@ -320,7 +320,9 @@ impl Tiled {
                 .checked_mul(u32::from(tiling.HeightInTiles))
                 .and_then(|n| n.checked_mul(u32::from(tiling.DepthInTiles)))
                 .unwrap_or(0);
-            if tiles == 0 || tiles > HEAP_TILES || tiling.StartTileIndexInOverallResource == D3D12_PACKED_TILE {
+            // The slice holds the standard levels only: `NumPackedMips`
+            // levels follow them and never appear here.
+            if tiles == 0 || tiles > HEAP_TILES {
                 return None;
             }
             standard.push(tiles);
@@ -626,9 +628,11 @@ impl Tiled {
         given.levels.iter().all(|&has| has) && (self.packed == 0 || given.packed)
     }
 
-    /// A bit for every level of the texture.
+    /// A bit for every level of the texture. [`Tiled::make`] takes at most
+    /// 16 levels, so the mask always fits.
     pub(crate) fn every_level(&self) -> u32 {
-        if self.levels >= 32 { u32::MAX } else { (1 << self.levels) - 1 }
+        debug_assert!(self.levels < 32, "Tiled::make rejects more than 16 levels");
+        (1 << self.levels) - 1
     }
 
     /// The bytes of the tiles it has now.

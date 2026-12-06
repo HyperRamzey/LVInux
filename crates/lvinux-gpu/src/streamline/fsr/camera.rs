@@ -126,7 +126,7 @@ pub(crate) struct Recording {
 }
 
 fn add_sample(samples: &mut Vec<Sample>, sample: Sample) {
-    if samples.len() <= MAX_CANDIDATES && !samples.contains(&sample) {
+    if samples.len() < MAX_CANDIDATES && !samples.contains(&sample) {
         samples.push(sample);
     }
 }
@@ -233,6 +233,31 @@ mod tests {
         let mut other = sample;
         other.pose.position[0] += 5.0;
         assert_eq!(unique_match(&[sample, other], size, jitter), None);
+    }
+
+    #[test]
+    fn a_seventeenth_candidate_is_dropped_and_sixteen_agreeing_ones_match() {
+        let words = words();
+        // Distinct samples (different viewports inside the match's tolerance)
+        // with one pose.
+        let viewport = |i: usize| [1920.0 - 0.4 + i as f32 * 0.01, 1080.0];
+        let mut samples = Vec::new();
+        for i in 0..MAX_CANDIDATES {
+            let sample = Sample::decode(&words, viewport(i)).unwrap();
+            add_sample(&mut samples, sample);
+        }
+        assert_eq!(samples.len(), MAX_CANDIDATES);
+        let extra = Sample::decode(&words, viewport(MAX_CANDIDATES)).unwrap();
+        add_sample(&mut samples, extra);
+        assert_eq!(
+            samples.len(),
+            MAX_CANDIDATES,
+            "a seventeenth candidate is not kept"
+        );
+        assert!(
+            unique_match(&samples, [1920, 1080], [0.25, -0.375]).is_some(),
+            "the sixteen that agree still match"
+        );
     }
 
     #[test]

@@ -208,7 +208,6 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
     }
-    WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner()).push((file as usize, kept));
     put(out, file)
 }
 
@@ -1263,22 +1262,18 @@ fn walls_trace() -> u8 {
     })
 }
 
-/// The files opened, by the address of our file object, with their paths
-/// (for the walls trace: a request names its file by that address).
-static WALLS_FILES: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
-
 /// The walls trace's line for a request that is done.
 fn walls_request(request: &Request, result: &Result<(), HRESULT>, started: std::time::Instant) {
     let level = walls_trace();
     if level == 0 || (level == 1 && result.is_ok()) {
         return;
     }
+    // The request names its source file object; its path is read from the
+    // live instance, so a reused address cannot report another file.
     let file = if request.options & MEMORY_SOURCE != 0 {
         "memory".to_string()
     } else {
-        let files = WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner());
-        let source = request.source as usize;
-        files.iter().find(|f| f.0 == source).map_or_else(|| "?".to_string(), |f| f.1.clone())
+        source_path(request).to_owned()
     };
     let hr = match result {
         Ok(()) => 0,
@@ -1335,12 +1330,12 @@ mod stuck {
             let file = if request.options & MEMORY_SOURCE != 0 {
                 "memory".to_owned()
             } else {
-                let files = WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner());
-                let source = request.source as usize;
-                files.iter().find(|f| f.0 == source).map_or_else(
-                    || "?".to_owned(),
-                    |f| f.1.rsplit(['\\', '/']).next().unwrap_or(&f.1).to_owned(),
-                )
+                let path = source_path(request);
+                if path.is_empty() {
+                    "?".to_owned()
+                } else {
+                    path.rsplit(['\\', '/']).next().unwrap_or(path).to_owned()
+                }
             };
             Started {
                 since: std::time::Instant::now(),

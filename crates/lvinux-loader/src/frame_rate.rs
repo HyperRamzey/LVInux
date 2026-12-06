@@ -71,13 +71,13 @@ pub fn parse_interval_us(spec: &str) -> Option<u64> {
     (1_000..=1_000_000).contains(&us).then_some(us)
 }
 
-/// `16.667` â†’ 16.667; 0 is allowed (no wait), more than a second is not.
+/// `16.667` -> 16.667; 0 is allowed (no wait), more than a second is not.
 pub fn parse_interval_ms(spec: &str) -> Option<f64> {
     spec.trim().parse::<f64>().ok().filter(|ms| ms.is_finite() && (0.0..=1000.0).contains(ms))
 }
 
 /// The frame rate the title is given for an interval: `1000 / ms` rounded
-/// (16.667 â†’ 60, 8.333 â†’ 120, 33.333 â†’ 30), 0 for no wait (the title's own
+/// (16.667 -> 60, 8.333 -> 120, 33.333 -> 30), 0 for no wait (the title's own
 /// "no limit"). `LVINUX_TITLE_FPS=<rate>` gives it outright, `off` leaves the
 /// title as it is (only our clock changes).
 pub fn title_rate(interval_ms: f64, title_fps: Option<&str>) -> Option<u32> {

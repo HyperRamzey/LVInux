@@ -1,6 +1,9 @@
 //! What every console graphics object starts with: a function table
 //! pointer, bookkeeping bits and a reference count. Tables begin with
-//! IUnknown's three slots. Our objects are static and never destroyed.
+//! IUnknown's three slots. The singletons (the device, queues, DXGI
+//! objects) are static and never destroyed; an object handed out by
+//! [`hand_out`] is a `Box` that [`release_boxed`] frees, with its private
+//! data, when the last reference goes.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::collections::BTreeMap;

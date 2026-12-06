@@ -1872,10 +1872,10 @@ extern "system" fn copy_texture_region(
         };
         // Views placed over the destination before this copy have resources
         // of their own (`crate::resource::placed_twins`): they get the copy too.
-        let dst_levels = crate::resource::texture_memory(dst.resource).map_or(1, |(_, d)| {
-            // SAFETY: 56 bytes in the description's layout.
-            (unsafe { std::ptr::from_ref(&d).cast::<[u32; 14]>().read_unaligned() }[7] >> 16).max(1)
-        });
+        // `MipLevels` 0 is the full chain, not one level (`resource::mip_count`;
+        // `placed_twins` returns the twins' counts resolved the same way).
+        let dst_levels = crate::resource::texture_memory(dst.resource)
+            .map_or(1, |(_, d)| crate::resource::mip_count(&d));
         for (twin, twin_levels) in crate::resource::placed_twins(dst.resource) {
             // The same level and layer in the twin, which may have fewer levels.
             let sub = dst.footprint.offset as u32;

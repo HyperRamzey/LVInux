@@ -188,15 +188,30 @@ impl NativeProgram {
     }
 
     /// Borrows the stored code when there are no export words to replace.
+    ///
+    /// Every patch must lie inside the code. The parser's `ps_io` checks that
+    /// for a program this crate read, but `NativeProgram` is public with
+    /// public fields, so a program built elsewhere can carry a patch that does
+    /// not. Such a patch is ignored — the code is returned as it is, with one
+    /// warning — rather than panicking on a title thread.
     pub(crate) fn code_for_ir(&self) -> Cow<'_, [u8]> {
         let StageIo::Ps { patches, .. } = &self.io else {
             return Cow::Borrowed(&self.code);
         };
-        if patches.iter().all(|patch| {
-            // Keep the original checked offset arithmetic even for empty patches.
-            let _ = patch.offset as usize * 4;
-            patch.code.is_empty()
-        }) {
+        if patches.iter().all(|patch| patch.code.is_empty()) {
+            return Cow::Borrowed(&self.code);
+        }
+        let fits = |patch: &ExportPatch| -> bool {
+            let Some(at) = (patch.offset as usize).checked_mul(4) else {
+                return false;
+            };
+            let Some(end) = patch.code.len().checked_mul(4).and_then(|n| at.checked_add(n)) else {
+                return false;
+            };
+            end <= self.code.len()
+        };
+        if !patches.iter().filter(|patch| !patch.code.is_empty()).all(fits) {
+            warn_misplaced_patch();
             return Cow::Borrowed(&self.code);
         }
         let mut code = self.code.clone();
@@ -208,6 +223,14 @@ impl NativeProgram {
         }
         Cow::Owned(code)
     }
+}
+
+/// Warns, once, that a patch in a public [`NativeProgram`] lay outside its code.
+fn warn_misplaced_patch() {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| {
+        eprintln!("lvinux-shader: an export patch outside the native code was ignored");
+    });
 }
 
 /// What a semantic is, as the stage data names it.
@@ -1767,5 +1790,45 @@ mod tests {
         // group, no RSRC2.
         assert!(loose_compute(&packet([0x49ef, 0, 1], 0), &code, &loose_v3()).is_err());
         assert!(loose_compute(&packet([64, 32, 1], 0x8c), &code, &loose_v3()).is_err());
+    }
+
+    /// A pixel program: `words` of code and `patches` over it.
+    fn patched_ps(words: &[u32], patches: Vec<ExportPatch>) -> NativeProgram {
+        NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 1,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ps {
+                inputs: Vec::new(),
+                input_addr: 0,
+                db_shader_control: 0,
+                patches,
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    }
+
+    /// `ps_io` checks every patch lies inside the code, but `NativeProgram`
+    /// is public with public fields: a patch built elsewhere must not panic.
+    #[test]
+    fn an_export_patch_outside_the_code_is_ignored_not_panicked() {
+        let words = [1u32, 2, 3, 4];
+        let as_bytes = |ws: &[u32]| -> Vec<u8> { ws.iter().flat_map(|w| w.to_le_bytes()).collect() };
+        let inside = patched_ps(
+            &words,
+            vec![ExportPatch { mrt: 0, offset: 1, code: vec![0xAAAA_BBBB] }],
+        );
+        assert_eq!(inside.patched_code(), as_bytes(&[1, 0xAAAA_BBBB, 3, 4]));
+        // Past the end, and an offset whose dword index would overflow on a
+        // 32-bit host: both leave the code as it is.
+        for offset in [4, u32::MAX] {
+            let outside = patched_ps(
+                &words,
+                vec![ExportPatch { mrt: 0, offset, code: vec![0xAAAA_BBBB] }],
+            );
+            assert_eq!(outside.patched_code(), as_bytes(&words));
+        }
     }
 }

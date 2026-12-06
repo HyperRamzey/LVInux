@@ -582,6 +582,24 @@ struct Census {
     full: [u64; 4],
 }
 
+impl Census {
+    /// This census and `other`'s blocks counted together ([`stats`] covers
+    /// both pools of textures).
+    fn plus(mut self, other: Census) -> Census {
+        self.blocks += other.blocks;
+        self.empty += other.empty;
+        self.free += other.free;
+        self.ranges += other.ranges;
+        self.largest = self.largest.max(other.largest);
+        self.wide += other.wide;
+        self.resting += other.resting;
+        for (mine, theirs) in self.full.iter_mut().zip(other.full) {
+            *mine += theirs;
+        }
+        self
+    }
+}
+
 /// A mapped upload buffer's memory.
 #[derive(Clone)]
 struct Upload(ID3D12Resource, *mut u8);
@@ -811,7 +829,11 @@ fn counted(piece: Piece, small: u64, made: bool) {
 
 /// The log's line of [`stats_on`].
 fn stats() {
-    let c = lock(&TEXTURES).census();
+    // (Both pools of textures: a small texture's block is a block too, and
+    // the line's `LIVE` and `SMALLER` counters already count it.)
+    // (One lock at a time: the guards of a single expression live to its end.)
+    let textures = lock(&TEXTURES).census();
+    let c = textures.plus(lock(&SMALL).census());
     let live: [[u64; 2]; 5] = std::array::from_fn(|i| std::array::from_fn(|j| LIVE[i][j].load(Ordering::Relaxed)));
     let smaller: [u64; 3] = std::array::from_fn(|i| SMALLER[i].load(Ordering::Relaxed));
     let mb = |bytes: u64| bytes >> 20;
@@ -1453,7 +1475,10 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
     // SAFETY: the piece is no one else's; the heap lives while a piece of
     // it is taken.
     let placed = unsafe { device.CreatePlacedResource(&heap, piece.start, &desc, state, None, &mut made) };
-    let Some(made) = placed.ok().and(made) else {
+    if let Err(error) = placed {
+        tracing::warn!(%error, kind = ?kind, size, "a buffer was not placed in a pool block");
+    }
+    let Some(made) = made else {
         lock(pool).give(piece, now());
         return None;
     };
@@ -1480,6 +1505,17 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The stats line's census covers both pools of textures: a block of
+    /// small textures is a block, and its free bytes are free bytes.
+    #[test]
+    fn the_stats_census_adds_the_small_textures_pool() {
+        let a = Census { blocks: 2, empty: 1, free: 128, ranges: 3, largest: 96, wide: 64, resting: 32, full: [1, 0, 1, 0] };
+        let b = Census { blocks: 1, empty: 0, free: 64, ranges: 2, largest: 128, wide: 0, resting: 8, full: [0, 1, 0, 1] };
+        let c = a.plus(b);
+        assert_eq!((c.blocks, c.empty, c.free, c.ranges, c.largest, c.wide, c.resting), (3, 1, 192, 5, 128, 64, 40));
+        assert_eq!(c.full, [1, 1, 1, 1]);
+    }
 
     /// What size of buffer is cut from a block, and the piece it takes.
     #[test]

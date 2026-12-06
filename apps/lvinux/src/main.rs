@@ -9,12 +9,16 @@
 
 mod census;
 mod inspect;
+#[cfg(any(windows, test))]
+mod logs;
 #[cfg(windows)]
 mod play;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 mod run;
 mod shader;
+#[cfg(any(windows, test))]
+mod switches;
 mod translate;
 #[cfg(windows)]
 mod warm;
@@ -443,8 +447,9 @@ enum Command {
         /// Warm the run's shader cache: a file of shader hashes (the 16
         /// hex digits a run's log names a shader by, anywhere in a line);
         /// the containers with those hashes are translated into the
-        /// cache and nothing else is done. Set `LVINUX_HOST_WAVE` and
-        /// `LVINUX_VIEW_LIMIT` to what the run's log says of the host.
+        /// cache and nothing else is done. Set `LVINUX_HOST_WAVE` (64
+        /// lanes unless given) and `LVINUX_VIEW_LIMIT` to what the run's
+        /// log says of the host; `LVINUX_HOST_RDNA=0` for one not AMD's.
         #[arg(long)]
         warm: Option<PathBuf>,
     },
@@ -495,7 +500,7 @@ enum Command {
         /// the PC free (default: `LVINUX_PRELOAD_JOBS`, else each step's
         /// own: every core to translate, two thirds of them to make).
         #[arg(long)]
-        jobs: Option<usize>,
+        jobs: Option<NonZeroUsize>,
         /// Only the pipelines earlier runs drew with. This is also the
         /// default when an earlier run has written a used-pipeline list.
         #[arg(long, conflicts_with = "all")]
@@ -720,10 +725,7 @@ fn main() -> Result<()> {
             if let Some(n) = std::env::var("LVINUX_VIEW_LIMIT").ok().and_then(|v| v.parse().ok()) {
                 lvinux_shader::emit::set_view_heap_limit(n);
             }
-            // `LVINUX_HOST_WAVE=32`: translate as for a GPU whose waves are at most 32 lanes
-            if let Some(n) = std::env::var("LVINUX_HOST_WAVE").ok().and_then(|v| v.parse().ok()) {
-                lvinux_shader::emit::set_host_max_wave(n);
-            }
+            crate::host_from_env();
             let jobs = jobs.map(NonZeroUsize::get);
             if let Some(file) = warm {
                 return translate::warm(paths, &file, jobs);
@@ -731,19 +733,31 @@ fn main() -> Result<()> {
             translate::run(paths, validate, pipelines, list, jobs)
         }
         Command::Shaders { paths, jobs } => {
+            crate::host_from_env();
             translate::precompile(paths, jobs.map(NonZeroUsize::get))
         }
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
+        Command::Warm { jobs, limit, again, used, these } => {
+            crate::host_from_env();
+            warm::run(jobs, limit, again, used, these)
+        }
         #[cfg(windows)]
         Command::Preload { paths, jobs, used, all } => {
-            // The launcher and the F1 menu's restart pass it as a switch.
-            let jobs = jobs
-                .or_else(|| std::env::var("LVINUX_PRELOAD_JOBS").ok()?.trim().parse().ok())
-                .filter(|&n| n > 0);
+            // The launcher and the F1 menu's restart pass it as a switch. Zero is
+            // refused, as `translate`/`shaders` refuse it, rather than silently
+            // falling back to the default count.
+            let jobs = jobs.map(NonZeroUsize::get).or_else(|| {
+                std::env::var("LVINUX_PRELOAD_JOBS")
+                    .ok()?
+                    .trim()
+                    .parse::<NonZeroUsize>()
+                    .ok()
+                    .map(NonZeroUsize::get)
+            });
             if let Some(n) = jobs {
                 println!("Preloading on {n} threads at a time (LVINUX_PRELOAD_JOBS / --jobs).");
             }
+            crate::host_from_env();
             play::explain_preload();
             translate::precompile(paths, jobs)?;
             let recorded = warm::used_pipelines_recorded()?;
@@ -822,7 +836,8 @@ fn main() -> Result<()> {
                 }
             }
             // The mods folder is every path's, not only play's: a script that runs the
-            // title directly loads the same DLLs.
+            // title directly loads the same DLLs. (Windows only, as `play` is.)
+            #[cfg(windows)]
             play::load_mods();
             run::run(&exe, unimplemented, strict, execute, console)
         }
@@ -915,6 +930,20 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
         "no paths given and none configured (see lvinux.example.toml)"
     );
     Ok(all)
+}
+
+/// The host the translator is told it runs on: `LVINUX_HOST_WAVE` lanes a wave
+/// (64 unless given) and `LVINUX_HOST_RDNA` (AMD's, as the title's console is,
+/// unless `0`). Read here alone, so `translate`, `shaders` and
+/// `replay --retranslate` cannot translate the same dump for different hosts;
+/// the old `LVINUX_HOST_MAX_WAVE` spelling is gone.
+pub(crate) fn host_from_env() {
+    let wave = std::env::var("LVINUX_HOST_WAVE")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(64);
+    lvinux_shader::emit::set_host_max_wave(wave);
+    lvinux_shader::emit::set_host_rdna(std::env::var_os("LVINUX_HOST_RDNA").is_none_or(|v| v != "0"));
 }
 
 #[cfg(test)]
@@ -1013,6 +1042,7 @@ mod tests {
     }
 
     /// Real Windows is not Wine, so the Direct3D 12 check still runs here.
+    #[cfg(windows)]
     #[test]
     fn windows_is_not_wine() {
         assert!(!super::on_wine());
@@ -1130,5 +1160,14 @@ mod tests {
             super::without_raw_chains("a, vk_nv_raw_access_chains ,b"),
             "a, vk_nv_raw_access_chains ,b"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn preload_jobs_reject_zero() {
+        use clap::Parser;
+
+        assert!(super::Cli::try_parse_from(["lvinux", "preload", "--jobs", "0"]).is_err());
+        assert!(super::Cli::try_parse_from(["lvinux", "preload", "--jobs", "3"]).is_ok());
     }
 }

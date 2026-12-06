@@ -77,7 +77,9 @@ function Get-FromZip([string]$Url, [string]$Want, [string]$Into) {
         $headerAt = [BitConverter]::ToUInt32($dir, $at + 42)
         $name = [Text.Encoding]::UTF8.GetString($dir, $at + 46, $nameLen)
         $at += 46 + $nameLen + $extraLen + $noteLen
-        if ($name -notmatch $Want) { continue }
+        # The archive also carries development\bin\x64 builds; the whole-archive
+        # fallback below leaves them out (they can overwrite the runtime DLLs).
+        if ($name -notmatch $Want -or $name -match '(^|/)development/') { continue }
         # The file's own header (its extra field may be longer than the directory's), then its bytes.
         $piece = Get-Range $real $headerAt ($headerAt + 30 + $nameLen + 2048 + $packed - 1)
         if ([BitConverter]::ToUInt32($piece, 0) -ne 0x04034b50) { throw "no file header for $name" }

@@ -215,6 +215,9 @@ mod tests {
         crate::modules::xgameruntime::assert_room(&super::VTABLE, 9);
     }
 
+    // `folder()` only mounts a drive on Windows; off it, `path_size` is
+    // `NOT_SUPPORTED` and this cannot run (same reason as the symlink test).
+    #[cfg(windows)]
     #[test]
     fn serves_a_drive_over_the_title_folder_and_its_quota() {
         type Size = extern "system" fn(This, *mut usize) -> HRESULT;

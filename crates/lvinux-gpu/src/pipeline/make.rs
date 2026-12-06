@@ -639,6 +639,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         // until its pause is over.)
         if !p.retry_waits() {
             if big_aside(p) {
+                // The dispatch was dropped as surely as one whose wait ran
+                // out: rank it with those (`most_dropped`).
+                p.dropped_draws.fetch_add(1, Ordering::Relaxed);
                 dropped(p, frame);
             } else if p.graphics.is_none() && compute_waits() && compute_room(frame) {
                 // Made here, or waited for while a worker makes it.
@@ -1093,6 +1096,13 @@ fn reserve_wait(spent: &mut (u64, Duration), frame: u64, budget: Duration, room:
     left
 }
 
+/// Whether every worker that could make a requested pipeline is making one
+/// now: the general pool and the asked-only workers, which take only what a
+/// draw waits on ([`wait_free_only`]).
+fn all_makers_busy(general_busy: usize, asked_busy: usize, general: usize, asked: usize) -> bool {
+    general_busy + asked_busy >= general + asked
+}
+
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.waits_as_screen();
@@ -1107,7 +1117,12 @@ fn wait(p: &Pending, frame: u64) {
     if !screen
         && wait_free_only()
         && p.queue_state.load(Ordering::Relaxed) != MAKING
-        && GENERAL_BUSY.load(Ordering::Relaxed) >= GENERAL_WORKERS.load(Ordering::Relaxed)
+        && all_makers_busy(
+            GENERAL_BUSY.load(Ordering::Relaxed),
+            ASKED_BUSY.load(Ordering::Relaxed),
+            GENERAL_WORKERS.load(Ordering::Relaxed),
+            ASKED_WORKERS.load(Ordering::Relaxed),
+        )
     {
         return;
     }
@@ -1227,7 +1242,7 @@ const MAKING: u8 = 3;
 /// `LVINUX_PIPELINE_SLOW=1`: the limit with a warm library too, as before.
 fn slow_limit() -> usize {
     static COLD: OnceLock<usize> = OnceLock::new();
-    let cold = *COLD.get_or_init(|| (worker_count(None, std::thread::available_parallelism().map_or(2, |n| n.get())) / 4).max(1));
+    let cold = *COLD.get_or_init(|| (resolved_workers() / 4).max(1));
     static ASKED: OnceLock<Option<bool>> = OnceLock::new();
     let asked = *ASKED.get_or_init(|| match std::env::var_os("LVINUX_PIPELINE_SLOW") {
         Some(v) if v == "0" => Some(false),
@@ -1282,7 +1297,7 @@ const QUIET: Duration = Duration::from_secs(2);
 fn quiet_slow_limit() -> usize {
     static LIMIT: OnceLock<usize> = OnceLock::new();
     *LIMIT.get_or_init(|| {
-        let workers = worker_count(None, std::thread::available_parallelism().map_or(2, |n| n.get()));
+        let workers = resolved_workers();
         quiet_limit(std::env::var("LVINUX_PIPELINE_SLOW_QUIET").ok().as_deref(), workers, slow_limit())
     })
 }
@@ -1642,6 +1657,11 @@ const SCREEN_WORKERS: usize = 2;
 /// how many of them are making one now ([`wait_free_only`]).
 static GENERAL_WORKERS: AtomicUsize = AtomicUsize::new(0);
 static GENERAL_BUSY: AtomicUsize = AtomicUsize::new(0);
+/// The asked-only workers ([`asked_workers`]) and how many of them are
+/// making one now: they take requested pipelines too, so the wait-free test
+/// counts them.
+static ASKED_WORKERS: AtomicUsize = AtomicUsize::new(0);
+static ASKED_BUSY: AtomicUsize = AtomicUsize::new(0);
 
 /// `LVINUX_PIPELINE_ASKED_WORKERS=n` (0 to 8, default 0): n workers more
 /// that make only what a draw is waiting on (passes over the screen first,
@@ -1682,6 +1702,7 @@ fn next(screens_only: bool, asked_only: bool) -> Arc<Pending> {
 /// driver compiles each pipeline on one thread, so after a translator change
 /// thousands of compute pipelines wait on the workers; with a warm library
 /// they sit idle (two thirds, at most 16, before).
+#[cfg(test)]
 fn worker_count(asked: Option<usize>, processors: usize) -> usize {
     worker_count_for(asked, processors, false)
 }
@@ -1692,6 +1713,17 @@ fn worker_count_for(asked: Option<usize>, processors: usize, limited_ram: bool) 
         None if limited_ram => (processors * 3 / 4).clamp(2, 8),
         None => (processors * 3 / 4).clamp(2, 24),
     }
+}
+
+/// The pool [`workers`] starts, resolved the same way wherever a limit is a
+/// fraction of it ([`slow_limit`], [`quiet_slow_limit`]): a cap computed for
+/// a larger pool does not throttle the one that runs.
+fn resolved_workers() -> usize {
+    worker_count_for(
+        std::env::var("LVINUX_PIPELINE_WORKERS").ok().and_then(|v| v.trim().parse().ok()),
+        std::thread::available_parallelism().map_or(2, |n| n.get()),
+        crate::residency::limited_host_ram(),
+    )
 }
 
 /// The stack every pipeline worker gets (`LVINUX_PIPELINE_STACK_MB`, 2 to
@@ -1725,22 +1757,18 @@ fn workers() -> bool {
     *RUNNING.get_or_init(|| {
         let mut running = false;
         crate::indirect::early();
-        let workers = worker_count_for(
-            std::env::var("LVINUX_PIPELINE_WORKERS")
-                .ok()
-                .and_then(|v| v.trim().parse().ok()),
-            std::thread::available_parallelism().map_or(2, |n| n.get()),
-            crate::residency::limited_host_ram(),
-        );
+        let workers = resolved_workers();
+        let asked = asked_workers();
         tracing::info!(workers, "pipeline workers");
         GENERAL_WORKERS.store(workers, Ordering::Relaxed);
+        ASKED_WORKERS.store(asked, Ordering::Relaxed);
         if compute_kept() > 0 {
             let cap = workers.saturating_sub(compute_kept()).max(1);
             tracing::info!(cap, "workers for compute pipelines no draw asked for (LVINUX_COMPUTE_KEEP)");
             QUEUE.lock().unwrap_or_else(|e| e.into_inner()).early_compute_cap = cap;
         }
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
-        for i in 0..workers + screens + asked_workers() {
+        for i in 0..workers + screens + asked {
             let screens_only = (workers..workers + screens).contains(&i);
             let asked_only = i >= workers + screens;
             let spawned = std::thread::Builder::new()
@@ -1790,10 +1818,16 @@ fn workers() -> bool {
                         if !screens_only && !asked_only {
                             GENERAL_BUSY.fetch_add(1, Ordering::Relaxed);
                         }
+                        if asked_only {
+                            ASKED_BUSY.fetch_add(1, Ordering::Relaxed);
+                        }
                         p.make();
                         p.maker.store(0, Ordering::SeqCst);
                         if !screens_only && !asked_only {
                             GENERAL_BUSY.fetch_sub(1, Ordering::Relaxed);
+                        }
+                        if asked_only {
+                            ASKED_BUSY.fetch_sub(1, Ordering::Relaxed);
                         }
                         if hold {
                             crate::cores::hold_on_fast_cores(false);
@@ -1989,6 +2023,17 @@ mod tests {
         assert!(time_for_frame(&mut spent, 41).is_none());
         assert_eq!(time_for_frame(&mut spent, 42).copied(), Some(exhausted));
         assert_eq!(time_for_frame(&mut spent, 43).copied(), Some(Duration::ZERO));
+    }
+
+    /// A draw skips its wait only when every worker that could make its
+    /// pipeline is making one: an idle asked-only worker counts as free.
+    #[test]
+    fn all_makers_busy_counts_the_asked_only_workers() {
+        assert!(all_makers_busy(16, 2, 16, 2), "every general and asked worker making one");
+        assert!(!all_makers_busy(16, 0, 16, 2), "an asked-only worker is free");
+        assert!(!all_makers_busy(15, 2, 16, 2), "a general worker is free");
+        assert!(all_makers_busy(0, 0, 0, 0), "no pool yet, as before");
+        assert!(!all_makers_busy(0, 0, 0, 1), "an asked-only worker is free");
     }
 
     #[test]

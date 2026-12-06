@@ -140,18 +140,6 @@ fn map_imports(
     Ok(())
 }
 
-/// True if `name` is a single normal file name component (no directories,
-/// drive/stream colons, `..`, or NUL bytes) so `title_dir.join(name)` can
-/// never escape `title_dir`.
-fn is_plain_dll_name(name: &str) -> bool {
-    if name.is_empty() || name.contains(['\\', '/', ':', '\0']) {
-        return false;
-    }
-    let mut components = Path::new(name).components();
-    matches!(components.next(), Some(std::path::Component::Normal(_)))
-        && components.next().is_none()
-}
-
 fn map_dll(
     name: &str,
     dirs: (&Path, &Path),
@@ -164,7 +152,7 @@ fn map_dll(
     if !seen.insert(name.clone()) || !wanted(&name) {
         return Ok(());
     }
-    if !is_simple_title_dll_name(&name) || !is_plain_dll_name(&name) {
+    if !is_simple_title_dll_name(&name) {
         tracing::warn!(%name, "ignoring non-simple title DLL import outside the title folder");
         return Ok(());
     }

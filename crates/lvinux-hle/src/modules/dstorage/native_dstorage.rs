@@ -17,9 +17,13 @@ fn api() -> Option<&'static Api> {
     API.get_or_init(|| {
         let path = std::env::current_exe().ok()?.parent()?.join("lvinux-dstorage-bridge.dll");
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-        // Absolute path plus restricted search for its dependencies; module is
-        // deliberately retained for process lifetime, including thread locals.
-        let lib = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), 0x100 | 0x1000) };
+        // Absolute path plus a restricted dependency search: the bridge's own
+        // folder and System32 only. `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR` is
+        // 0x0000_0100 and `LOAD_LIBRARY_SEARCH_SYSTEM32` 0x0000_0800; the
+        // DEFAULT_DIRS bit (0x0000_1000) would also admit user `AddDllDirectory`
+        // paths. The module is deliberately retained for process lifetime,
+        // including thread locals.
+        let lib = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), 0x100 | 0x800) };
         if lib.is_null() { return None; }
         let open = unsafe { GetProcAddress(lib, c"lvinux_ds_open".as_ptr()) };
         let read = unsafe { GetProcAddress(lib, c"lvinux_ds_read".as_ptr()) };

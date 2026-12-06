@@ -424,6 +424,10 @@ pub(crate) fn resolve_prelude(
 struct State {
     /// `section_handle -> (chunk_idx -> 16 MiB Tier-2 ID3D12Heap)`.
     sections: HashMap<usize, HashMap<u32, HeapChunk>>,
+    /// `section_handle -> (aliased textures, virtual bytes)`: what the
+    /// section added to [`ST_COUNT`]/[`ST_VIRTUAL`], taken back when it is
+    /// freed.
+    aliased: HashMap<usize, (u64, u64)>,
     overflow: Option<OverflowPool>,
     owners: OwnerTable,
 }
@@ -432,11 +436,17 @@ static STATE: std::sync::LazyLock<Mutex<State>> = std::sync::LazyLock::new(Defau
 
 /// Releases all heap chunks backing `section` when the title frees it.
 pub(crate) fn section_gone(section: usize) {
-    let removed = {
+    let (removed, aliased) = {
         let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
         st.owners.section_gone(section);
-        st.sections.remove(&section)
+        (st.sections.remove(&section), st.aliased.remove(&section))
     };
+    if let Some((count, bytes)) = aliased {
+        // The line reports what is aliased now, not what has ever been: take
+        // the section's textures and virtual bytes back out of the totals.
+        STATS[ST_COUNT].fetch_sub(count, Ordering::Relaxed);
+        STATS[ST_VIRTUAL].fetch_sub(bytes, Ordering::Relaxed);
+    }
     if let Some(chunks) = removed {
         let bytes = chunks.len() as u64 * CHUNK_BYTES;
         STATS[ST_PHYSICAL].fetch_sub(bytes, Ordering::Relaxed);
@@ -812,6 +822,14 @@ pub(crate) fn try_create(
     let n = STATS[ST_COUNT].fetch_add(1, Ordering::Relaxed) + 1;
     let virt = STATS[ST_VIRTUAL].fetch_add(u64::from(total_tiles) * TILE_BYTES, Ordering::Relaxed)
         + u64::from(total_tiles) * TILE_BYTES;
+    {
+        // The section's share of the totals, so `section_gone` can subtract
+        // it when the section's chunks are freed.
+        let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let aliased = st.aliased.entry(section).or_default();
+        aliased.0 += 1;
+        aliased.1 += u64::from(total_tiles) * TILE_BYTES;
+    }
     let phys = STATS[ST_PHYSICAL].load(Ordering::Relaxed);
     if n == 1 || n.is_power_of_two() || n.is_multiple_of(50) {
         tracing::info!(

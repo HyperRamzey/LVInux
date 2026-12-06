@@ -124,6 +124,10 @@ pub const DLSS_DLAA: u32 = 6;
 // `sl::DLSSGMode`, `sl::DLSSGFlags`.
 pub const DLSSG_OFF: u32 = 0;
 pub const DLSSG_ON: u32 = 1;
+/// `DLSSGFlags::eRequestVRAMEstimate`: fills
+/// `DlssgState::estimated_vram_usage_in_bytes`. Expensive, so asked once and
+/// then cleared.
+pub const DLSSG_REQUEST_VRAM_ESTIMATE: u32 = 1 << 2;
 pub const DLSSG_RETAIN_RESOURCES_WHEN_OFF: u32 = 1 << 3;
 
 // `sl::ReflexMode`.
@@ -138,6 +142,11 @@ pub const RENDER_SUBMIT_START: u32 = 2;
 pub const RENDER_SUBMIT_END: u32 = 3;
 pub const PRESENT_START: u32 = 4;
 pub const PRESENT_END: u32 = 5;
+/// `sl::PCLMarker::eTriggerFlash`: the flash indicator was triggered.
+pub const TRIGGER_FLASH: u32 = 7;
+/// `sl::PCLMarker::eControllerInputSample`. `eInputSample` (6) is commented
+/// out of the 2.14.16 header as deprecated; 13 is the live input marker.
+pub const CONTROLLER_INPUT_SAMPLE: u32 = 13;
 
 /// `sl::Preferences` (version 1).
 #[repr(C)]
@@ -570,6 +579,8 @@ pub type SlDlssSetOptions = unsafe extern "C" fn(*const ViewportHandle, *const D
 pub type SlDlssgSetOptions = unsafe extern "C" fn(*const ViewportHandle, *const DlssgOptions) -> i32;
 pub type SlDlssgGetState = unsafe extern "C" fn(*const ViewportHandle, *mut DlssgState, *const DlssgOptions) -> i32;
 pub type SlReflexSetOptions = unsafe extern "C" fn(*const ReflexOptions) -> i32;
+/// `PFun_slReflexSleep`: Reflex's pacing sleep for the frame about to render.
+pub type SlReflexSleep = unsafe extern "C" fn(*const FrameToken) -> i32;
 pub type SlPclSetMarker = unsafe extern "C" fn(u32, *const FrameToken) -> i32;
 
 // `sl::Result` codes inspected explicitly (`result_name` lists all 40).
@@ -673,6 +684,19 @@ mod tests {
         assert_eq!(size_of::<ReflexOptions>(), 48);
         assert_eq!(size_of::<Resource>(), 112);
         assert_eq!(size_of::<ResourceTag>(), 64);
+    }
+
+    /// The values the 2.14.16 headers give (sl_dlss_g.h, sl_pcl.h,
+    /// sl_core_types.h: `kFeatureDLSS_G`).
+    #[test]
+    fn frame_generation_and_pcl_constants_match_the_headers() {
+        assert_eq!(DLSSG_REQUEST_VRAM_ESTIMATE, 1 << 2);
+        assert_eq!(DLSSG_RETAIN_RESOURCES_WHEN_OFF, 1 << 3);
+        assert_eq!(TRIGGER_FLASH, 7);
+        assert_eq!(CONTROLLER_INPUT_SAMPLE, 13);
+        assert_eq!(REFLEX_OFF, 0);
+        assert_eq!(FEATURE_REFLEX, 3);
+        assert_eq!(FEATURE_DLSS_G, 1000);
     }
 
     #[test]

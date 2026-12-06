@@ -20,6 +20,8 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 /// A section flag: the section holds code.
 pub(crate) const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+/// A section flag: the section is writable.
+const SCN_MEM_WRITE: u32 = 0x8000_0000;
 const TLS64_ADDRESS_OF_INDEX: usize = 16;
 /// `mov r64, gs:[0x58]` is `65 REX 8B ModRM 25 58 00 00 00`.
 const LOAD_LEN: usize = 9;
@@ -32,12 +34,22 @@ const THUNK_SIZE: usize = 32;
 /// `base` is the image `info` describes, mapped and not yet running.
 pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
     let Some(tls) = &info.tls else { return Ok(0) };
-    // SAFETY: the TLS directory and the index it points to are in the image;
-    // the OS relocated the pointer and wrote the index.
-    let index_at = unsafe {
+    // The OS relocated the directory's `AddressOfIndex` and wrote the index through it.
+    // Check the pointer before trusting it: it is the title's data, and a stale or wrong
+    // one would otherwise have this loader read and then zero an arbitrary address.
+    // SAFETY: the TLS directory lies inside the image (`parse_tls` read it from one).
+    let slot = unsafe {
         ((base + tls.directory_rva as usize + TLS64_ADDRESS_OF_INDEX) as *const usize).read()
-    } as *mut u32;
-    // SAFETY: as above.
+    };
+    let in_writable_section = info.sections.iter().any(|s| {
+        let start = base + s.rva as usize;
+        s.characteristics & SCN_MEM_WRITE != 0 && slot >= start && slot - start < s.virtual_size as usize
+    });
+    if slot < base || slot - base >= info.size_of_image as usize || slot & 3 != 0 || !in_writable_section {
+        bail!("TLS AddressOfIndex {slot:#x} is not a writable dword in the image at {base:#x}");
+    }
+    let index_at = slot as *mut u32;
+    // SAFETY: checked above: a dword in a writable section of the mapped image.
     let index = unsafe { index_at.read() };
     if index == 0 {
         return Ok(0);

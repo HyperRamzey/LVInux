@@ -97,6 +97,7 @@ fn half_meet_orders_a_128_thread_lds_region() {
     let st = structure::structure_wide(&p, &wide).unwrap();
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
     let io = io::raise(&p, &native).unwrap();
+    super::HALF_MEET_LOOPS.with(|loops| loops.borrow_mut().clear());
     let was = super::TEST_HOST_WAVE.replace(Some(32));
     let lowered = super::with_half_meets(|| {
         lower(&Parts {
@@ -122,6 +123,20 @@ fn half_meet_orders_a_128_thread_lds_region() {
             "a group barrier landed inside the divergent LDS block {b}"
         );
     }
+    // The wait is a poll loop: the readiness compare and the poll bound, with a branch back
+    // to the wait header. Without the bound a partner that never comes hangs the card.
+    let loops = super::HALF_MEET_LOOPS.with(|loops| std::mem::take(&mut *loops.borrow_mut()));
+    assert_eq!(loops.len() as u32, lowered.half_meets, "one poll loop per meet");
+    for &(branch, back, bound) in &loops {
+        assert_ne!(branch, back, "the wait block branches back to the wait header");
+        assert_eq!(bound, super::MEETING_POLLS, "the poll bound");
+    }
+    let iuges = lowered.cmp_preds.iter().filter(|&&p| p == pred::IUGE).count();
+    assert_eq!(
+        iuges as u32,
+        2 * lowered.half_meets,
+        "the readiness and poll-bound compares"
+    );
     let st = structure::structure(&p).unwrap();
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
     let io = io::raise(&p, &native).unwrap();
@@ -1472,4 +1487,164 @@ fn scrub_nan_holds_an_infinity_and_keeps_unknown_bits() {
     TEST_NAN_SCRUB.set(was.0);
     TEST_NAN_SCRUB_BITS.set(was.1);
     TEST_NAN_SCRUB_INF.set(was.2);
+}
+
+/// An `image_gather4_l` of one channel at level 1 from a view of dimension `dim`
+/// (5: a 2D array), its first texel stored so the gather stays live.
+fn lower_gather_level(dim: u32) -> Result<Lowered, crate::ShaderError> {
+    let mut words = vec![
+        0xBE84_0300, 0xBE85_0380, // s[4:5] = texture/output table at s0
+        0xBE86_0301, 0xBE87_0380, // s[6:7] = sampler table at s1
+        0xF40C_0202, 0xFA00_0000, // texture descriptor to s[8:15]
+        0xF408_0403, 0xFA00_0000, // sampler descriptor to s[16:19]
+        0xF408_0502, 0xFA00_0040, // output descriptor to s[20:23]
+    ];
+    // v0, v1: the coordinates; v2: the array slice; v3: the named level.
+    for (reg, value) in [(0u32, 0.5f32), (1, 0.5), (2, 1.0), (3, 1.0)] {
+        words.extend([0x7E00_02FF | reg << 17, value.to_bits()]);
+    }
+    words.extend([
+        0xF000_0100 | 0x044 << 18 | dim << 3,
+        0x0082_0A00, // image_gather4_l v10, v0..v3, s8, s16
+        0xE070_0000, 0x8005_0A00, // buffer_store_dword v10, off, s[20:23], 0
+        S_ENDPGM,
+    ]);
+    let (layout, used) = texture_and_uav_tables();
+    lower_with(&words, layout, used)
+}
+
+fn inspect_a_2d_array_gather_at_a_level(m: &super::super::bitcode::Module) {
+    let loads: Vec<_> = m.call_args("dx.op.textureLoad.f32").collect();
+    assert_eq!(loads.len(), 4, "four texels read at the level");
+    for args in &loads {
+        // coord2 of a 2D array load is the slice; a plain 2D view would pass undef.
+        assert_ne!(args[4], args[5], "the slice is passed, not undef");
+    }
+    assert_eq!(
+        m.call_args("dx.op.textureGather.f32").count(),
+        0,
+        "gathered by four texel reads"
+    );
+}
+
+#[test]
+fn a_2d_array_gather_at_a_level_reads_the_named_slice() {
+    INSPECT_OFFSETS.set(Some(inspect_a_2d_array_gather_at_a_level));
+    lower_gather_level(5).unwrap();
+    assert!(INSPECT_OFFSETS.get().is_none());
+}
+
+#[test]
+fn a_cube_gather_at_a_level_is_refused() {
+    let Err(e) = lower_gather_level(3) else {
+        panic!("a cube gather at a named level translated");
+    };
+    let crate::ShaderError::Unsupported { what, .. } = e else {
+        panic!("unexpected {e}");
+    };
+    assert_eq!(what, "a gather at a named level of a resource that is not 2D");
+}
+
+/// A translation that panics, caught as a pipeline's build catches it ([`super::Restore`]).
+fn panic_translation() {
+    panic!("a translation that panics");
+}
+
+#[test]
+fn a_panicking_translation_puts_the_half_meet_switch_back() {
+    let inside = std::cell::Cell::new(false);
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        super::with_half_meets(|| {
+            inside.set(super::HALF_MEETS.with(|on| on.get()));
+            panic_translation();
+        })
+    }));
+    assert!(caught.is_err());
+    assert!(inside.get(), "the switch was not on inside");
+    assert!(!super::HALF_MEETS.with(|on| on.get()));
+}
+
+#[test]
+fn a_panicking_translation_puts_the_pair_meeting_switch_back() {
+    let inside = std::cell::Cell::new(false);
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        super::with_pair_meetings(|| {
+            inside.set(super::PAIR_MEETINGS.with(|on| on.get()));
+            panic_translation();
+        })
+    }));
+    assert!(caught.is_err());
+    assert!(inside.get(), "the switch was not on inside");
+    assert!(!super::PAIR_MEETINGS.with(|on| on.get()));
+}
+
+#[test]
+fn a_panicking_translation_puts_both_local_wave_switches_back() {
+    let inside = std::cell::Cell::new(false);
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        super::with_local_waves_any(|| {
+            inside.set(super::LOCAL_ANY.with(|on| on.get()));
+            panic_translation();
+        })
+    }));
+    assert!(caught.is_err());
+    assert!(inside.get(), "the switch was not on inside");
+    assert!(!super::LOCAL_ANY.with(|on| on.get()));
+    assert!(!super::LOCAL_WAVES.with(|on| on.get()));
+}
+
+#[test]
+fn a_panicking_translation_puts_the_folded_switch_back() {
+    let inside = std::cell::Cell::new(false);
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        super::with_folded(|| {
+            inside.set(super::FOLDED.with(|on| on.get()));
+            panic_translation();
+        })
+    }));
+    assert!(caught.is_err());
+    assert!(inside.get(), "the switch was not on inside");
+    assert!(!super::FOLDED.with(|on| on.get()));
+}
+
+#[test]
+fn a_panicking_translation_puts_the_local_wave_switch_back() {
+    let inside = std::cell::Cell::new(false);
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        super::with_local_waves(|| {
+            inside.set(super::LOCAL_WAVES.with(|on| on.get()));
+            panic_translation();
+        })
+    }));
+    assert!(caught.is_err());
+    assert!(inside.get(), "the switch was not on inside");
+    assert!(!super::LOCAL_WAVES.with(|on| on.get()));
+}
+
+#[test]
+fn a_panicking_translation_puts_the_pixel_mask_switch_back() {
+    let inside = std::cell::Cell::new(false);
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        super::with_pixel_mask(|| {
+            inside.set(super::PIXEL_MASK.with(|on| on.get()));
+            panic_translation();
+        })
+    }));
+    assert!(caught.is_err());
+    assert!(inside.get(), "the switch was not on inside");
+    assert!(!super::PIXEL_MASK.with(|on| on.get()));
+}
+
+#[test]
+fn a_panicking_translation_puts_the_first_half_switch_back() {
+    let inside = std::cell::Cell::new(false);
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        super::with_first_half_pairs(|| {
+            inside.set(super::FIRST_HALF_PAIRS.with(|on| on.get()));
+            panic_translation();
+        })
+    }));
+    assert!(caught.is_err());
+    assert!(inside.get(), "the switch was not on inside");
+    assert!(!super::FIRST_HALF_PAIRS.with(|on| on.get()));
 }

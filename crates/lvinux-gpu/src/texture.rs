@@ -1033,37 +1033,99 @@ pub(crate) fn seed_later(view: This, source: This) {
     tracing::info!(view = ?view, source = ?source, "a view over a texture the host copied into takes its levels from it");
 }
 
+/// Puts a seed taken by [`seed_pending`] back if its copies are not
+/// recorded: a transient allocation failure must not lose the view's levels
+/// for the rest of the run.
+struct Seeding {
+    view: usize,
+    source: usize,
+    taken: bool,
+}
+
+impl Seeding {
+    /// The copies are recorded: the seed is done with.
+    fn commit(mut self) {
+        self.taken = false;
+    }
+}
+
+impl Drop for Seeding {
+    fn drop(&mut self) {
+        if self.taken {
+            SEEDS
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(HashMap::new)
+                // A newer seed for the same view wins.
+                .entry(self.view)
+                .or_insert(self.source);
+        }
+    }
+}
+
 /// If `view` is waiting for its levels ([`seed_later`]): they are copied
 /// now, through a buffer (the formats differ: a BC3 texture's blocks read as
 /// BC7). Whether something was recorded.
 pub(crate) fn seed_pending(list: &HostList, view: This) -> bool {
-    let source = {
-        // Read first: nearly every read is "not waiting", and readers go together.
+    // Nearly every call is "not waiting": a read lock, as before, and only
+    // one recording thread goes on to take the seed. `Seeding` puts it back
+    // if any step below fails.
+    {
         let seeds = SEEDS.read().unwrap_or_else(|e| e.into_inner());
-        let Some(waiting) = seeds.as_ref().filter(|s| !s.is_empty()) else { return false };
-        match waiting.get(&(view as usize)) {
-            Some(s) => *s as This,
-            None => return false,
+        let waiting = seeds.as_ref().filter(|s| !s.is_empty());
+        if waiting.is_none_or(|s| !s.contains_key(&(view as usize))) {
+            return false;
         }
-    };
-    SEEDS.write().unwrap_or_else(|e| e.into_inner()).as_mut().map(|seeds| seeds.remove(&(view as usize)));
-    const COPY_DEST: u32 = 0x400;
-    const COPY_SOURCE: u32 = 0x800;
-    crate::resource::want_level(view, 0);
-    let (Some(to), Some(from), Some(host)) =
-        (crate::resource::host_resource(view), crate::resource::host_resource(source), host())
+    }
+    let Some(source) = SEEDS
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .and_then(|seeds| seeds.remove(&(view as usize)))
     else {
         return false;
     };
+    let seeding = Seeding {
+        view: view as usize,
+        source,
+        taken: true,
+    };
+    let source = source as This;
+    const COPY_DEST: u32 = 0x400;
+    const COPY_SOURCE: u32 = 0x800;
+    crate::resource::want_level(view, 0);
+    // One `Arc` per side: the texture and its base come from the same host
+    // copy generation (an independent lookup may see a replacement).
+    let (Some(to_copy), Some(from_copy), Some(host)) = (
+        crate::resource::host_copy(view),
+        crate::resource::host_copy(source),
+        host(),
+    ) else {
+        return false;
+    };
+    let (to, from) = (&to_copy.texture, &from_copy.texture);
     // SAFETY: live textures.
     let (of_to, of_from) = unsafe { (to.GetDesc(), from.GetDesc()) };
+    let levels_of = |d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC| {
+        if d.MipLevels == 0 {
+            let depth = if d.Dimension == windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+                u32::from(d.DepthOrArraySize)
+            } else {
+                1
+            };
+            // 64 bits: `Width` is a u64, and the chain of a 1-texel side is 1.
+            64 - d.Width.max(u64::from(d.Height)).max(u64::from(depth)).max(1).leading_zeros()
+        } else {
+            u32::from(d.MipLevels)
+        }
+        .max(1)
+    };
     let layers = u32::from(of_to.DepthOrArraySize.max(1));
-    let (levels_to, levels_from) = (u32::from(of_to.MipLevels.max(1)), u32::from(of_from.MipLevels.max(1)));
+    let (levels_to, levels_from) = (levels_of(&of_to), levels_of(&of_from));
     // Either host copy may begin at a later level than the title's (held
     // levels): the view's level k is title level k + its base, the
     // source's level of that is title level - its base.
-    let base = |r: This| crate::resource::made_copy(r).map_or(0, |c| c.base);
-    let (base_to, base_from) = (base(view), base(source));
+    let (base_to, base_from) = (to_copy.base, from_copy.base);
     let Some(shift) = base_to.checked_sub(base_from) else { return false };
     if levels_to + shift > levels_from || layers != u32::from(of_from.DepthOrArraySize.max(1)) {
         return false;
@@ -1117,6 +1179,7 @@ pub(crate) fn seed_pending(list: &HostList, view: This) -> bool {
             list.list.CopyTextureRegion(&into, 0, 0, 0, &out, None);
         }
     }
+    seeding.commit();
     true
 }
 
@@ -1263,7 +1326,7 @@ pub(crate) fn digest(bytes: &[u8]) -> Digest {
     };
     let mut blocks = bytes.chunks_exact(64);
     for block in &mut blocks {
-        step(block.try_into().unwrap_or(&[0; 64]));
+        step(block.try_into().expect("chunks_exact yields 64 bytes"));
     }
     let rest = blocks.remainder();
     let mut last = [0u8; 64];
@@ -1431,6 +1494,10 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::TexUploads, 1);
+    // The upload below copies from the staging buffer's memory, so the submission that
+    // sends this list notes its fence value: a later refresh of the buffer waits for it
+    // (`HostList::note_staging_copy`, `crate::host::wait_staging_copy`).
+    list.note_staging_copy(&staging);
     if no_wait() && fill_unlocked() {
         let there = match picking {
             Some(there) if there != u64::MAX => there,
@@ -4323,5 +4390,57 @@ mod hash_turn_tests {
         assert!(at(8) && at(16) && !at(9));
         assert!(hash_turn(9, 7, 8), "a texture whose phase is 7 turns at frame 9");
         assert!(!hash_turn(8, 7, 8));
+    }
+}
+
+#[cfg(test)]
+mod seed_tests {
+    use super::{SEEDS, Seeding};
+    use std::collections::HashMap;
+
+    fn seeds() -> std::sync::RwLockWriteGuard<'static, Option<HashMap<usize, usize>>> {
+        SEEDS.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A seed taken for copies that then fail is put back (a transient
+    /// allocation failure must not lose the view's levels for the run); a
+    /// committed one is not, and a newer seed for the view is not clobbered.
+    #[test]
+    fn a_seed_is_put_back_unless_its_copies_are_recorded() {
+        let (view, source) = (usize::MAX - 7, usize::MAX - 11);
+        seeds().get_or_insert_with(HashMap::new).insert(view, source);
+        drop(Seeding {
+            view,
+            source,
+            taken: true,
+        });
+        assert_eq!(
+            seeds().as_ref().and_then(|s| s.get(&view)),
+            Some(&source),
+            "put back after a failure"
+        );
+
+        seeds().as_mut().unwrap().remove(&view);
+        Seeding {
+            view,
+            source,
+            taken: true,
+        }
+        .commit();
+        assert_eq!(seeds().as_ref().and_then(|s| s.get(&view)), None, "committed: not put back");
+
+        let newer = usize::MAX - 13;
+        seeds().get_or_insert_with(HashMap::new).insert(view, newer);
+        drop(Seeding {
+            view,
+            source,
+            taken: true,
+        });
+        assert_eq!(
+            seeds().as_ref().and_then(|s| s.get(&view)),
+            Some(&newer),
+            "a newer seed wins"
+        );
+        seeds().as_mut().unwrap().remove(&view);
     }
 }

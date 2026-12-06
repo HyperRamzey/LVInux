@@ -2896,7 +2896,11 @@ pub(crate) extern "system" fn copy(
         // SAFETY: both ranges are descriptor slots the title owns.
         #[cfg(windows)]
         unsafe {
-            crate::titlewrite::put(to as *mut u8, from as *const u8, bytes)
+            // (Into the hooked view heap: through our view, and noted, as
+            // `copy_simple`; the journal is what `sync_heaps` reads there.)
+            if !crate::heap_hooks::copy(to, from, bytes) {
+                crate::titlewrite::put(to as *mut u8, from as *const u8, bytes)
+            }
         };
         // SAFETY: as above.
         #[cfg(not(windows))]
@@ -2999,6 +3003,22 @@ fn tagged_record(handle: u64, tag: u32) -> Option<RtvRecord> {
     (record.tag == tag).then_some(record)
 }
 
+/// The extended description after a heap's, if the title's memory there can
+/// be read. `None` for a plain description (its neighbours are the title's
+/// own stack or data, and reading them can fault).
+#[cfg(windows)]
+fn placement_after(desc_ptr: *const HeapDesc) -> Option<Placement> {
+    let mut bytes = [0u8; std::mem::size_of::<Placement>()];
+    // SAFETY: the bytes after the title's description are the title's
+    // memory; `read_into` reports a page that is not readable instead of
+    // faulting on it.
+    let at = unsafe { desc_ptr.cast::<u8>().add(std::mem::size_of::<HeapDesc>()) };
+    crate::host::read_into(at, &mut bytes).then(|| {
+        // SAFETY: the bytes of a `Placement`, just read into a local.
+        unsafe { bytes.as_ptr().cast::<Placement>().read_unaligned() }
+    })
+}
+
 /// Device method.
 pub(crate) extern "system" fn create_heap(
     _: This,
@@ -3014,16 +3034,23 @@ pub(crate) extern "system" fn create_heap(
     else {
         return E_INVALIDARG;
     };
-    // SAFETY: read only as a hint: a title that passes the plain
-    // description has its own stack or data after it.
-    let placement = unsafe { desc_ptr.add(1).cast::<Placement>().read_unaligned() };
+    // The extended description is read only as a hint, through a read that
+    // fails instead of faulting: a title that passes the plain description
+    // has its own stack or data after it, and that may end at a page
+    // boundary.
+    #[cfg(windows)]
+    let placement = placement_after(desc_ptr);
+    // SAFETY: read only as a hint (no title memory off Windows).
+    #[cfg(not(windows))]
+    let placement = Some(unsafe { desc_ptr.add(1).cast::<Placement>().read_unaligned() });
     // shortcut: a placement is recognised by its size matching the count,
     // since the plain and extended descriptions share the slot and the
     // interface version; find the flag that tells them apart if a title
     // trips over this.
-    let placed = placement.address != 0 && placement.size == size;
+    let placement = placement.filter(|p| p.address != 0 && p.size == size);
+    let placed = placement.is_some();
     tracing::debug!(?desc, placed, "descriptor heap");
-    let (start, memory) = if placed {
+    let (start, memory) = if let Some(placement) = placement {
         if placement.address.checked_add(size).is_none() {
             return E_INVALIDARG;
         }
