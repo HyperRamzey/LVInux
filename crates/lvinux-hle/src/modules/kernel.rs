@@ -1394,11 +1394,30 @@ mod host {
     }
 
     pub(super) fn exit(code: i32) -> ! {
+        // A title-initiated exit ends the process without the D3D12 device
+        // being destroyed in userspace: the driver frees the whole client
+        // resource tree in the kernel when the file closes, which with the
+        // card at its budget is the documented `nvidia_close` ->
+        // `btreeUnlink` oops (run of 2026-12-06; docs/troubleshooting.md,
+        // "Stopping the game"). The swap chain and our spare pools are given
+        // back first; `shut_down` is bounded and never panics, so the exit
+        // cannot hang.
+        #[cfg(windows)]
+        lvinux_gpu::shut_down();
         // SAFETY: see above.
         unsafe { crt_exit(code) }
     }
 
     pub(super) fn exit_process(code: u32) -> ! {
+        // As in `exit`: the process ends without the D3D12 device being
+        // destroyed in userspace, and the driver frees the whole client
+        // resource tree in the kernel at file close. At the card's budget
+        // that is the documented `nvidia_close` -> `btreeUnlink` oops (run
+        // of 2026-12-06; docs/troubleshooting.md, "Stopping the game"), so
+        // the swap chain and spare pools are given back first. `shut_down`
+        // is bounded and never panics, so the exit cannot hang.
+        #[cfg(windows)]
+        lvinux_gpu::shut_down();
         // SAFETY: see above; ends this process.
         unsafe { ExitProcess(code) }
     }

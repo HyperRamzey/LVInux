@@ -246,6 +246,8 @@ mod texback;
 
 #[cfg(windows)]
 pub use host::on_failure;
+#[cfg(windows)]
+pub use host::shut_down;
 pub use host::log_defrag_counters;
 
 /// Drops spare D3D12 upload scratch buffers to reclaim Windows committed memory.

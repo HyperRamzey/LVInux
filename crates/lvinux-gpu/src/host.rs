@@ -1607,6 +1607,117 @@ pub fn on_failure(report: fn(&str) -> !) {
     let _ = ON_FAILURE.set(report);
 }
 
+/// Lets go of what the host's own objects hold before the title's close ends
+/// the process with `TerminateProcess`: the presenter if it can be had, then
+/// the spare pools. The driver frees the whole resource tree in the kernel at
+/// file close; with the card at 99.7 % of its budget the NVIDIA open module
+/// dereferences NULL there (`btreeUnlink`; the family is in
+/// docs/troubleshooting.md:130-158 and docs/linux-proton.md:48-56, and there
+/// is no upstream fix). Giving the card room first is what this side can do
+/// about it, together with [`vram_headroom_mb`] keeping it from filling
+/// again.
+///
+/// Best effort, and bounded: the close path cannot hang, so nothing here
+/// waits on a flight, the relay or a present. The presenter's lock is asked
+/// for with a two-second deadline; the drops themselves are driver calls.
+/// (`present_aside::wait` is a `Condvar` wait with no deadline, so it is not
+/// called: a present in the air keeps its own clone of the swap chain until
+/// its thread takes it.) Call once, at process end, before
+/// `TerminateProcess`.
+///
+/// The `ID3D12Device` is deliberately not released: every live vkd3d
+/// resource holds a reference to it, so one `Release` here cannot destroy
+/// the `VkDevice` — the driver still frees the resource tree at file close.
+pub fn shut_down() {
+    let began = Instant::now();
+    let Some(host) = host_made() else {
+        tracing::info!("shutdown: no host GPU was made; nothing of ours to let go");
+        return;
+    };
+    if let Some([budget, used, shared_budget, shared_used]) = host.video_memory() {
+        tracing::info!(
+            "shutdown: before letting go, the card's own {} MB in use of a budget of {} MB, the PC's shared with the card {} MB in use of {} MB",
+            used >> 20,
+            budget >> 20,
+            shared_used >> 20,
+            shared_budget >> 20
+        );
+    }
+
+    // The presenter holds the swap chain, its back buffers, the composers and
+    // the lists sent ahead. Its lock is taken with a deadline rather than
+    // through `settle_now`/`relay_wait`, which wait unbounded on flights: a
+    // present in the driver, or one handed to `present_aside`, holds the
+    // presenter meanwhile.
+    let deadline = began + Duration::from_secs(2);
+    let mut held = None;
+    loop {
+        match host.presenter.try_lock() {
+            Ok(presentation) => {
+                held = Some(presentation);
+                break;
+            }
+            // A panic elsewhere poisoned it: the guard is still ours to use.
+            Err(std::sync::TryLockError::Poisoned(e)) => {
+                held = Some(e.into_inner());
+                break;
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+    match held {
+        Some(mut presentation) => {
+            let presenter = presentation.presenter.take();
+            drop(presentation);
+            match presenter {
+                Some(presenter) => {
+                    tracing::info!("shutdown: letting the presenter go (swap chain, back buffers, composers)");
+                    drop(presenter);
+                    tracing::info!(elapsed_ms = began.elapsed().as_millis() as u64, "shutdown: the presenter is gone");
+                }
+                None => tracing::info!("shutdown: no presenter was held"),
+            }
+        }
+        None => tracing::warn!("shutdown: the presenter's lock was held for 2 s; left to the driver"),
+    }
+
+    // What we own and can let go without a submission, through the existing
+    // spare-pool helpers. The idle sweeps that run before a submission
+    // (`resource`, `shadow`, `texture` `let_go_idle`) are the submitting
+    // thread's and are not called from here; neither is the texture-block
+    // pool (`pool`), whose `reclaim` is private and keeps a floor.
+    let freed = free_all_spares();
+    tracing::info!(bytes = freed, "shutdown: the scratch and copy-source spares let go");
+    uav_pool::trim_uav_spare_to(0);
+    tracing::info!("shutdown: the UAV spares let go");
+    send::trim();
+    tracing::info!("shutdown: send buffers trimmed (the 16 MB floor stays until the driver's close)");
+    crate::texture::trim_spare_linear();
+    tracing::info!("shutdown: the spare detile buffers let go");
+    crate::texback::trim_read_backs();
+    tracing::info!("shutdown: the idle read-back buffers let go");
+    crate::list::trim_idle(now_ms());
+    tracing::info!("shutdown: the idle command lists past the warm reserve let go");
+    crate::shadow::trim_snapshot_pool(true);
+    tracing::info!("shutdown: the idle shadow snapshots let go");
+
+    if let Some([budget, used, shared_budget, shared_used]) = host.video_memory() {
+        tracing::info!(
+            elapsed_ms = began.elapsed().as_millis() as u64,
+            "shutdown: after letting go, the card's own {} MB in use of a budget of {} MB, the PC's shared with the card {} MB in use of {} MB",
+            used >> 20,
+            budget >> 20,
+            shared_used >> 20,
+            shared_budget >> 20
+        );
+    }
+}
+
 /// Ends the run on a host GPU failure: what failed, the removal reason and
 /// the debug layer's first error, if any (`LVINUX_D3D12_DEBUG=1` in a
 /// diagnostics build names the command).
@@ -1687,6 +1798,40 @@ fn vram_budget_cap() -> Option<u64> {
         tracing::info!(mb, "the card's memory: no more than this is taken as the budget (LVINUX_VRAM_BUDGET_MB)");
         Some(mb << 20)
     })
+}
+
+/// The headroom left below the system's video-memory budget, in MB
+/// (`LVINUX_VRAM_HEADROOM_MB`, 2048 by default; `0` keeps the system's whole
+/// budget). With the card at 99.7 % of its budget the NVIDIA open module's
+/// client-exit cleanup dereferences NULL (`btreeUnlink`; the family is in
+/// docs/troubleshooting.md:130-158 and docs/linux-proton.md:48-56, and there
+/// is no upstream fix), so the pools are not sized from the whole budget:
+/// docs/troubleshooting.md already recommends about 2 GB of headroom.
+fn vram_headroom_mb() -> u64 {
+    static HEADROOM: OnceLock<u64> = OnceLock::new();
+    *HEADROOM.get_or_init(|| {
+        std::env::var("LVINUX_VRAM_HEADROOM_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(2048)
+    })
+}
+
+/// The budget the pools are sized from, in bytes: the system's budget less
+/// `headroom_mb` of the card left to the driver and other programs, never
+/// below 4096 MB so a small card is not starved of it; then
+/// `LVINUX_VRAM_BUDGET_MB` caps it when it is given. With no headroom asked
+/// for, the system's budget, capped as before. Pure, so the arithmetic is
+/// told apart from the card.
+fn budget_after_headroom(own_budget: u64, cap: Option<u64>, headroom_mb: u64) -> u64 {
+    /// The least the headroom may leave, whatever the card.
+    const FLOOR: u64 = 4096 << 20;
+    let after = if headroom_mb == 0 {
+        own_budget
+    } else {
+        own_budget.saturating_sub(headroom_mb.saturating_mul(1 << 20)).max(FLOOR)
+    };
+    cap.map_or(after, |cap| after.min(cap))
 }
 
 /// The host if it has been made (never makes it).
@@ -2140,6 +2285,23 @@ fn host_waves(
 
 #[cfg(test)]
 mod tests {
+    /// The budget the pools are sized from leaves the headroom below the
+    /// system's budget (never below 4,096 MB), and an explicit cap still
+    /// wins over it: the play run's card, 10,277 MB, 2,048 MB of headroom.
+    #[test]
+    fn the_budget_leaves_the_asked_headroom() {
+        use super::budget_after_headroom;
+        const MB: u64 = 1 << 20;
+        assert_eq!(budget_after_headroom(10277 * MB, None, 2048), 8229 * MB);
+        // A cap above the headroom's line changes nothing; one below it wins.
+        assert_eq!(budget_after_headroom(10277 * MB, Some(9500 * MB), 2048), 8229 * MB);
+        assert_eq!(budget_after_headroom(10277 * MB, Some(8000 * MB), 2048), 8000 * MB);
+        // No headroom asked for: the system's budget, as before.
+        assert_eq!(budget_after_headroom(10277 * MB, None, 0), 10277 * MB);
+        // A card no larger than the headroom keeps the 4,096 MB floor.
+        assert_eq!(budget_after_headroom(2048 * MB, None, 2048), 4096 * MB);
+    }
+
     /// An explicit `LVINUX_HOST_WAVE`/`LVINUX_HOST_RDNA` is the host the offline commands
     /// translated for and is not recomputed from the card: `RDNA=0` turns the card's own
     /// answer off, `=1` turns it on for any card.
@@ -18878,8 +19040,22 @@ impl Host {
             );
             self.log_video_memory("right after that change");
         }
-        // (`LVINUX_VRAM_BUDGET_MB`: no more than that is taken as the budget)
-        let budget = vram_budget_cap().map_or(own.Budget, |cap| own.Budget.min(cap));
+        // (`LVINUX_VRAM_HEADROOM_MB`: that much of the card is left below the
+        // budget, 2048 MB unless asked otherwise; `LVINUX_VRAM_BUDGET_MB`: no
+        // more than that is taken as the budget, and it still caps on top)
+        let cap = vram_budget_cap();
+        let headroom = vram_headroom_mb();
+        let budget = budget_after_headroom(own.Budget, cap, headroom);
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                system_mb = own.Budget >> 20,
+                headroom_mb = headroom,
+                cap_mb = cap.map_or(0, |cap| cap >> 20),
+                budget_mb = budget >> 20,
+                "the budget the pools are sized from: the system's budget less the headroom, never below 4096 MB, then the cap if one is given (cap_mb 0: none; LVINUX_VRAM_HEADROOM_MB, LVINUX_VRAM_BUDGET_MB)"
+            );
+        });
         Some([budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
     }
 

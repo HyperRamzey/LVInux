@@ -1434,6 +1434,45 @@ impl Menu {
         }
     }
 
+    /// Ends this process once the host GPU has been given back: [`crate::shut_down`] runs on a
+    /// thread of its own, and that thread then terminates the process. The caller runs inside
+    /// the present (`Presenter::show` holds the presenter's mutex), so calling `shut_down` here
+    /// itself would spend its two-second deadline on that mutex and leave the presenter to the
+    /// driver; the thread is spawned and this function returns at once, the caller unwinds
+    /// through the menu and the present, the lock is released, and the thread's 20 ms
+    /// `try_lock` steps take the presenter between presents.
+    ///
+    /// A thread that cannot be made ends the process directly, as the menu did before: the
+    /// launcher's restart, if any, is already started by then.
+    fn end_with_shutdown() {
+        let made = std::thread::Builder::new().name("lvinux-shutdown".into()).spawn(|| {
+            // A panic while letting go must not strand the process in the menu: the
+            // termination below happens either way.
+            let _ = std::panic::catch_unwind(crate::shut_down);
+            // SAFETY: this process, with nothing of its own left to save.
+            unsafe {
+                use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+                TerminateProcess(GetCurrentProcess(), 0);
+            }
+            // `TerminateProcess` ends every thread of this process; if it ever returned, end
+            // the process the way the close paths do (`std::process::exit` runs the DLLs'
+            // unloading, which with Streamline loaded did not come back).
+            std::process::exit(0);
+        });
+        match made {
+            Ok(_) => tracing::info!("settings menu: the GPU is given back on a thread of its own, which then ends the process"),
+            Err(e) => {
+                tracing::warn!(error = %e, "settings menu: no thread to give the GPU back; ending the process at once");
+                // SAFETY: this process, with nothing of its own left to save.
+                unsafe {
+                    use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+                    TerminateProcess(GetCurrentProcess(), 0);
+                }
+                std::process::exit(0);
+            }
+        }
+    }
+
     /// Starts the launcher again in a new console, a few seconds on, and ends this run.
     /// `then` says what that start does before the game ([`Then::switch`]).
     fn restart(&mut self, then: Then) {
@@ -1474,14 +1513,9 @@ impl Menu {
         match new_console(&shell, cwd.as_deref()) {
             Ok(()) => {
                 tracing::info!(command, ?then, "settings menu: restarting");
-                // Ended at once: std::process::exit runs the DLLs' unloading, which with
-                // Streamline loaded did not come back (a windowless leftover process).
-                // SAFETY: this process, with nothing of its own left to save.
-                unsafe {
-                    use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
-                    TerminateProcess(GetCurrentProcess(), 0);
-                }
-                std::process::exit(0);
+                // The launcher is started; this run ends on the shutdown thread, which gives
+                // the GPU back first (`end_with_shutdown` says why it is not ended here).
+                Self::end_with_shutdown();
             }
             Err(e) => {
                 tracing::warn!(error = %e, "settings menu: restart failed");
@@ -1728,14 +1762,9 @@ impl Menu {
             SAVE_QUIT => {
                 if self.save() {
                     tracing::info!("settings menu: saved, closing the game");
-                    // Ended at once, as a restart ends it (`restart_as` says why).
-                    // SAFETY: this process, with nothing of its own left to save.
-                    #[cfg(windows)]
-                    unsafe {
-                        use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
-                        TerminateProcess(GetCurrentProcess(), 0);
-                    }
-                    std::process::exit(0);
+                    // The process ends on the shutdown thread, which gives the GPU back
+                    // first (`end_with_shutdown`).
+                    Self::end_with_shutdown();
                 }
             }
             PRELOAD if !confirmed => self.note = CONFIRM_PRELOAD.to_owned(),
@@ -2448,7 +2477,10 @@ mod tests {
         if std::env::var_os(RESULT).is_some() {
             let mut menu = Menu::new();
             menu.restart(Then::Preload);
-            panic!("restart returned: {}", menu.note);
+            // The restart now ends this process on the shutdown thread (`end_with_shutdown`),
+            // so this thread waits to be ended, as the game's present loop does.
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            panic!("restart returned and the process did not end: {}", menu.note);
         }
 
         let tmp = tempfile::tempdir().unwrap();

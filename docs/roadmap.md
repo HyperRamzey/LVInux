@@ -75,6 +75,7 @@ tests compile but cannot execute on this host (no wine).
 | Descriptor `again` rechecks served after fresh slots | `LVINUX_FRESH_SLOTS` (off) | rev-gpu-desc | model 5/5 with a forced-order red case; gates exit 0 |
 | Per-`Shadow` content revision (prereq for skipping unchanged BLAS) | none — counters only, dead until its consumer | rev-gpu-draw | 15 bump sites, `revision(address,len) -> Option<u64>`; model red→green |
 | Skip a BLAS whose request and input revisions are unchanged: key = request field-for-field + one shadow stamp per consumed range; invalidated by copies/evictions/new buffers | `LVINUX_SKIP_UNCHANGED_BLAS` (off) | rev-gpu-cmd | model green, sabotage red ("a bumped copy was skipped"); gates exit 0; counters `STATS[16]`/`BUDGET[10]` |
+| Driver-safe close: drop the presenter (swap chain/back buffers/composers) behind a 2 s `try_lock` deadline, trim the spare pools, log the card before/after, then `TerminateProcess`; size every pool from the card's budget less a default 2,048 MB headroom | none — always on (`LVINUX_VRAM_HEADROOM_MB=2048`; `=0` restores the whole budget) | rev-gpu-host (host.rs) + rev-hle-a (lifecycle.rs) | sabotage: `lvinux_gpu::host::shut_down` refused `error[E0603]: module 'host' is private` (lifecycle.rs:1202, rustc 101), crate-root path builds; lead workspace gate 2026-12-06 07:36Z — clippy both feature sets, `test --no-run`, `xtask policy` (480 files) all exit 0 |
 
 Wave gate (2026-12-06 03:05Z, tree settled): workspace clippy `--all-targets`
 both feature sets exit 0, workspace `test --lib --no-run` exit 0; the two
@@ -82,6 +83,33 @@ host-runnable suites pass — `lvinux-shader` 384 passed / 0 failed / 2 ignored,
 `lvinux-formats` 91 passed / 0 failed / 7 ignored. The Windows-only unit
 tests compile but cannot execute here (static-only, no wine); each lane's
 bounded model is the discrimination evidence.
+
+Re-gate after the close-crash fix (2026-12-06 07:36-07:39Z, HEAD `a8fd97a0`,
+six working-tree files): workspace clippy `--all-targets` both feature sets,
+workspace `test --no-run` and `cargo xtask policy` (480 files ok) all exit 0.
+The gate builds the Windows target (`cargo xwin ... --target
+x86_64-pc-windows-msvc`); a plain host-target build cannot compile this
+workspace. Note for the next baseline: the headroom row changes pool sizing
+from the whole DXGI budget to budget − 2,048 MB, so the picture and the
+`the card's own ... in use of a budget of ...` lines will differ from the
+2026-12-06 05:56Z run, which spent 10,248 of a 10,277 MB budget.
+
+Close-fix coverage, second wave: every path the coverage grep found now
+passes through `shut_down`. The title's own `exit`/`ExitProcess`
+(`kernel.rs:369-384`) call it in the Windows arm before `crt_exit`/
+`ExitProcess` (+19 lines; sabotage wrong-path E0603 at `:1406`/`:1420`).
+The F1 menu's SAVE_QUIT and every restart end through `Menu::
+end_with_shutdown` (`menu.rs:1447`), which spawns the `lvinux-shutdown`
+thread — `catch_unwind(crate::shut_down)` then `TerminateProcess` — and
+returns at once so `Presenter::show` releases the presenter mutex for the
+quitter's `try_lock`; wired at `:1518` (restart, after `new_console`) and
+`:1767` (SAVE_QUIT); spawn failure falls back to the old direct terminate.
+Ordering model under `vic-research/scratch/close-menu-model/`: green
+(`acquired_ms=160`, never while held), red under direct-terminate-restored
+and inline-in-lock (`acquired_ms=2005`). Re-gate with the second wave
+(2026-12-06 08:19-08:21Z, nine files): clippy both feature sets,
+`test --no-run`, policy (480 files) exit 0. Effect still unproven until a
+real close.
 
 Known gaps: none of the switches has an in-engine number yet — no row
 carries a gain figure until the box returns. The BLAS-skip consumer was

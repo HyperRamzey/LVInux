@@ -660,7 +660,10 @@ pub(crate) fn a_device_id() -> [u8; 32] {
 impl Device {
     fn new(index: usize) -> Device {
         let mut id = [0; 32];
-        id[..7].copy_from_slice(b"lvinux");
+        // `APP_LOCAL_DEVICE_ID` is opaque: only `is_device_id` reads it, as
+        // all 32 bytes, and the slot is the last byte. The brand is exactly
+        // its six letters; the byte after stays zero.
+        id[..6].copy_from_slice(b"lvinux");
         id[31] = index as u8 + 1;
         let info = DeviceInfo {
             size: size_of::<DeviceInfo>() as u32,
@@ -5696,6 +5699,16 @@ mod tests {
         assert!(!new_sample(&marked, 1), "polling the same reading again is not");
         assert!(new_sample(&marked, 2), "the next reading is");
         assert!(!new_sample(&marked, 2));
+    }
+
+    #[test]
+    fn every_device_id_holds_the_brand_and_its_slot() {
+        for index in 0..DEVICES {
+            let id = Device::new(index).info.id;
+            assert_eq!(&id[..6], b"lvinux", "device {index}: the brand");
+            assert_eq!(id[6], 0, "device {index}: nothing follows the brand");
+            assert_eq!(id[31], index as u8 + 1, "device {index}: its slot");
+        }
     }
 }
 

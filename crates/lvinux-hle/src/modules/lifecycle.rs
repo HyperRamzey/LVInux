@@ -1189,6 +1189,17 @@ fn end() {
     // Compiled host pipelines kept for the next run.
     #[cfg(windows)]
     lvinux_gpu::pipeline::save_pipeline_cache();
+    // The process ends through `TerminateProcess`, so the D3D12 device is
+    // never destroyed in userspace: the driver frees the whole client
+    // resource tree in the kernel when the file closes. With the card at its
+    // budget that close is the documented `nvidia_close` -> `btreeUnlink`
+    // oops (run of 2026-12-06; the machine had to be powered off; docs/
+    // troubleshooting.md, "Stopping the game"), so the swap chain and our
+    // spare pools are given back and the card is quieted first.
+    // `host::shut_down` is bounded and never panics, so the close cannot
+    // hang.
+    #[cfg(windows)]
+    lvinux_gpu::shut_down();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }

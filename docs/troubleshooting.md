@@ -149,11 +149,24 @@ The oops wedges the driver and the desktop; only a reboot clears it. Running
 out of video memory makes it more likely: in the minutes before that crash the
 kernel log had 17554 `Failed to allocate NVKMS memory for GEM object` lines
 (the compositor could not get scanout memory) and
-`NV_ERR_NO_MEMORY ... ctxBufPoolReserve`. So, in addition:
+`NV_ERR_NO_MEMORY ... ctxBufPoolReserve`. Closing the window is not free of
+it: on 2026-12-06 the same family came at the end of a clean close (`title
+suspended; ending the title`), the card at 10,248 MB in use of a 10,277 MB
+budget and 11.2 GB of the PC's memory mapped to the card; the driver wedged
+and the machine had to be powered off. So the runtime now keeps about 2 GB of
+the card's budget out of the pools by default (`LVINUX_VRAM_HEADROOM_MB`,
+2048; `=0` sizes them from the system's whole budget again), and on close
+gives back the swap chain and the spare pools before the process ends —
+window close, the F1 menu's saved quit, a restart and a title-initiated exit
+all do (`host::shut_down`, logged as `shutdown: …`; menu quit and restart
+run it on a `lvinux-shutdown` thread, logged `settings menu: the GPU is
+given back on a thread of its own…`) — so the driver's client-exit cleanup
+has less to free. In addition:
 
-- leave the desktop headroom: launch with
+- leave the desktop headroom: the default already does
+  (`LVINUX_VRAM_HEADROOM_MB=2048`); an absolute cap is still available with
   `--set LVINUX_VRAM_BUDGET_MB=<free MB on the card - about 2000>`
-  (e.g. `9500` on a 12 GB card) and keep an eye on `nvidia-smi` while the
+  (e.g. `9500` on a 12 GB card), and keep an eye on `nvidia-smi` while the
   game runs;
 - stop at a menu before the card is full;
 - if the window does not close, wait: the title's watchdog ends it. Killing

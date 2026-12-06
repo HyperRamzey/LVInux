@@ -118,7 +118,11 @@ These already exist; the job is to confirm they are on and measure them.
   target. Setting it to 4,500 starved the pool and zeroed the title's card
   windows (`shadow.rs:768` returns 0 below 8 GiB; 9%/≤1024 MiB from 8 GiB),
   and without windows every draw reads the title's allocator over the bus
-  (c519 went from ~100 ms to normal). Leave it unset. [M]
+  (c519 went from ~100 ms to normal). Leave it unset. [M] The pools are
+  already sized from the system's budget less a default 2,048 MB headroom
+  (`LVINUX_VRAM_HEADROOM_MB`; `=0` restores the whole budget), the stability
+  default against the driver's client-exit `btreeUnlink` oops at a full card
+  (`docs/troubleshooting.md`, "Stopping the game").
 - Card windows: `LVINUX_CARD_WINDOWS_MB` overrides the window size
   (`shadow.rs:740`); the discriminating experiment is budget 4,500 + windows
   855.
