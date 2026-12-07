@@ -45,10 +45,11 @@
 //! - [`GATHER`]: a block's later gather run — the handle chain, three
 //!   `textureGather` calls and their extractvalues — moves to just after the
 //!   first gather group's extractvalues, so the driver issues four gathers
-//!   before the wait the earliest consumer needs (the d9978 compute shader,
-//!   2026-12-02; `LVINUX_GATHER_ORDER`). Only pure instructions and the
-//!   gathers themselves move, every operand must dominate the new site, and
-//!   the run crosses no store, atomic or barrier.
+//!   before the wait the earliest consumer needs (the d9978 compute shader's
+//!   six quartets, 2026-12-02; `LVINUX_QUARTET_REORDER`, first named
+//!   `LVINUX_GATHER_ORDER`). Only pure instructions and the gathers
+//!   themselves move, every operand must dominate the new site, and the run
+//!   crosses no store, atomic or barrier.
 //!
 //! Which passes run is `emit::shader_opt()` (`LVINUX_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
@@ -89,7 +90,7 @@ pub const LICM: u32 = 128;
 /// Redundant adjacent and read-after-read `dx.op.barrier(mode)` elimination within a block.
 pub const BARRIERS: u32 = 256;
 /// A block's later gather run moved before the earliest consumer of an
-/// earlier gather (`LVINUX_GATHER_ORDER`).
+/// earlier gather (`LVINUX_QUARTET_REORDER`; `LVINUX_GATHER_ORDER` still asks).
 pub const GATHER: u32 = 512;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS;
@@ -98,7 +99,7 @@ pub const ALL: u32 = MODULE | FIRST | WIDE | GATHER;
 /// The passes that run when nothing says which: every one, [`WIDE`] too
 /// (`511`; from Darner `de329bf`: -0.25 ms of an RTX 2080 Ti's replayed frame,
 /// while our RX 7900 XTX replay measured it neutral). [`GATHER`] stays out:
-/// `LVINUX_GATHER_ORDER=1` asks for it (`LVINUX_SHADER_OPT=447` leaves
+/// `LVINUX_QUARTET_REORDER=1` asks for it (`LVINUX_SHADER_OPT=447` leaves
 /// WIDE out).
 pub const DEFAULT: u32 = ALL & !GATHER;
 

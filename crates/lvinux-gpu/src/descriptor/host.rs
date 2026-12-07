@@ -111,7 +111,7 @@ impl Slots {
 }
 
 /// The record each slot of a heap was last made from, and a lock for every
-/// few hundredth of the slots: whoever makes a slot holds its lock, and no
+/// few thousandth of the slots: whoever makes a slot holds its lock, and no
 /// other.
 ///
 /// One lock for the heap was what everything of a frame waited for once the
@@ -120,26 +120,66 @@ impl Slots {
 /// (profile thin-2).
 struct Made {
     keys: Vec<std::sync::atomic::AtomicU64>,
-    locks: [Mutex<()>; Self::LOCKS],
+    locks: MadeLocks,
+}
+
+// Keep independent hot stripes on different cache lines (including adjacent
+// line prefetch). Small heaps retain the original compact allocation.
+// (From VIctory-xmem 8c4e663, `ea686d2` "isolate hot descriptor lock stripes
+// on cache lines", after ReTerryDavis/ReVIctory edc321a; GPL-3.0.)
+#[repr(align(128))]
+struct PaddedMadeLock(Mutex<()>);
+
+enum MadeLocks {
+    Compact(Box<[Mutex<()>]>),
+    Padded(Box<[PaddedMadeLock]>),
+}
+
+impl MadeLocks {
+    fn new(padded: bool) -> Self {
+        if padded {
+            Self::Padded((0..Made::LOCKS).map(|_| PaddedMadeLock(Mutex::new(()))).collect())
+        } else {
+            Self::Compact((0..Made::LOCKS).map(|_| Mutex::new(())).collect())
+        }
+    }
+
+    fn at(&self, stripe: usize) -> &Mutex<()> {
+        match self {
+            Self::Compact(locks) => &locks[stripe],
+            Self::Padded(locks) => &locks[stripe].0,
+        }
+    }
 }
 
 impl Made {
-    const LOCKS: usize = 512;
+    /// One lock per few thousandth of the slots: with one of 512 by the
+    /// slot's lowest bits, threads going through parts of a heap in step
+    /// stood 2 to 4 ms a frame in each other's way (run b5-small).
+    const LOCKS: usize = 1 << 14;
 
     fn new(count: usize) -> Self {
         let mut keys = Vec::new();
         keys.resize_with(count, Default::default);
-        Made { keys, locks: [const { Mutex::new(()) }; Self::LOCKS] }
+        // Large heaps get a lock on lines of its own; small ones keep the
+        // compact allocation (they cannot reach enough stripes to collide).
+        Made { keys, locks: MadeLocks::new(count >= Self::LOCKS) }
     }
 
-    /// The lock slot `index` is made under. Neighbours have different ones.
+    /// The lock slot `index` is made under. Neighbours have different ones,
+    /// and so have the slots that threads which go through parts of a heap
+    /// in step are at ([`Made::lock`]'s hash).
+    fn stripe(index: u32) -> usize {
+        index.wrapping_mul(0x9E37_79B1) as usize >> (32 - Self::LOCKS.trailing_zeros())
+    }
+
     fn lock(&self, index: u32) -> std::sync::MutexGuard<'_, ()> {
-        self.locks[index as usize % Self::LOCKS].lock().unwrap_or_else(|e| e.into_inner())
+        self.locks.at(Self::stripe(index)).lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// [`Made::lock`] if no other thread holds it now; `None` if one does.
     fn try_lock(&self, index: u32) -> Option<std::sync::MutexGuard<'_, ()>> {
-        match self.locks[index as usize % Self::LOCKS].try_lock() {
+        match self.locks.at(Self::stripe(index)).try_lock() {
             Ok(guard) => Some(guard),
             Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
             Err(std::sync::TryLockError::WouldBlock) => None,
@@ -197,6 +237,12 @@ pub(crate) struct HostHeap {
     /// sampler heaps. (Upstream falls back to 2^16 on a capped host heap;
     /// ours keeps 2^18 there: 2^16 and 2^17 both ran out in this title.)
     dynamic: u32,
+    /// The last slot of a view heap, kept null: the slot every view index at
+    /// or past it reads. `0`: the heap has no null slot (a sampler heap, or
+    /// one made without a probed limit). A request for a title slot past
+    /// `count` reads this slot rather than the dynamic band
+    /// ([`HostHeap::gpu_handle`]).
+    null_slot: u32,
     sampler: bool,
     /// Where the raw twins of the title's slots start
     /// (`lvinux_shader::emit::raw_views`; 0: there are none), and which of
@@ -3377,6 +3423,13 @@ fn dynamic_slots_override() -> Option<u32> {
 /// sentinel is `null` (`0`: unprobed) and optional explicit
 /// `LVINUX_DYNAMIC_SLOTS` override (`requested`).
 ///
+/// A capped host heap's title cap is `null - extra`. On NVIDIA
+/// (`null == 999_999`) the default `PORTABLE_DYNAMIC_DEFAULT` (393,216)
+/// leaves `999_999 - 393_216 = 606_783`; the lowest honoured override,
+/// `LVINUX_DYNAMIC_SLOTS=262144` (`DYNAMIC`, the floor), leaves
+/// `999_999 - 262_144 = 737_855`; the largest, 524,288, leaves 475,711.
+/// (Checked with `python3`, not in prose; the test below pins the numbers.)
+///
 /// Returns `(extra, clamped_override)` where `clamped_override` is true if an
 /// explicit override exceeded the safe cap within [`PORTABLE_VIEWS`].
 fn dynamic_slots_for(count: u32, null: u32, requested: Option<u32>) -> (u32, bool) {
@@ -3426,6 +3479,77 @@ fn dynamic_slots(count: u32, null: u32, requested: Option<u32>) -> u32 {
         });
     }
     extra
+}
+
+/// The highest title view-heap slot a request has named so far (`0`: none),
+/// for a future page cache to size itself from: the title's heap is larger
+/// than the host heap's share, and the page cache only needs pages up to the
+/// highest slot the title touches. A debug line every 16,384 slots says when
+/// it passes another one; sampler heaps are not counted (they share no slot
+/// space with the view cache).
+pub(crate) static HIGHEST_TITLE_SLOT: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
+fn note_title_slot(index: u32, cap: u32) {
+    const STEP: u32 = 1 << 14;
+    let was = HIGHEST_TITLE_SLOT.load(std::sync::atomic::Ordering::Relaxed);
+    if index <= was {
+        return;
+    }
+    let was = HIGHEST_TITLE_SLOT.fetch_max(index, std::sync::atomic::Ordering::Relaxed);
+    if index > was && index / STEP != was / STEP {
+        tracing::debug!(slot = index, cap, "highest title view-heap slot touched so far");
+    }
+}
+
+/// Says once, with the slot and the heap's title cap, that a request past
+/// the cap reads the heap's null slot instead of the dynamic band.
+fn note_past_cap(slot: u32, cap: u32, null: u32) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::warn!(
+            slot,
+            cap,
+            null,
+            "title view-heap slot past the host heap's share: shaders read the null slot there"
+        );
+    });
+}
+
+/// Where a request for view-heap slot `index` reads: the slot itself while
+/// the heap holds it (a title slot, or a dynamic slot `taken` says a table
+/// holds now), the heap's null slot for a title slot past the cap
+/// ([`HostHeap::gpu_handle`]).
+///
+/// `count` title slots and `dynamic` dynamic slots follow them; `null` is
+/// the last slot, kept null (`0`: the heap has none). A title slot in the
+/// dynamic band that a table holds now cannot be told from the table's own
+/// slot by its index alone, so it stays as it is; a page cache over the
+/// title's whole heap is what would remove that ambiguity.
+fn view_slot_for_request(
+    index: u32,
+    count: u32,
+    dynamic: u32,
+    null: u32,
+    taken: impl FnOnce(u32) -> bool,
+) -> u32 {
+    if null == 0 || index < count {
+        return index;
+    }
+    let at = index - count;
+    if at < dynamic && taken(at) {
+        return index;
+    }
+    null
+}
+
+/// The shader-visible handle of `slot` in a heap whose GPU range starts at
+/// `gpu` with `step` bytes per descriptor: the one address formula both slot
+/// paths use ([`HostHeap::dynamic_handle`] and [`HostHeap::gpu_handle`]).
+fn handle_at(gpu: u64, step: u32, slot: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
+    D3D12_GPU_DESCRIPTOR_HANDLE {
+        ptr: gpu + u64::from(slot) * u64::from(step),
+    }
 }
 
 /// Stores `value` through `store` only when the RAM shadow of a write-combined
@@ -3591,6 +3715,7 @@ impl HostHeap {
             step,
             count,
             dynamic: extra,
+            null_slot: if null == 0 { 0 } else { null },
             sampler,
             raw,
             twins: (0..if raw == 0 { 0 } else { count + extra }).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
@@ -5886,11 +6011,47 @@ impl HostHeap {
         self.keep(index, None);
     }
 
+    /// The shader-visible handle of a dynamic slot this list has just taken
+    /// ([`HostHeap::dynamic`]) and holds until [`HostHeap::release`]: the
+    /// slot itself, without [`HostHeap::gpu_handle`]'s allocator question.
+    ///
+    /// A list holds its dynamic slots until it is reset after its submission,
+    /// so the slot is taken for as long as the handle can be used, the
+    /// allocator's answer is always `Some(true)`, and `gpu_handle` would
+    /// return `index`. The common bind path (a root descriptor bound as a
+    /// one-view table) takes this one: it needs no lock, and the lock order
+    /// is untouched because no lock is taken at all. review-gpu-diffs
+    /// (2026-12-07) found no deadlock in the `next` lock: it is a hot-path
+    /// cost only. A title slot past `count` still asks
+    /// [`HostHeap::gpu_handle`], where that lock is required: whether a table
+    /// holds the band slot there now decides between the slot and the null
+    /// one, and only the allocator knows.
+    pub(crate) fn dynamic_handle(&self, index: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
+        debug_assert!(
+            index >= self.count && index - self.count < self.dynamic,
+            "a dynamic slot this heap handed out"
+        );
+        handle_at(self.gpu, self.step, index)
+    }
+
     /// The shader-visible handle of slot `index`.
+    ///
+    /// A title slot past the host heap's share (`index >= count`) that no
+    /// dynamic table holds reads the heap's null slot instead of whatever
+    /// lies in the dynamic band (another draw's table, or a stale view):
+    /// the same null descriptor every view index at or past the heap's end
+    /// reads ([`view_slot_for_request`]). Said once, with the slot and the
+    /// cap. A dynamic slot the caller has just taken uses
+    /// [`HostHeap::dynamic_handle`] instead: it holds the slot, so there is
+    /// nothing to ask.
     pub(crate) fn gpu_handle(&self, index: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
-        D3D12_GPU_DESCRIPTOR_HANDLE {
-            ptr: self.gpu + u64::from(index) * u64::from(self.step),
+        let slot = view_slot_for_request(index, self.count, self.dynamic, self.null_slot, |at| {
+            self.next.lock().unwrap_or_else(|e| e.into_inner()).is_taken(at) == Some(true)
+        });
+        if slot != index {
+            note_past_cap(index, self.count, self.null_slot);
         }
+        handle_at(self.gpu, self.step, slot)
     }
 
     /// Makes slot `index` (a dynamic one) a constant buffer view of host
@@ -6154,17 +6315,15 @@ impl HostHeap {
         tabled_read: bool,
         batch: Option<&mut QueueBatch>,
     ) -> Option<(View, bool)> {
+        if !self.sampler {
+            note_title_slot(index, self.count);
+        }
         if index >= self.count {
-            // Diagnostic (NVIDIA heap cap): the highest title slot past the
-            // host heap seen so far.
-            static HIGHEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if HIGHEST.fetch_max(index, std::sync::atomic::Ordering::Relaxed) < index {
-                tracing::warn!(
-                    index,
-                    count = self.count,
-                    for_draw,
-                    "title slot past the host heap"
-                );
+            // Past the host heap's share: nothing is made there, and a
+            // request that reaches this slot through a handle reads the
+            // null slot (`gpu_handle`). Said once.
+            if self.null_slot != 0 {
+                note_past_cap(index, self.count, self.null_slot);
             }
             return None;
         }
@@ -8270,6 +8429,54 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Large heaps get their hot stripes on cache lines of their own; small
+    /// heaps keep the compact allocation. Sabotage: drop the
+    /// `repr(align(128))` and the spacing below comes out 8 bytes, not 128;
+    /// always allocate compact and `Padded` below is not matched.
+    #[test]
+    fn made_lock_padding_keeps_stripes_apart_and_small_heaps_compact() {
+        let small = Made::new(2048);
+        let large = Made::new(Made::LOCKS);
+        assert!(matches!(&small.locks, MadeLocks::Compact(_)), "a small heap keeps the compact locks");
+        assert!(matches!(&large.locks, MadeLocks::Padded(_)), "a large heap pads its stripes");
+        assert_eq!(std::mem::size_of::<PaddedMadeLock>(), 128);
+        for i in 0..Made::LOCKS - 1 {
+            let a = large.locks.at(i) as *const _ as usize;
+            let b = large.locks.at(i + 1) as *const _ as usize;
+            assert_eq!(a % 128, 0, "stripe {i} starts on a line");
+            assert_eq!(b - a, 128, "stripe {} follows on the next line", i + 1);
+        }
+        // Identical descriptor indices still use the same stripe.
+        for index in [0u32, 1, 2047, 16383, 65535, u32::MAX] {
+            let stripe = Made::stripe(index);
+            let held = large.lock(index);
+            assert!(matches!(large.locks.at(stripe).try_lock(), Err(std::sync::TryLockError::WouldBlock)));
+            drop(held);
+        }
+    }
+
+    /// The padded and the compact stripes serialize the makers of one slot
+    /// the same: 4 threads, 1,000 increments each, no lost update.
+    #[test]
+    fn made_lock_padding_serializes_concurrent_updates() {
+        for padded in [false, true] {
+            let mut made = Made::new(1);
+            made.locks = MadeLocks::new(padded);
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    let made = &made;
+                    scope.spawn(move || {
+                        for _ in 0..1000 {
+                            let _held = made.lock(0);
+                            made.set(0, made.get(0).unwrap() + 1);
+                        }
+                    });
+                }
+            });
+            assert_eq!(made.get(0), Some(4000), "padded: {padded}");
+        }
+    }
 
     fn rr(size: u64, offset: u64, len: u64) -> (Option<(u64, u32)>, Option<Cut>) {
         let (range, cut) = raw_range(size, offset, len);
@@ -11408,6 +11615,57 @@ void main() {
         assert_eq!(dynamic_slots_for(4, 0, Some(393_216)), (393_216, false));
     }
 
+    /// `LVINUX_DYNAMIC_SLOTS=262144` (the floor the override honours)
+    /// raises the title cap from 606,783 to 737,855; both numbers are
+    /// `null - extra` with `null = 999_999` (python3-checked, not prose).
+    #[test]
+    fn lowering_dynamic_slots_raises_the_title_cap() {
+        let nvidia_null = PORTABLE_VIEWS - 1;
+        let (default, clamped) = dynamic_slots_for(1_245_184, nvidia_null, None);
+        assert_eq!((default, clamped), (PORTABLE_DYNAMIC_DEFAULT, false));
+        assert_eq!(nvidia_null - default, 606_783);
+        let (lowered, clamped) = dynamic_slots_for(1_245_184, nvidia_null, Some(DYNAMIC));
+        assert_eq!((lowered, clamped), (DYNAMIC, false));
+        assert_eq!(nvidia_null - lowered, 737_855);
+        assert_eq!(DYNAMIC, 262_144);
+    }
+
+    /// A request for a title slot past the cap reads the heap's null slot;
+    /// a dynamic slot a table holds now stays the table's, and a heap with
+    /// no null slot (a sampler heap) is not redirected.
+    #[test]
+    fn a_title_slot_past_the_cap_reads_the_null_slot() {
+        let null = PORTABLE_VIEWS - 1;
+        let count = null - DYNAMIC; // 737,855 with LVINUX_DYNAMIC_SLOTS=262144
+        let dynamic = DYNAMIC;
+        assert_eq!(count, 737_855);
+        let free = |_: u32| false;
+        assert_eq!(view_slot_for_request(0, count, dynamic, null, free), 0);
+        assert_eq!(view_slot_for_request(count - 1, count, dynamic, null, free), count - 1);
+        // The cap itself, the dynamic band, and the null slot all read null.
+        assert_eq!(view_slot_for_request(count, count, dynamic, null, free), null);
+        assert_eq!(view_slot_for_request(null - 1, count, dynamic, null, free), null);
+        assert_eq!(view_slot_for_request(null, count, dynamic, null, free), null);
+        assert_eq!(view_slot_for_request(u32::MAX, count, dynamic, null, free), null);
+        // A dynamic slot a table holds now is that table's own.
+        assert_eq!(view_slot_for_request(count + 7, count, dynamic, null, |at| at == 7), count + 7);
+        // No null slot: the request stands (a sampler heap).
+        assert_eq!(view_slot_for_request(10, 5, 0, 0, free), 10);
+    }
+
+    /// Both slot paths compute the handle the same way: the heap's GPU base
+    /// plus the slot's index times its stride. This is the address the
+    /// lock-free [`HostHeap::dynamic_handle`] (a slot the list holds) and
+    /// [`HostHeap::gpu_handle`] (a title slot, after its allocator question)
+    /// both answer; the GPU-gated test above checks the two agree on a live
+    /// heap. Sabotage: add one to the slot in `handle_at`, and this goes red.
+    #[test]
+    fn a_slots_handle_is_its_index_times_its_stride() {
+        assert_eq!(handle_at(0x1000, 32, 0).ptr, 0x1000);
+        assert_eq!(handle_at(0x1000, 32, 1).ptr, 0x1020);
+        assert_eq!(handle_at(0x1000, 32, 737_855).ptr, 0x1000 + 737_855 * 32);
+    }
+
     /// End-to-end `HostHeap` creation regression test under the NVIDIA
     /// `PORTABLE_VIEWS` cap (`null == 999_999`).
     #[test]
@@ -11436,10 +11694,38 @@ void main() {
         assert_eq!(capped.dynamic, PORTABLE_DYNAMIC_CAP);
         assert_eq!(capped.count, nvidia_null - PORTABLE_DYNAMIC_CAP);
         assert_eq!(capped.dynamic(PORTABLE_DYNAMIC_CAP), Some(capped.count));
+
+        // `LVINUX_DYNAMIC_SLOTS=262144`: the cap rises to 737,855, and a
+        // request past it reads the null slot unless a table holds the slot.
+        let lowered = HostHeap::new_with(false, 1_000_000, Some(nvidia_null), Some(DYNAMIC))
+            .expect("PORTABLE_VIEWS heap with 262,144 dynamic slots");
+        assert_eq!(lowered.dynamic, DYNAMIC);
+        assert_eq!(lowered.count, 737_855);
+        assert_eq!(lowered.null_slot, nvidia_null);
+        let null_handle = lowered.gpu_handle(nvidia_null).ptr;
+        assert_eq!(lowered.gpu_handle(737_855).ptr, null_handle);
+        let dynamic = lowered.dynamic(1).expect("a dynamic slot");
+        assert_eq!(dynamic, 737_855);
+        assert_eq!(
+            lowered.gpu_handle(dynamic).ptr,
+            lowered.gpu + u64::from(dynamic) * u64::from(lowered.step)
+        );
+        // The bind path's lock-free handle is the same one while the list
+        // holds the slot. Sabotage: add one to the index in `dynamic_handle`,
+        // and this assertion goes red.
+        assert_eq!(
+            lowered.dynamic_handle(dynamic).ptr,
+            lowered.gpu_handle(dynamic).ptr,
+            "a held dynamic slot needs no allocator question"
+        );
+        lowered.release(lowered.id(), dynamic, 1, false);
+        // Given back, the slot is no table's: a title request there reads null.
+        assert_eq!(lowered.gpu_handle(dynamic).ptr, null_handle);
     }
 
     /// Subprocess regression test running real `HostHeap::new(false, 1_000_000)`
-    /// with `LVINUX_DYNAMIC_SLOTS=393216` in the environment.
+    /// with `LVINUX_DYNAMIC_SLOTS=393216` and `=262144` in the environment:
+    /// the switch must reach the heap unchanged.
     #[test]
     fn host_heap_new_honors_env_dynamic_slots_on_host_device() {
         const CHILD: &str = "LVINUX_TEST_DYNAMIC_SLOTS_CHILD";
@@ -11451,29 +11737,31 @@ void main() {
             }
             return;
         }
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "host_heap_new_honors_env_dynamic_slots_on_host_device",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(CHILD, "1")
-            .env("LVINUX_DYNAMIC_SLOTS", "393216")
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        let stdout = String::from_utf8(output.stdout).unwrap();
-        if stdout.contains("heap-none") {
-            return;
+        for asked in ["393216", "262144"] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "host_heap_new_honors_env_dynamic_slots_on_host_device",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, "1")
+                .env("LVINUX_DYNAMIC_SLOTS", asked)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            if stdout.contains("heap-none") {
+                return;
+            }
+            let stats = stdout
+                .split_once("heap-dynamic=")
+                .map(|(_, rest)| rest.lines().next().unwrap_or(rest))
+                .unwrap_or_else(|| panic!("child output missing heap stats: {stdout}"));
+            assert!(
+                stats.starts_with(&format!("{asked} ")),
+                "HostHeap::new ignored LVINUX_DYNAMIC_SLOTS={asked}: heap-dynamic={stats}"
+            );
         }
-        let stats = stdout
-            .split_once("heap-dynamic=")
-            .map(|(_, rest)| rest.lines().next().unwrap_or(rest))
-            .unwrap_or_else(|| panic!("child output missing heap stats: {stdout}"));
-        assert!(
-            stats.starts_with("393216 "),
-            "HostHeap::new ignored LVINUX_DYNAMIC_SLOTS=393216: heap-dynamic={stats}"
-        );
     }
 
     /// D3D12 hardware + WARP OOB raw-view clamp test exercising `raw_view_range`

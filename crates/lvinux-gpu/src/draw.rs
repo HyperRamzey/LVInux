@@ -2049,6 +2049,25 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     found
 }
 
+/// Where the pass over textures picked by index records its uploads: into
+/// a list of the title's, or into lists of the thread that runs it ahead
+/// (`crate::host::aside::heap_worker`, mandy/xbygone's `Into`).
+enum Into<'a> {
+    List(&'a HostList),
+    Ahead(&'a mut crate::host::aside::heap_worker::Batch),
+}
+
+impl Into<'_> {
+    /// The open list to record into; `None`: the host has none to give
+    /// (only when a list could not be made).
+    fn list(&mut self) -> Option<&HostList> {
+        match self {
+            Into::List(list) => Some(*list),
+            Into::Ahead(batch) => batch.list(),
+        }
+    }
+}
+
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
         for (heap, id, first, n) in self.dynamic.drain(..) {
@@ -3357,7 +3376,10 @@ impl State {
                 .insert(key, (index, shadow.map(|(_, s)| s)));
             index
         };
-        let handle = host.gpu_handle(index);
+        // The list took this dynamic slot above and holds it until it is
+        // reset: its handle needs no allocator question (`gpu_handle` would
+        // lock and always answer this address).
+        let handle = host.dynamic_handle(index);
         // SAFETY: an open list; the slot is in the bound view heap.
         unsafe {
             if compute {
@@ -3443,7 +3465,8 @@ impl State {
                 .insert(key, (index, shadow.map(|(_, s)| s)));
             index
         };
-        let handle = host.gpu_handle(index);
+        // As in `root_uav_table`: the list took the slot and holds it.
+        let handle = host.dynamic_handle(index);
         // SAFETY: an open list; the slot is in the bound view heap.
         unsafe {
             if compute {
@@ -3570,7 +3593,11 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let refreshed = std::time::Instant::now();
         stage.next("the heap pass: textures");
-        let _ = self.heap_textures(list, heap, host, None);
+        // On the worker's thread when it is on (`LVINUX_HEAP_WORKER`); here
+        // and now otherwise, or when it cannot be woken.
+        if !crate::host::aside::heap_worker::kick(heap) {
+            let _ = self.heap_textures(list, heap, host, None);
+        }
         stage.end();
         #[cfg(feature = "diagnostics")]
         HEAP_SPLIT[2].fetch_add(refreshed.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -3986,6 +4013,10 @@ impl State {
             return;
         };
         if is_bake {
+            // The worker makes way for the bake's uploads, which must be
+            // there for this very draw: they run here, on the recording
+            // thread ([`crate::host::aside::heap_worker::urgent`]).
+            let _pass = crate::host::aside::heap_worker::on().then(crate::host::aside::heap_worker::urgent);
             let began = std::time::Instant::now();
             let mut bake_slot = BAKE_UPLOAD.lock().unwrap_or_else(|e| e.into_inner());
             let gpu = crate::host::host();
@@ -4094,7 +4125,10 @@ impl State {
         };
         EARLY_TEXTURE_PASSES[0].fetch_add(1, Ordering::Relaxed);
         PASS_BUDGET.set(Some((budget.0, budget.1, false)));
-        let _ = self.heap_textures(list, heap, host, None);
+        // On the worker's thread when it is on (`LVINUX_HEAP_WORKER`).
+        if !crate::host::aside::heap_worker::kick(heap) {
+            let _ = self.heap_textures(list, heap, host, None);
+        }
         PASS_BUDGET.set(None);
     }
 
@@ -4192,12 +4226,41 @@ impl State {
         list: &HostList,
         heap: &crate::descriptor::Heap,
         host: &crate::descriptor::host::HostHeap,
+        sync: Option<&mut BakeSync>,
+    ) -> bool {
+        Self::heap_textures_into(Into::List(list), heap, host, sync)
+    }
+
+    /// [`State::heap_textures`] on the thread that uploads textures picked
+    /// by index (`crate::host::aside::heap_worker`): every upload and the
+    /// deferred steps that show it are recorded into `batch`'s lists, which
+    /// the next submission runs ahead of the title's own (`take_ready`). The
+    /// slot flips recorded there are keyed to that submission, so a list
+    /// recorded before the upload cannot read the new view.
+    pub(crate) fn heap_textures_ahead(
+        batch: &mut crate::host::aside::heap_worker::Batch,
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+    ) -> bool {
+        Self::heap_textures_into(Into::Ahead(batch), heap, host, None)
+    }
+
+    fn heap_textures_into(
+        mut into: Into<'_>,
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
         mut sync: Option<&mut BakeSync>,
     ) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ON.get_or_init(|| std::env::var_os("LVINUX_HEAP_TEXTURES").is_none_or(|v| v != "0")) {
             return true;
         }
+        // On the worker the pass is not a frame's: its budget is the slots
+        // due when it was kicked and the urgent pass that takes it from it
+        // (`make_way`), not the recording threads' per-frame bytes or time
+        // ([`pass_budget`]). It has no bake budget of its own either, and no
+        // slot is looked at for another thread's list.
+        let on_worker = matches!(into, Into::Ahead(_));
         /// Marks this thread as the pass's while it runs
         /// (`crate::descriptor::IN_TEXTURE_PASS`).
         struct InPass(bool);
@@ -4226,11 +4289,19 @@ impl State {
                 }
             }
         };
-        static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
-        static SPENT: AtomicU64 = AtomicU64::new(0);
+        // Per thread: a frame change on the worker (or on another recording
+        // thread) must not zero this thread's spend, and one thread's bytes
+        // must not throttle another's. The worker charges these counters too,
+        // so the pass's time stays in the stats, but its budget never reads
+        // them ([`pass_budget`]: unbounded until the queue or `make_way`
+        // stops it).
+        thread_local! {
+            static FRAME: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
+            static SPENT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        }
         let frame = crate::frame::current();
-        if FRAME.swap(frame, Ordering::Relaxed) != frame {
-            SPENT.store(0, Ordering::Relaxed);
+        if FRAME.with(|last| last.replace(frame)) != frame {
+            SPENT.with(|spent| spent.set(0));
         }
         // No more of them are made while the card has no room
         // (`resource::room`): by what is alive now, not by what was ever
@@ -4258,7 +4329,7 @@ impl State {
         let mut small_made = 0u32;
         let baking = crate::texture::BAKING.get();
         let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
-        let frame_pass = !required && !baking && sync.is_none();
+        let frame_pass = !required && !baking && sync.is_none() && !on_worker;
         static CATCHUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let catchup = *CATCHUP.get_or_init(|| std::env::var_os("LVINUX_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
         let pressured = crate::residency::pressured();
@@ -4382,12 +4453,10 @@ impl State {
         // A run made early (`State::early_textures`) has a budget of its
         // own: its bytes on top of what the frame has spent so far.
         // (Not `most`: that is the longest wait between looks, used below.)
-        let (span, bytes_at_most) = match PASS_BUDGET.get() {
-            Some((ms, bytes, _)) => {
-                (std::time::Duration::from_millis(ms), SPENT.load(Ordering::Relaxed).saturating_add(bytes))
-            }
-            None => (span, per_frame),
-        };
+        // The worker's run is unbounded here; an early or bake run has its
+        // own budget on top of what this thread has spent of the frame's.
+        let (span, bytes_at_most) =
+            pass_budget(on_worker, PASS_BUDGET.get(), SPENT.with(std::cell::Cell::get), span, per_frame);
         // Apply the shared frame ceiling after early-pass and catch-up budgets.
         // A bake samples its inputs immediately and cannot retry that draw.
         let bytes_at_most = if required || asked.is_some() {
@@ -4433,6 +4502,12 @@ impl State {
             std::collections::VecDeque::new();
         use crate::descriptor::host::Told;
         for pos in 0..due.len() {
+            // A recording thread waiting for the pass (a bake draw's) has it
+            // first: what is recorded here is handed over at the batch's end.
+            if on_worker && crate::host::aside::heap_worker::make_way() {
+                served = false;
+                break;
+            }
             let cached_claim = if claim_cache.front().is_some_and(|&(p, _)| p == pos) {
                 claim_cache.pop_front().map(|(_, c)| c)
             } else {
@@ -4441,7 +4516,7 @@ impl State {
             let (index, write) = due[pos];
             let knew = known[pos];
             let at_time = began.elapsed() > span;
-            if at_time || SPENT.load(Ordering::Relaxed) >= bytes_at_most {
+            if at_time || SPENT.with(std::cell::Cell::get) >= bytes_at_most {
                 HEAP_TEXTURE_PASSES[if at_time { 6 } else { 7 }].fetch_add(1, Ordering::Relaxed);
                 served = false;
                 break;
@@ -4767,7 +4842,10 @@ impl State {
                 && crate::descriptor::host::show_after()
                 && rest(1, || heap.handle(index).is_some_and(|handle| !host.texture_slot_made_from(index, handle)));
             let (view, upload_key) = timed(6, || {
-                if sync_bake {
+                if sync_bake || on_worker {
+                    // (On the worker no slot is made here: the view is only
+                    // read, and given to the slot by the flip recorded below
+                    // when the submission that runs the upload has finished.)
                     match heap.handle(index).and_then(|handle| host.prepare_texture_slot(index, handle)) {
                         Some((view, key)) => (Some(view), Some(key)),
                         None => (None, None),
@@ -4807,6 +4885,10 @@ impl State {
             };
             // A view over a texture the host copied into takes its levels
             // from it first (`crate::texture::seed_later`).
+            let Some(list) = into.list() else {
+                served = false;
+                break;
+            };
             crate::texture::seed_pending(list, resource);
             let Ok(texture) = timed(5, || crate::resource::host_resource_for_upload(resource)) else {
                 served = false;
@@ -4852,6 +4934,10 @@ impl State {
                     // Its bytes are in, or on the way there in a list before.
                     if late && texture.is_some_and(crate::pool::fresh) && !crate::texture::ahead::there(resource) {
                         if let (Some(handle), Some(key)) = (heap.handle(index), upload_key) {
+                            let Some(list) = into.list() else {
+                                served = false;
+                                break;
+                            };
                             shown(1, || host.texture_slot_show_after(list, index, handle, key));
                         }
                     } else {
@@ -4926,7 +5012,12 @@ impl State {
             if shows_other && let (Some(handle), Some(key)) = (heap.handle(index), upload_key) {
                 shown(2, || host.texture_slot_flip(list, index, handle, key));
             }
-            if late && let (Some(handle), Some(key)) = (heap.handle(index), upload_key) {
+            // A slot the worker uploaded shows it after the submission that
+            // runs the upload list, whatever `LVINUX_SHOW_AFTER` says: there
+            // is no list of the title's here to mirror into at once.
+            if (late || (on_worker && !shows_other && ahead.is_none()))
+                && let (Some(handle), Some(key)) = (heap.handle(index), upload_key)
+            {
                 shown(1, || host.texture_slot_show_after(list, index, handle, key));
             }
             #[cfg(feature = "diagnostics")]
@@ -4990,7 +5081,12 @@ impl State {
                 memory.map(|(at, len)| (at, len, crate::texture::fingerprint(at, len)))
             });
             rest(6, || crate::texture::unstage(resource));
-            SPENT.fetch_add(bytes, Ordering::Relaxed);
+            SPENT.with(|spent| spent.set(spent.get().saturating_add(bytes)));
+            // Every step of the slot is in the open upload list now: the
+            // worker hands it to the next submission once it holds enough.
+            if let Into::Ahead(batch) = &mut into {
+                batch.uploaded(index, bytes);
+            }
             since_asked += bytes;
             if first_upload || (room && since_asked >= 32 << 20) {
                 since_asked = 0;
@@ -8316,6 +8412,39 @@ fn direct_mesh_grid(groups: [u32; 3]) -> Option<([u32; 3], u32)> {
     (total <= D3D12_MS_DISPATCH_MAX_THREAD_GROUPS_PER_GRID).then_some((dims, total as u32))
 }
 
+/// The time and bytes a run of the pass over textures picked by index may
+/// spend: what an early or bake run has of its own ([`PASS_BUDGET`], on top
+/// of `spent`), the frame's per-frame budget, or — on the worker that
+/// records for the next submission — no cap at all.
+///
+/// The worker's run is bounded by the slots due when it was kicked and by
+/// [`crate::host::aside::heap_worker::make_way`], which hands the pass to a
+/// recording thread whose draw cannot wait (a bake). A recording thread's
+/// per-frame budget did not fit it: the worker is kicked once a frame from
+/// [`State::early_textures`] (`heap_worker::kick`) but does not own that
+/// frame — it closes each pass into a batch the next submission takes — and
+/// letting another thread's spend stop it left the queue undrained. It still
+/// charges `SPENT` (per thread) in [`State::heap_textures_into`], so the
+/// counters that say what a pass spent stay truthful. Memory pressure still
+/// caps it where it caps every pass
+/// ([`crate::residency::prefetch_limit`]): that is a limit on live staging,
+/// not the frame's budget.
+fn pass_budget(
+    on_worker: bool,
+    early: Option<(u64, u64, bool)>,
+    spent: u64,
+    span: std::time::Duration,
+    per_frame: u64,
+) -> (std::time::Duration, u64) {
+    if on_worker {
+        return (std::time::Duration::MAX, u64::MAX);
+    }
+    match early {
+        Some((ms, bytes, _)) => (std::time::Duration::from_millis(ms), spent.saturating_add(bytes)),
+        None => (span, per_frame),
+    }
+}
+
 /// Per-frame texture staging byte budget scaled from the adapter's local VRAM
 /// budget (`None` keeps the 192 MiB 12 GiB baseline).
 fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
@@ -8331,7 +8460,10 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{SLOT_RELEASE_CALLS, SharedTables, State, sky_miss_left_out_for, staging_budget_per_frame};
+    use super::{
+        SLOT_RELEASE_CALLS, SharedTables, State, pass_budget, sky_miss_left_out_for,
+        staging_budget_per_frame,
+    };
 
     /// A detached list gives its dynamic slots back in one release call, not
     /// one per range: the per-range locks cost several ms a frame (issue
@@ -8550,6 +8682,37 @@ mod tests {
         assert_eq!(staging_budget_per_frame(Some(20 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(24 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(32 * GIB)), 384 * MIB);
+    }
+
+    /// The pass on the heap worker gets no per-frame budget: it runs the due
+    /// snapshot and yields to an urgent pass (`make_way`) instead. A frame's
+    /// run gets the frame's budget, and an early or bake run its own on top
+    /// of what the frame spent. Sabotage: return `(span, per_frame)` for the
+    /// worker too, and the worker assertions below go red.
+    #[test]
+    fn the_heap_workers_pass_has_no_per_frame_budget() {
+        use std::time::Duration;
+        let frame_span = Duration::from_millis(250);
+        assert_eq!(
+            pass_budget(false, None, 0, frame_span, 64 << 20),
+            (frame_span, 64 << 20),
+            "a frame's run: the per-frame budget"
+        );
+        assert_eq!(
+            pass_budget(false, Some((12, 64 << 20, false)), 7 << 20, frame_span, 64 << 20),
+            (Duration::from_millis(12), 71 << 20),
+            "an early run: its own bytes on top of the frame's spend"
+        );
+        assert_eq!(
+            pass_budget(true, None, 7 << 20, frame_span, 64 << 20),
+            (Duration::MAX, u64::MAX),
+            "the worker: bounded by its due snapshot and the urgent pass alone"
+        );
+        assert_eq!(
+            pass_budget(true, Some((12, 64 << 20, false)), 7 << 20, frame_span, 64 << 20),
+            (Duration::MAX, u64::MAX),
+            "not even an early run's budget reaches the worker"
+        );
     }
 
     /// The bake's decoration records: the range at byte 0x78 of its

@@ -28,7 +28,7 @@ impl Lower<'_> {
     pub(super) fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
-        if host_rdna() & super::super::rdna::MAX_MIN != 0 {
+        if float_forms() & super::super::rdna::MAX_MIN != 0 {
             return r;
         }
         let nonzero = |m: &Module, v: V| m.float_k(v).is_some_and(|k| k.to_bits() & 0x7FFF_FFFF != 0);
@@ -54,7 +54,7 @@ impl Lower<'_> {
     pub(super) fn med3(&mut self, a: V, b: V, third: V) -> V {
         let c = self.cur;
         // Between two constants in order: the lower one for a NaN either way.
-        if host_rdna() & super::super::rdna::MED3 != 0 {
+        if float_forms() & super::super::rdna::MED3 != 0 {
             let k = [a, b, third].map(|x| self.s.m.float_k(x));
             let ordered = match k {
                 [None, Some(x), Some(y)] => Some((a, b, third, x, y)),

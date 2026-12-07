@@ -228,6 +228,11 @@ const ABOUT_SHADOW_LIFT: [&str; 3] = [
     "0% IS OFF, 100% IS THE MAXIMUM GRAY LIFT.",
     "APPLIES LIVE AND SAVES WITHOUT RESTARTING.",
 ];
+const ABOUT_EXPOSURE: [&str; 3] = [
+    "BRIGHTENS OR DARKENS THE SCENE, NOT THE INTERFACE.",
+    "0 IS OFF. EACH STEP IS A STOP OF EXPOSURE (EV).",
+    "LIVE ON THE DLSS ROUTE; SAVES WITHOUT RESTARTING.",
+];
 
 /// The first value of each is what the launcher starts with.
 #[rustfmt::skip]
@@ -269,6 +274,9 @@ const ITEMS: &[Item] = &[
     Item { var: "LVINUX_DLSS_PRESET", label: "DLSS MODEL", values: &[("", "DEFAULT"), ("auto", "AUTO (BY MODE)"), ("k", "K"), ("j", "J"), ("m", "M"), ("l", "L")], live: false },
     Item { var: "LVINUX_AMBIENT", label: "LIGHT ESTIMATE", values: &[("0.8", "0.8"), ("1", "1"), ("0.5", "0.5"), ("", "OFF")], live: false },
     Item { var: "LVINUX_SHADOW_LIFT", label: "GRAY SHADOW LIFT", values: &[("0", "0% (OFF)"), ("0.03", "10%"), ("0.06", "20%"), ("0.09", "30%"), ("0.12", "40%"), ("0.15", "50%"), ("0.18", "60%"), ("0.21", "70%"), ("0.24", "80%"), ("0.27", "90%"), ("0.3", "100% (MAX)")], live: true },
+    // Live EV over the upscaled scene, not the interface (compose.rs, fidelity plan F3).
+    // The pass reads the switch at each frame; the DLSS route only.
+    Item { var: "LVINUX_EXPOSURE", label: "EXPOSURE (EV)", values: &[("-2.0", "-2.0"), ("-1.5", "-1.5"), ("-1.0", "-1.0"), ("-0.75", "-0.75"), ("-0.5", "-0.5"), ("-0.25", "-0.25"), ("0", "0 (OFF)"), ("0.25", "+0.25"), ("0.5", "+0.5"), ("0.75", "+0.75"), ("1.0", "+1.0"), ("1.5", "+1.5"), ("2.0", "+2.0")], live: true },
     Item { var: "LVINUX_PROBE_NEUTRAL", label: "NEUTRAL PROBE LIGHT", values: &[("0.3", "ON"), ("0", "OFF")], live: false },
     Item { var: "LVINUX_AMBIENT_SPECULAR", label: "REFLECTION ESTIMATE", values: ON_UNSET, live: false },
     Item { var: "LVINUX_AMBIENT_AIR", label: "FOG CAP", values: &[("1", "1"), ("1.5", "1.5"), ("2", "2"), ("", "NONE")], live: false },
@@ -525,6 +533,7 @@ fn about_item(var: &str) -> [&'static str; 3] {
         MFG => ABOUT_MFG,
         FORCE_MFG => ABOUT_FORCE_MFG,
         "LVINUX_SHADOW_LIFT" => ABOUT_SHADOW_LIFT,
+        "LVINUX_EXPOSURE" => ABOUT_EXPOSURE,
         _ => [""; 3],
     }
 }

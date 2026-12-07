@@ -964,6 +964,7 @@ fn sweep_pass(reclaimed_request: bool) {
     let pressured = crate::residency::pressured();
     if pressured {
         slice("the pressure trims");
+        let commit_before = crate::residency::available_commit_now();
         if idle_reclaim() {
             crate::list::trim_idle(now_ms());
         }
@@ -972,6 +973,7 @@ fn sweep_pass(reclaimed_request: bool) {
         crate::texback::sweep_read_backs();
         send::trim();
         crate::texture::trim_spare_linear();
+        crate::residency::note_reclaim(commit_before);
     }
     crate::shadow::trim_snapshot_pool(pressured);
     slice("the UAV spares");
@@ -2146,6 +2148,15 @@ fn create() -> anyhow::Result<Host> {
             );
             lvinux_shader::emit::set_host_max_wave(wave);
             lvinux_shader::emit::set_host_rdna(rdna);
+            // NVIDIA: the console's float forms `LVINUX_HOST_FLOAT` asks for (off unless set).
+            let nvidia = crate::indirect::nvidia(&device);
+            lvinux_shader::emit::set_host_nvidia(nvidia);
+            if nvidia && lvinux_shader::emit::host_float() != 0 {
+                tracing::info!(
+                    bits = lvinux_shader::emit::host_float(),
+                    "the console's float forms written as the card's own (LVINUX_HOST_FLOAT)"
+                );
+            }
         }
         // Every translated shader is SM 6.6: below it each pipeline is refused (E_INVALIDARG),
         // and the title falls over within seconds (Windows 10's own D3D12, 2026-11-27).
@@ -5913,6 +5924,11 @@ struct Sent {
     texture_back_ranges: Vec<(usize, usize)>,
     /// Its bottom-of-pipe writes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
+    /// The heap worker's upload lists this submission ran first
+    /// ([`aside::heap_worker::take_ready`]), now owned by it: they stay
+    /// alive until it lands, then [`crate::list::recycle_hosts`] resets and
+    /// keeps them.
+    ahead: Vec<HostList>,
     /// Published ([`split_send`]): what the thread that sends it does.
     handoff: Option<Box<Handoff>>,
 }
@@ -6433,6 +6449,10 @@ struct Flight {
     /// The list of ours that ran ahead of them ([`card_steps`]).
     own: Option<card_steps::Taken>,
     texture_back_ranges: Vec<(usize, usize)>,
+    /// The heap worker's upload lists the submission ran first
+    /// ([`aside::heap_worker::take_ready`]): kept alive until this flight
+    /// lands, then given back ([`give_back_landed`]).
+    ahead: Vec<HostList>,
 }
 
 /// One thing in the line of what waits for the card, in order.
@@ -6466,10 +6486,11 @@ struct Line {
     /// Something was settled away from a queue's own calls: the helper
     /// thread looks at what queues hold.
     poke: bool,
-    /// Host lists of settled flights, reset and given back outside the
+    /// Host lists of settled flights — the title's, and the heap worker's
+    /// upload lists they ran first — reset and given back outside the
     /// submission lock ([`land`]: a settle may run under a caller's own
     /// locks).
-    landed: Vec<(Vec<crate::list::Detached>, Vec<usize>)>,
+    landed: Vec<(Vec<crate::list::Detached>, Vec<usize>, Vec<HostList>)>,
     /// With [`relay`]: the bottom-of-pipe writes of the flights being
     /// landed (taken out of `line`, not done yet), for [`late_met`].
     in_hand: Vec<(usize, crate::queue::Written, usize)>,
@@ -7051,6 +7072,267 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
     blocked_by(&joined, next, false).is_none()
 }
 
+/// Since the last frame line: calls to the queue of published submissions;
+/// places where a joined part begins inside one; of those, the ones sent in
+/// the same call as the part before, behind a barrier
+/// ([`parts_in_one_call`]).
+static PART_CALLS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+const CALLS_MADE: usize = 0;
+const CALLS_CUTS: usize = 1;
+const CALLS_BEHIND: usize = 2;
+
+/// Whether joined parts of a published submission go to the queue in one
+/// call (`LVINUX_PARTS_ONE_CALL=1`; off by default; needs enhanced
+/// barriers), a list of ours that waits for everything before it standing
+/// between each two of them, instead of one call per part
+/// ([`Host::send_published`]).
+///
+/// Why: every call to the queue is a submission of its own to the kernel,
+/// and the card stands between two of them. Three RGP frames of the
+/// reference title (the cinematic camera, 4K, 24 fps): about 45 such
+/// submissions a frame for 17 flights (the rest are joined parts), the
+/// graphics queue idle 2.1-7.8 ms a frame, all of it at the boundaries
+/// between them; one call per flight makes about 19 boundaries a frame of
+/// the 45. What a call boundary gave between the parts the barrier gives
+/// too: what was sent before is done, and its writes seen, before what
+/// follows starts. (From VIctory-xmem 8c4e663, `host.rs:3148-3170`,
+/// `VICTORY_PARTS_ONE_CALL`; GPL-3.0.)
+fn parts_in_one_call(host: &Host) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = crate::asked_for!("LVINUX_PARTS_ONE_CALL");
+        let on = asked && place::enhanced_barriers(host);
+        if asked {
+            tracing::info!(
+                on,
+                "joined parts of a submission go to the queue in one call, a global barrier between them \
+                 (LVINUX_PARTS_ONE_CALL; needs enhanced barriers)"
+            );
+        }
+        on
+    })
+}
+
+/// Where, in `len` lists cut into parts at `cuts` (the first list of each
+/// part after the first, in order), a wait for everything before goes when
+/// the parts go in one call: once at each cut with lists on both sides.
+fn barriers_at(len: usize, cuts: &[usize]) -> Vec<usize> {
+    let mut at: Vec<usize> = cuts.iter().copied().filter(|&c| c > 0 && c < len).collect();
+    at.sort_unstable();
+    at.dedup();
+    at
+}
+
+/// `lists` with what `barrier` makes in front of each place of `at` (in
+/// order, each less than the number of lists).
+fn with_barriers<T>(lists: Vec<T>, at: &[usize], mut barrier: impl FnMut() -> T) -> Vec<T> {
+    let mut out = Vec::with_capacity(lists.len() + at.len());
+    let mut next = at.iter().peekable();
+    for (i, list) in lists.into_iter().enumerate() {
+        while next.next_if(|&&c| c == i).is_some() {
+            out.push(barrier());
+        }
+        out.push(list);
+    }
+    out
+}
+
+/// The queue calls of a submission of `len` lists cut at `cuts`: one call
+/// of all of them when `one` (the lists already carry the barriers between
+/// the parts, [`with_barriers`]), else one call per part, from each cut to
+/// the next and to the end ([`Host::send_published`]).
+fn queue_calls(len: usize, cuts: &[usize], one: bool) -> Vec<(usize, usize)> {
+    if one {
+        return vec![(0, len)];
+    }
+    let mut out = Vec::with_capacity(cuts.len() + 1);
+    let mut from = 0;
+    for to in cuts.iter().copied().chain([len]) {
+        out.push((from, to));
+        from = to;
+    }
+    out
+}
+
+/// The most barrier lists kept for reuse ([`Host::parts_in_one`]).
+const BARRIERS_KEPT: usize = 64;
+
+/// Barrier lists ([`Host::parts_in_one`]) and the fence value behind the
+/// submission they were last sent with: one is taken for reuse only once
+/// the card has passed it.
+static BARRIERS: Mutex<Vec<(Prelude, u64)>> = Mutex::new(Vec::new());
+
+/// A barrier list free to record into: one whose submission the card has
+/// passed, or a new one. `None` if too many are in the air.
+fn take_barrier(host: &Host, completed: u64) -> Option<Prelude> {
+    let mut kept = BARRIERS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = kept.iter().position(|&(_, sent)| sent <= completed) {
+        return Some(kept.swap_remove(i).0);
+    }
+    if kept.len() >= BARRIERS_KEPT {
+        return None;
+    }
+    drop(kept);
+    host.make_prelude()
+}
+
+/// Keeps the barrier lists of a submission signalled with `fence` for reuse
+/// once the card passes it; what does not fit is dropped (its submission has
+/// run by then).
+fn barriers_sent(sent: Vec<Prelude>, fence: u64) {
+    if sent.is_empty() {
+        return;
+    }
+    let mut kept = BARRIERS.lock().unwrap_or_else(|e| e.into_inner());
+    for prelude in sent {
+        if kept.len() < BARRIERS_KEPT {
+            kept.push((prelude, fence));
+        } else {
+            drop(prelude);
+            PRELUDES_ALIVE.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Records a wait for everything before into `list`, all caches written
+/// out: what a barrier list between joined parts holds
+/// ([`parts_in_one_call`] needs enhanced barriers). `false` if the list
+/// cannot take the global barrier.
+///
+/// # Safety
+/// An open list.
+unsafe fn record_wait_for_all(list: &ID3D12GraphicsCommandList) -> bool {
+    let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() else {
+        return false;
+    };
+    let all = [D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_ALL,
+        SyncAfter: D3D12_BARRIER_SYNC_ALL,
+        AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+        AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+    }];
+    crate::barstat::enhanced(1, 0, 0);
+    // SAFETY: the caller's open list.
+    unsafe {
+        list7.Barrier(&[D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: all.as_ptr() },
+        }]);
+    }
+    true
+}
+
+#[cfg(test)]
+mod parts_one_call_tests {
+    use super::*;
+
+    /// A barrier between every two parts with lists on both sides, never in
+    /// front of the first list or behind the last, once where parts with no
+    /// lists of their own leave several cuts at one place.
+    #[test]
+    fn barriers_go_between_parts_only() {
+        assert_eq!(barriers_at(10, &[3, 7]), [3, 7]);
+        assert_eq!(barriers_at(10, &[0, 3, 3, 10]), [3]);
+        assert_eq!(barriers_at(10, &[]), [] as [usize; 0]);
+        assert_eq!(barriers_at(0, &[0]), [] as [usize; 0]);
+        assert_eq!(barriers_at(4, &[2, 1]), [1, 2]);
+    }
+
+    /// The lists keep their order, a barrier in front of each cut; the lists
+    /// as they were when there is none.
+    #[test]
+    fn barriers_stand_in_front_of_each_part() {
+        let lists: Vec<String> = (0..6).map(|i| i.to_string()).collect();
+        let mut made = 0;
+        let out = with_barriers(lists.clone(), &barriers_at(6, &[2, 5, 5]), || {
+            made += 1;
+            format!("b{made}")
+        });
+        assert_eq!(out, ["0", "1", "b1", "2", "3", "4", "b2", "5"]);
+        assert_eq!(with_barriers(lists.clone(), &[], || unreachable!()), lists);
+        // As the calls would have been: the same lists, in the same order.
+        let calls: Vec<String> = out.into_iter().filter(|l| !l.starts_with('b')).collect();
+        assert_eq!(calls, lists);
+    }
+
+    /// 45 lists cut at 18 places: 19 queue calls per part, 1 in one call —
+    /// the reference's ~45 submissions a frame made ~19 boundaries
+    /// ([`parts_in_one_call`]). Sabotage: make `queue_calls` ignore `one`
+    /// (always the per-part plan) and the second assertion comes out 19.
+    #[test]
+    fn one_call_cuts_the_queue_calls_from_19_to_1() {
+        let len = 45;
+        let cuts: Vec<usize> = (0..18).map(|i| i + 2).collect();
+        assert_eq!(queue_calls(len, &cuts, false).len(), 19, "one call per part");
+        assert_eq!(queue_calls(len, &cuts, true), [(0, len)], "one call for all of them");
+        assert_eq!(queue_calls(len, &[], false), [(0, len)], "no part: one call");
+    }
+
+    /// On the host device: three parts in one call, each copying what the
+    /// one before it wrote, with the barrier lists of [`Host::parts_in_one`]
+    /// between them; what comes out at the end is what went in. Skipped on a
+    /// bare runner, where there is no D3D12 device or no enhanced barriers.
+    #[cfg(windows)]
+    #[test]
+    fn parts_in_one_call_run_in_order_on_the_card() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+        let Some(host) = crate::host::host() else {
+            eprintln!("no host D3D12 device: the one-call copy test is skipped");
+            return;
+        };
+        if !place::enhanced_barriers(host) {
+            eprintln!("no enhanced barriers: the one-call copy test is skipped");
+            return;
+        }
+        const BYTES: usize = 1 << 20;
+        let made: Option<Vec<_>> = (0..4).map(|_| host.shared_buffer(BYTES as u64)).collect();
+        let Some(buffers) = made else {
+            return;
+        };
+        let pattern: Vec<u8> = (0..BYTES).map(|i| (i * 7 + i / 4096) as u8).collect();
+        // SAFETY: mapped host buffers of BYTES each.
+        unsafe {
+            std::ptr::copy_nonoverlapping(pattern.as_ptr(), buffers[0].1, BYTES);
+            for (_, at) in &buffers[1..] {
+                std::ptr::write_bytes(*at, 0, BYTES);
+            }
+        }
+        let made: windows::core::Result<Vec<_>> = (0..3).map(|_| host.new_list()).collect();
+        let Ok(parts) = made else {
+            return;
+        };
+        for (i, part) in parts.iter().enumerate() {
+            // SAFETY: open lists; buffers of BYTES each, common.
+            unsafe { part.list.CopyBufferRegion(&buffers[i + 1].0, 0, &buffers[i].0, 0, BYTES as u64) };
+            part.close();
+        }
+        let lists: Vec<Option<ID3D12CommandList>> = parts.iter().map(|p| p.list.cast().ok()).collect();
+        let mut pooled = Vec::new();
+        let at = barriers_at(lists.len(), &[1, 2]);
+        let Ok(one) = host.parts_in_one(lists, &at, &mut pooled) else {
+            panic!("no barrier lists were made");
+        };
+        assert_eq!((one.len(), pooled.len()), (5, 2));
+        // SAFETY: closed lists; a fence and an event of our own.
+        unsafe {
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let event = CreateEventW(None, false, false, None).unwrap();
+            host.queue.ExecuteCommandLists(&one);
+            host.queue.Signal(&fence, 1).unwrap();
+            fence.SetEventOnCompletion(1, event).unwrap();
+            WaitForSingleObject(event, INFINITE);
+            let _ = windows::Win32::Foundation::CloseHandle(event);
+            assert!(host.device.GetDeviceRemovedReason().is_ok());
+            let out = std::slice::from_raw_parts(buffers[3].1, BYTES);
+            assert!(out == &pattern[..], "the last part saw what the first wrote");
+            barriers_sent(pooled, 0);
+        }
+        parts.iter().for_each(|p| p.reset());
+    }
+}
+
 /// Whether a bottom-of-pipe write of `list` meets `wait`.
 pub(crate) fn will_meet(list: &HostList, wait: &crate::list::ValueWait) -> bool {
     let (address, bytes) = wait.place();
@@ -7103,6 +7385,28 @@ fn free_cut(runs: &[&HostList]) -> Option<usize> {
     FREE_FIRST[1].fetch_add(cut as u64, Ordering::Relaxed);
     FREE_FIRST[2].fetch_add(runs.len() as u64, Ordering::Relaxed);
     Some(cut)
+}
+
+/// `runs` with `ahead` in front (the heap worker's ready upload lists,
+/// oldest first), and `parts` — the places among `runs` at which another
+/// part of the submission begins — moved with them; `None` when `ahead` is
+/// empty, and then the submission's lists are the ones it was given, as on
+/// every run without `LVINUX_HEAP_WORKER`. The uploads in `ahead` run first
+/// in the submission, so a texture state is settled by submission order as
+/// between any two lists ([`crate::host::aside::heap_worker`]).
+///
+/// Generic over the list so the order is checked without a device
+/// (`worker_lists_run_first_and_the_parts_move_with_them` below); in
+/// `Host::submit` it is `HostList`.
+fn runs_with_ahead<'a, T>(ahead: &'a [T], runs: &[&'a T], parts: &[usize]) -> Option<(Vec<&'a T>, Vec<usize>)> {
+    if ahead.is_empty() {
+        return None;
+    }
+    let mut with = Vec::with_capacity(ahead.len() + runs.len());
+    with.extend(ahead.iter());
+    with.extend(runs.iter().copied());
+    let parts = parts.iter().map(|&n| n + ahead.len()).collect();
+    Some((with, parts))
 }
 
 /// Whether a submission's snapshots ([`crate::shadow::take_snapshots`]) are
@@ -7335,8 +7639,83 @@ fn land() {
         let n = line.landed.len().saturating_sub(bury_lag() as usize);
         line.landed.drain(..n).collect()
     };
-    for (lists, order) in landed {
+    give_back_landed(landed);
+}
+
+/// What landed flights give back, once each: the title's host lists to the
+/// pool ([`crate::list::recycle`]) and the heap worker's upload lists they
+/// ran first ([`crate::list::recycle_hosts`]).
+fn give_back_landed(landed: Vec<(Vec<crate::list::Detached>, Vec<usize>, Vec<HostList>)>) {
+    for (lists, order, ahead) in landed {
         crate::list::recycle(lists, &order);
+        crate::list::recycle_hosts(ahead);
+    }
+}
+
+#[cfg(test)]
+mod submission_ahead_tests {
+    use super::*;
+
+    /// The worker's ready upload lists are put in front of the submission's
+    /// own, and the places its parts begin ([`joins`]) move with them; with
+    /// none, `runs_with_ahead` says so and the submission's lists are the
+    /// ones it was given — the path every submission without
+    /// `LVINUX_HEAP_WORKER` takes.
+    ///
+    /// Sabotage: append the worker's lists behind the title's
+    /// (`with.extend(runs.iter().copied()); with.extend(ahead.iter())`), and
+    /// the order below comes out `[4, 5, 6, 1, 2]`.
+    #[test]
+    fn worker_lists_run_first_and_the_parts_move_with_them() {
+        let ahead = [1u32, 2];
+        let (a, b, c) = (4u32, 5u32, 6u32);
+        let runs = [&a, &b, &c];
+        let (lists, parts) = runs_with_ahead(&ahead, &runs, &[1, 3]).expect("lists to run ahead");
+        let order: Vec<u32> = lists.into_iter().copied().collect();
+        assert_eq!(order, [1, 2, 4, 5, 6], "the worker's upload lists run before the title's");
+        assert_eq!(parts, [3, 5], "a part beginning at run 1 or 3 still begins there");
+        assert!(
+            runs_with_ahead(&[], &runs, &[1, 3]).is_none(),
+            "no worker lists: the submission keeps the runs it was given"
+        );
+    }
+
+    /// A landed flight gives its worker lists back exactly once. Unit tests
+    /// run without a D3D12 device, so the lists are empty and what is
+    /// counted is the give-back call the landing makes — its reset of a real
+    /// list is `a_recycled_worker_list_goes_back_to_the_pool` below, where
+    /// there is a device. Sabotage: drop the `recycle_hosts` call from
+    /// `give_back_landed` and the count is 0; call it twice and it is 4.
+    #[test]
+    fn a_landed_flight_gives_the_workers_lists_back_once() {
+        let before = crate::list::RECYCLE_HOSTS_CALLS.load(Ordering::Relaxed);
+        give_back_landed(vec![
+            (Vec::new(), Vec::new(), Vec::new()),
+            (Vec::new(), Vec::new(), Vec::new()),
+        ]);
+        let calls = crate::list::RECYCLE_HOSTS_CALLS.load(Ordering::Relaxed) - before;
+        assert_eq!(calls, 2, "one give-back per landed flight");
+    }
+
+    /// Given back, the worker's upload lists are reset and kept for reuse
+    /// like a title's host list: two real closed lists come back to the
+    /// pool. Skipped on a bare runner, where there is no D3D12 device.
+    #[test]
+    fn a_recycled_worker_list_goes_back_to_the_pool() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("no host D3D12 device: the recycled-list test is skipped");
+            return;
+        };
+        let (Ok(a), Ok(b)) = (host.new_list(), host.new_list()) else {
+            eprintln!("no host list: the recycled-list test is skipped");
+            return;
+        };
+        a.close();
+        b.close();
+        let before = crate::list::idle();
+        crate::list::recycle_hosts(vec![a, b]);
+        let after = crate::list::idle();
+        assert_eq!(after.0, before.0 + 2, "both lists are kept for the next recording");
     }
 }
 
@@ -10103,7 +10482,7 @@ impl Host {
                         detached.release_scratch();
                         detached.host().recycle_read_backs();
                     }
-                    landed.push((flight.lists, flight.order));
+                    landed.push((flight.lists, flight.order, flight.ahead));
                     crate::land::spent(crate::land::stat::READ_BACKS, telling)
                 }
                 Late::Write(at, what, bytes) => {
@@ -10454,6 +10833,7 @@ impl Host {
                 written,
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
+                ahead: sent.ahead,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
             *flying >= late_most()
@@ -10515,6 +10895,7 @@ impl Host {
                 written,
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
+                ahead: sent.ahead,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
         }
@@ -10523,6 +10904,62 @@ impl Host {
         RELAY_MOVED.notify_one();
         drop(submitted);
         number
+    }
+
+    /// `lists` for one call to the queue, a closed list of ours that waits
+    /// for everything before it in front of each place of `at`
+    /// ([`parts_in_one_call`]); the lists of ours join `pooled`, given back
+    /// once the submission has run ([`barriers_sent`]). The lists as they
+    /// were if one could not be made.
+    fn parts_in_one(
+        &self,
+        lists: Vec<Option<ID3D12CommandList>>,
+        at: &[usize],
+        pooled: &mut Vec<Prelude>,
+    ) -> Result<Vec<Option<ID3D12CommandList>>, Vec<Option<ID3D12CommandList>>> {
+        // SAFETY: a plain query of our fence.
+        let completed = unsafe { self.fence.GetCompletedValue() };
+        let mut barriers = Vec::with_capacity(at.len());
+        for _ in at {
+            let Some((allocator, list)) = take_barrier(self, completed) else {
+                return Err(lists);
+            };
+            // SAFETY: a barrier list the card is done with (or a new one),
+            // and its allocator: nothing records into either.
+            let mut recorded = unsafe {
+                allocator.Reset().is_ok() && list.Reset(&allocator, None).is_ok() && record_wait_for_all(&list)
+            };
+            if recorded {
+                recorded = unsafe { list.Close().is_ok() };
+            } else {
+                // (An open list cannot be kept: close it, whatever it holds.)
+                unsafe {
+                    let _ = list.Close();
+                }
+            }
+            let cast = list.cast::<ID3D12CommandList>();
+            let prelude = (allocator, list);
+            match (recorded, cast) {
+                (true, Ok(cast)) => {
+                    barriers.push(cast);
+                    pooled.push(prelude);
+                }
+                _ => {
+                    // (Left in the pool, marked with a fence the card has
+                    // passed: it holds no commands, so it is free at once.)
+                    pooled.push(prelude);
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| {
+                        tracing::warn!(
+                            "a barrier between joined parts did not record: they go in calls of their own"
+                        )
+                    });
+                    return Err(lists);
+                }
+            }
+        }
+        let mut barriers = barriers.into_iter();
+        Ok(with_barriers(lists, at, || Some(barriers.next().expect("a barrier at each place"))))
     }
 
     /// [`sender`]: the rest of [`Host::submit`] for a published submission
@@ -10597,16 +11034,38 @@ impl Host {
             h.firsts.iter_mut().for_each(|first| *first += 1);
         }
         let cuts: Vec<usize> = h.parts.iter().filter_map(|&n| h.firsts.get(n).copied()).collect();
+        // `LVINUX_PARTS_ONE_CALL`: a wait for everything before at each place
+        // a part begins, and the whole submission in one call (or, if a
+        // barrier list cannot be made, one call per part as before).
+        let inside = barriers_at(h.lists.len(), &cuts);
+        PART_CALLS[CALLS_CUTS].fetch_add(inside.len() as u64, Ordering::Relaxed);
+        let mut pooled = Vec::new();
+        let lists = if !inside.is_empty() && parts_in_one_call(self) {
+            self.parts_in_one(h.lists, &inside, &mut pooled)
+        } else {
+            Err(h.lists)
+        };
         // SAFETY: closed lists; the fence is ours, and its value was given
         // under the submission lock, in the order of this thread's sends.
         let signalled = unsafe {
-            let mut from = 0;
-            for to in cuts.into_iter().chain([h.lists.len()]) {
-                self.queue.ExecuteCommandLists(&h.lists[from..to]);
-                from = to;
+            match &lists {
+                Ok(one) => {
+                    PART_CALLS[CALLS_BEHIND].fetch_add(inside.len() as u64, Ordering::Relaxed);
+                    for (from, to) in queue_calls(one.len(), &[], true) {
+                        PART_CALLS[CALLS_MADE].fetch_add(1, Ordering::Relaxed);
+                        self.queue.ExecuteCommandLists(&one[from..to]);
+                    }
+                }
+                Err(lists) => {
+                    for (from, to) in queue_calls(lists.len(), &cuts, false) {
+                        PART_CALLS[CALLS_MADE].fetch_add(1, Ordering::Relaxed);
+                        self.queue.ExecuteCommandLists(&lists[from..to]);
+                    }
+                }
             }
             self.queue.Signal(&self.fence, h.fence)
         };
+        barriers_sent(pooled, h.fence);
         awake::sent(&self.device);
         #[cfg(feature = "diagnostics")]
         crate::timeline::sent(sending, h.fence, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
@@ -10756,7 +11215,7 @@ impl Host {
                             detached.release_tables();
                             detached.release_scratch();
                         }
-                        landed.push((flight.lists, flight.order));
+                        landed.push((flight.lists, flight.order, flight.ahead));
                     }
                     Late::Write(at, what, bytes) => what.write(at as *mut u8, bytes),
                     Late::Signal(fence, value) => crate::fence::set(fence.as_this(), value),
@@ -10865,6 +11324,30 @@ impl Host {
         if !publish {
             wait_sent();
         }
+        // `LVINUX_HEAP_WORKER`: the upload lists the heap pass closed on its
+        // own thread (`aside::heap_worker`) run first in this submission,
+        // ahead of the title's lists — a texture state is settled by
+        // submission order, and the slot flips recorded in them are keyed to
+        // the submission that runs them. Taken here, under the submission
+        // lock, before the plans below (the settling, the steps on the card,
+        // the waits) are made from `runs`.
+        // Lock order: the submission lock, then the worker's `READY` lock.
+        // The worker takes no other lock while holding `READY`, and never
+        // takes the submission lock, so the two cannot wait on each other.
+        // Without the worker this takes no lock and returns at once, and
+        // `runs_with_ahead` says `None`: the submission's lists are the ones
+        // it was given, as before.
+        let worker_lists = aside::heap_worker::take_ready();
+        let taken_with: Vec<&HostList>;
+        let taken_parts: Vec<usize>;
+        let (runs, parts): (&[&HostList], &[usize]) = match runs_with_ahead(&worker_lists, runs, parts) {
+            Some((taken, shifted)) => {
+                taken_with = taken;
+                taken_parts = shifted;
+                (&taken_with[..], &taken_parts[..])
+            }
+            None => (runs, parts),
+        };
         next("submit: upscaling bookkeeping");
         // Upscalings these lists recorded, in submission order: the next
         // present tags the latest (frame generation).
@@ -11251,6 +11734,7 @@ impl Host {
                 own,
                 texture_back_ranges,
                 writes,
+                ahead: worker_lists,
                 handoff: Some(Box::new(handoff)),
             };
             batch.give_back();
@@ -11337,6 +11821,7 @@ impl Host {
                 own,
                 texture_back_ranges,
                 writes,
+                ahead: worker_lists,
                 handoff: None,
             };
             batch.give_back();
@@ -11490,6 +11975,11 @@ impl Host {
             crate::shadow::relay_fetched(*QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
         }
         batch.give_back();
+        // Every submission here was sent and waited for, so the heap
+        // worker's upload lists it ran first have finished: reset and kept
+        // for reuse (a submission sent ahead gives them back when it lands,
+        // `give_back_landed`).
+        crate::list::recycle_hosts(worker_lists);
         working(was_working);
         None
     }
@@ -14139,6 +14629,14 @@ fn submit_split_line(frames: f64) {
             sent[4],
             sent[15],
             sent[5],
+        );
+    }
+    let [calls, cuts, behind] = [0, 1, 2].map(|i| PART_CALLS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    if calls > 0.0 {
+        tracing::info!(
+            "published submissions' queue calls per frame (LVINUX_PARTS_ONE_CALL is {}): {calls:.1} calls, {cuts:.1} places \
+             where a joined part begins, {behind:.1} of them sent in the call of the part before, behind a global barrier",
+            if crate::asked_for!("LVINUX_PARTS_ONE_CALL") { "on" } else { "off" },
         );
     }
     let [first, again] = [0, 1].map(|i| HEAP_SYNC_FIRST[i].swap(0, Ordering::Relaxed) as f64 / frames);

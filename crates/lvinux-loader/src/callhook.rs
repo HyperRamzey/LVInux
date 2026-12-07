@@ -178,6 +178,37 @@ pub unsafe fn hook_entry(entry: usize, prologue: &[u8], before: Before) -> Resul
     unsafe { write_code(entry, &jump) }
 }
 
+/// Turns the function entry at `entry`, whose first `checked` bytes must
+/// hash (BLAKE3, lowercase hex) to `hash`, into a jump to a thunk that runs
+/// `before`, then the first `prologue` bytes, then the function from
+/// `entry + prologue`. The bytes are read from the image and replayed from
+/// memory, never kept in this crate. Refuses (and changes nothing) if the
+/// hash differs.
+///
+/// # Safety
+/// As [`hook_entry`]: `entry` is mapped title code that no thread runs yet,
+/// and no code jumps into the middle of the replaced bytes.
+pub unsafe fn hook_entry_hashed(entry: usize, prologue: usize, checked: usize, hash: &str, before: Before) -> Result<()> {
+    if prologue < 5 {
+        bail!("a prologue of {prologue} bytes has no room for a jump");
+    }
+    if checked < prologue {
+        bail!("the {checked}-byte signature is shorter than the {prologue}-byte prologue");
+    }
+    // SAFETY: the caller's mapped code.
+    let found = unsafe { std::slice::from_raw_parts(entry as *const u8, checked) }.to_vec();
+    let actual = blake3::hash(&found).to_hex();
+    if actual.as_str() != hash {
+        bail!("bytes at {entry:#x} hash to {actual}, not {hash}");
+    }
+    let thunk = place(entry, &before_thunk(before as usize, &found[..prologue], entry + prologue))?;
+    let mut jump = vec![0xE9];
+    jump.extend(rel32(entry + 5, thunk)?);
+    jump.resize(prologue, 0x90);
+    // SAFETY: the caller's promise; the hash matched.
+    unsafe { write_code(entry, &jump) }
+}
+
 /// Writes `new` over the code at `at` if the bytes there are `expected`
 /// (refuses, changing nothing, otherwise; the error names what is there).
 ///

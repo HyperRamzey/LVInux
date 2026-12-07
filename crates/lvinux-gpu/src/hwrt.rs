@@ -28,6 +28,49 @@
 //!   once the list that used it has run its last time ([`LeasePool`]), and a
 //!   TLAS keeps the BLASes it may name until it is built again or let go
 //!   (idea from akimfomin/VIctory-NVIDIA-Lab issue #8 (TuxBox #455)).
+//! - `LVINUX_HW_RT_BLAS_FRESH=1` gives every BLAS build a buffer of its own,
+//!   as `LVINUX_HW_RT_TLAS_FRESH` does for top levels and for the same
+//!   reason: lists are recorded on several threads in another order than they
+//!   run, so a build recorded before a reader can rebuild in place the buffer
+//!   that reader (a frame's tracing, or a TLAS naming the structure) still
+//!   reads. A refit is not a build: a `PERFORM_UPDATE` one may update its
+//!   source in place (destination and source the same buffer), and one whose
+//!   destination is a fresh buffer reads the source it was recorded with —
+//!   the source's entry is cloned from the map before the fresh destination
+//!   replaces it, that entry's buffer is kept on the list, and it is passed as
+//!   `SourceAccelerationStructureData`, which DXR lets differ from the
+//!   destination.
+//! - the periodic report carries the extrema of the quant24 geometry decoded
+//!   since the last line — the widest AABB any one geometry spanned, and the
+//!   largest |component|, each with the console vertex buffer that gave it
+//!   (`LVINUX_HW_RT_EDGE`, on unless `0`): a world-sized decoded extent is
+//!   what the giant triangle slivers seen in play with hardware RT would look
+//!   like from here.
+//! - `LVINUX_HW_RT_DRAIN=1` (diagnostic, off): before a translation-time
+//!   native decode — a quant24 vertex buffer, a meshlet index buffer, or the
+//!   plain index buffer's `max_index` hint — wait until every submission made
+//!   before it has executed. Those decodes read raw title memory when the
+//!   build is recorded, while a submission the title made earlier may still
+//!   hold work that writes that memory (`LVINUX_ASYNC_SUBMIT`, the relay, or
+//!   simply a list another thread has not submitted yet): the bytes baked
+//!   into a BLAS are then whatever the buffer held at that moment. This is
+//!   the cheap discriminator for the ranked #1 hypothesis for the giant
+//!   triangle slivers (clusters fixed in world position, blinking at the
+//!   ~30/s rebuild cadence): with the drain on, the bytes read at translation
+//!   are as of the last executed submission.
+//! - `LVINUX_HW_RT_LATE_READ=1` (off): the content-derived bytes of a quant24
+//!   vertex buffer (its header's bias, scale and swizzle, and the vertices)
+//!   and of a meshlet index buffer (header words, packed triangles, vertex
+//!   indices) are decoded as the list is submitted, not as it is recorded. A
+//!   region of the batch's staging block is reserved at translation from the
+//!   title's structural counts and zeroed; `plane_upload`'s fill step — which
+//!   runs at submission, before the list is executed — decodes into it, so
+//!   the BLAS gets what the last executed submission left. Counts, formats
+//!   and flags the title supplied stay at translation. The plain index
+//!   buffer's `max_index` widening cannot move: its answer is baked into the
+//!   build's `VertexCount` and into the clamp dispatch recorded at
+//!   translation, so the switch leaves the scan out and the title's count
+//!   stands.
 
 // The `XboxBvhBuilder` entry points take the title's pointers as the DLL's do
 // (`lvinux-hle`'s `xboxbvh` calls them from its exports), as `descriptor.rs`.
@@ -84,6 +127,187 @@ pub fn requested() -> bool {
 fn blas_refit_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LVINUX_HW_RT_REFIT").is_none_or(|v| v != "0"))
+}
+
+/// `LVINUX_HW_RT_TLAS_FRESH` (off by default here; on unless `0` upstream, in
+/// Darner, after a ~1.5 h hardware-RT run with it went without the device
+/// hang it otherwise met, #567): every TLAS build gets a buffer of its own
+/// instead of rebuilding the last one in place. A TLAS copy makes its
+/// destination name the source's buffer at record time, and lists are
+/// recorded on several threads in another order than they run: a build
+/// recorded before the copy rebuilds in place the buffer that the copy's
+/// readers (a frame's tracing, perhaps on another queue) still read. The old
+/// buffers go when no list keeps them.
+fn tlas_fresh() -> bool {
+    let on = crate::asked_for!("LVINUX_HW_RT_TLAS_FRESH");
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!(on, "hwrt: every TLAS build gets a buffer of its own (LVINUX_HW_RT_TLAS_FRESH)")
+    });
+    on
+}
+
+/// `LVINUX_HW_RT_BLAS_FRESH` (off by default): every BLAS build gets a
+/// buffer of its own instead of rebuilding the last one in place, as
+/// [`tlas_fresh`] does for top levels. Lists are recorded on several threads
+/// in another order than they run: a build recorded before a reader of the
+/// previous content (a frame's tracing on another queue, or a TLAS naming the
+/// structure) can rebuild in place the very buffer that reader still reads.
+/// TLAS had this switch; BLAS did not. The old buffers go when no list keeps
+/// them.
+fn blas_fresh() -> bool {
+    let on = crate::asked_for!("LVINUX_HW_RT_BLAS_FRESH");
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!(on, "hwrt: every BLAS build gets a buffer of its own (LVINUX_HW_RT_BLAS_FRESH)")
+    });
+    on
+}
+
+/// Whether a request at an address may rebuild the structure already mapped
+/// there in place: never when the request itself says so (`force_new`), nor
+/// when the switch for its kind asks for a buffer of its own (`fresh`:
+/// [`tlas_fresh`] for a TLAS, [`blas_fresh`] for a BLAS — the caller reads the
+/// one its `kind` names).
+fn reuse_in_place(force_new: bool, _kind: AsKind, fresh: bool) -> bool {
+    !force_new && !fresh
+}
+
+/// `LVINUX_HW_RT_REFIT_BUILT` (off by default here; on unless `0` upstream,
+/// in Darner): a refit reads only a source whose build has been submitted.
+///
+/// An entry is in the map from when its build is recorded, but lists are
+/// recorded on several threads and submitted in the title's order, so a refit
+/// could name a source whose build was in a list submitted after the refit's,
+/// or in one never submitted. The refit then read whatever the source's
+/// memory held: zeros in a new committed buffer, or in reused units of a
+/// shared heap the tree of the BLAS placed there before. Such a request is
+/// built anew instead, as one that matches no source. (Dozens a minute on an
+/// RX 7900 XTX in play. On their own they were not the cause of the "device
+/// hung" seen there with hardware RT.)
+fn refit_sources_built() -> bool {
+    let on = crate::asked_for!("LVINUX_HW_RT_REFIT_BUILT");
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!(on, "hwrt: refits only from sources already sent (LVINUX_HW_RT_REFIT_BUILT)")
+    });
+    on
+}
+
+/// Whether a refit may read a source with this `built` mark
+/// ([`refit_sources_built`]): with the switch off, any source, as before.
+fn refit_may_read(built: bool, only_built: bool) -> bool {
+    built || !only_built
+}
+
+/// Whether a refit may read `src` ([`refit_sources_built`]). Counts the refits
+/// built anew instead, and logs the first eight and then every power of two.
+fn source_built(src: &HostAs) -> bool {
+    if refit_may_read(src.built.load(Ordering::Acquire), refit_sources_built()) {
+        return true;
+    }
+    static UNBUILT: AtomicU64 = AtomicU64::new(0);
+    let n = UNBUILT.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 8 || n.is_power_of_two() {
+        tracing::info!(
+            refits = n,
+            source = format_args!("{:#x}", src.gpu_va),
+            "hwrt: a refit's source not built yet (its build not sent): built anew instead (LVINUX_HW_RT_REFIT_BUILT)"
+        );
+    }
+    false
+}
+
+/// Whether a switch here is on: exactly `1`, as `asked_for!`'s rule. A pure
+/// function so the decision can be tested without the process environment.
+fn switched_on(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "1")
+}
+
+/// The environment leg of a switch here: exactly `1` turns it on; with
+/// `LVINUX_AB` naming it (diagnostics/ab builds) the bit it picks is kept for
+/// the live read.
+fn switch_value(name: &str) -> Result<bool, u32> {
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
+    if let Some(bit) = crate::ab::bit(name) {
+        return Err(bit);
+    }
+    Ok(switched_on(std::env::var_os(name).as_deref()))
+}
+
+/// `LVINUX_HW_RT_DRAIN` (diagnostic, off by default): before a
+/// translation-time native decode, wait until every submission made before it
+/// has executed. See the module docs for why the decode order matters.
+fn drain_wanted() -> bool {
+    static ASKED: OnceLock<Result<bool, u32>> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| switch_value("LVINUX_HW_RT_DRAIN"));
+    match asked {
+        Ok(on) => {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::info!(on, "hwrt: a translation-time decode waits for the submissions before it (LVINUX_HW_RT_DRAIN)")
+            });
+            on
+        }
+        #[cfg(any(feature = "diagnostics", feature = "ab"))]
+        Err(bit) => crate::ab::on(bit),
+        #[cfg(not(any(feature = "diagnostics", feature = "ab")))]
+        Err(_) => false,
+    }
+}
+
+/// `LVINUX_HW_RT_LATE_READ` (off by default): quant24 vertex bytes and
+/// meshlet index bytes are decoded as the list is submitted, not as it is
+/// recorded. See the module docs.
+fn late_read() -> bool {
+    static ASKED: OnceLock<Result<bool, u32>> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| switch_value("LVINUX_HW_RT_LATE_READ"));
+    match asked {
+        Ok(on) => {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::info!(on, "hwrt: quant24 vertex and meshlet index bytes are decoded as the list is submitted (LVINUX_HW_RT_LATE_READ)")
+            });
+            on
+        }
+        #[cfg(any(feature = "diagnostics", feature = "ab"))]
+        Err(bit) => crate::ab::on(bit),
+        #[cfg(not(any(feature = "diagnostics", feature = "ab")))]
+        Err(_) => false,
+    }
+}
+
+/// Whether a geometry's translation reads title memory at all: a quant24
+/// vertex buffer, a meshlet index buffer, or a plain index buffer (whose
+/// `max_index` hint is scanned). [`prepare_triangles`] drains first when one
+/// does (`LVINUX_HW_RT_DRAIN`).
+fn reads_title_content(vertex_format: u32, index_format: u32, index_buffer: u64) -> bool {
+    vertex_format == TITLE_QUANT24_VFMT || index_format == TITLE_MESHLET_IFMT || index_buffer != 0
+}
+
+/// Waits until every submission made before this call has executed: what a
+/// title queue still holds goes to the card (each submission is waited for as
+/// it runs, `Host::execute`), then the flights sent ahead are settled
+/// (`LVINUX_LATE_WAIT`).
+///
+/// Called from a thread that records lists, under the title list's own state
+/// lock (`run_external`'s `with_state`), and holding none of this module's
+/// locks: [`prepare_triangles`] is entered without one (`execute_blas_batch`
+/// takes its tables only around them), nor does the submission path take the
+/// recording state lock, so the waits cannot deadlock against either. The
+/// drain's own waits are the queue line's and the submission lock's, both of
+/// which the threads that hold them release without needing anything this
+/// thread holds.
+///
+/// With `LVINUX_THIN` the lane thread itself translates the lists: a drain
+/// there finds its own thread in the line and does nothing
+/// (`queue::no_drain_here`), so the diagnostic tells nothing in that mode.
+fn drain_submitted_work() {
+    #[cfg(windows)]
+    {
+        crate::queue::before_sync();
+        crate::host::settle_now(crate::host::WHY_SYNC);
+    }
 }
 
 /// Whether a BLAS whose request and input copies have not changed since it
@@ -539,6 +763,123 @@ fn title_readable(addr: u64, len: u64) -> bool {
     len > 0 && readable_len(addr, len) >= len
 }
 
+/// `LVINUX_HW_RT_SOFT_READS` (off by default here; on unless `0` upstream, in
+/// Darner and Longroad): the title memory the BLAS inputs come from
+/// (transforms, quant24 vertices, meshlet and plain indices) is copied out as
+/// the GPU side reads title memory ([`read_title`]), not read in place after
+/// [`title_readable`], which makes every view the runtime keeps in its books
+/// alone (`LVINUX_SOFT_VIEWS`) a mapping of the host's first
+/// ([`readable_len`]'s [`crate::watch::materialize`]): 1,584-4,490 such
+/// mappings every 10 s while the world streams in with RT on ("asked for by
+/// the GPU side", foldprof-on, 2026-12-03), none with RT off. Darner measured
+/// driving with RT at 12.5-17.5 fps before, 20-35 after (RTX 5090). The same
+/// bytes are read: where a copy cannot be made, the old path.
+fn soft_reads() -> bool {
+    crate::asked_for!("LVINUX_HW_RT_SOFT_READS")
+}
+
+/// `len` bytes of title memory at `addr`, read as the GPU side reads it
+/// ([`crate::host::read_into`]: views in the runtime's books alone from their
+/// pages, no view of the host's made); `None` if a page is not there.
+fn read_title(addr: u64, len: usize) -> Option<Vec<u8>> {
+    if addr == 0 || len == 0 {
+        return None;
+    }
+    // The length is the title's: one from garbage would abort on the
+    // allocation, where the read in place only probes pages. Refuse it, as a
+    // copy that cannot be made, and fall back.
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len).ok()?;
+    bytes.resize(len, 0);
+    crate::host::read_into(addr as *const u8, &mut bytes).then_some(bytes)
+}
+
+/// The little-endian `u32` at byte `at` of `b`.
+#[inline]
+fn word_at(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+}
+
+/// How the BLAS inputs were read since the start: by copies, in place
+/// (switch off or a copy refused), for the report line.
+static SOFT_READ_STATS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+fn soft_read_noted(copied: bool) {
+    SOFT_READ_STATS[usize::from(!copied)].fetch_add(1, Ordering::Relaxed);
+}
+
+/// The largest of the `count` indices (16-bit or 32-bit) at `at` (`bytes` of
+/// title memory, at least the indices), read as [`soft_reads`] says; `None`
+/// if they cannot be read.
+fn max_index(at: u64, bytes: u64, count: u32, sixteen: bool) -> Option<u32> {
+    if soft_reads()
+        && let Some(most) = max_index_read(at, bytes, count, sixteen)
+    {
+        soft_read_noted(true);
+        return Some(most);
+    }
+    soft_read_noted(false);
+    max_index_in_place(at, bytes, count, sixteen)
+}
+
+/// [`max_index`] from one copy ([`read_title`]), `None` if it cannot be made
+/// (the caller then reads in place).
+fn max_index_read(at: u64, bytes: u64, count: u32, sixteen: bool) -> Option<u32> {
+    let b = read_title(at, bytes as usize)?;
+    let n = count as usize;
+    Some(if sixteen {
+        b.get(..n.checked_mul(2)?)?
+            .chunks_exact(2)
+            .map(|c| u32::from(u16::from_le_bytes([c[0], c[1]])))
+            .max()
+            .unwrap_or(0)
+    } else {
+        b.get(..n.checked_mul(4)?)?.chunks_exact(4).map(|c| word_at(c, 0)).max().unwrap_or(0)
+    })
+}
+
+/// [`max_index`] read in place, after [`title_readable`].
+fn max_index_in_place(at: u64, bytes: u64, count: u32, sixteen: bool) -> Option<u32> {
+    if !title_readable(at, bytes) {
+        return None;
+    }
+    let n = count as usize;
+    // SAFETY: `title_readable(at, bytes)` verified the `count` indices
+    // (`bytes` is at least their size).
+    Some(unsafe {
+        if sixteen {
+            std::slice::from_raw_parts(at as *const u16, n).iter().copied().max().map_or(0, u32::from)
+        } else {
+            std::slice::from_raw_parts(at as *const u32, n).iter().copied().max().unwrap_or(0)
+        }
+    })
+}
+
+/// A transform's 48 bytes at `at`, read as [`soft_reads`] says; `None` if
+/// they cannot be read.
+fn transform_bytes(at: u64) -> Option<[u8; 48]> {
+    if soft_reads()
+        && let Some(b) = transform_read(at)
+    {
+        soft_read_noted(true);
+        return Some(b);
+    }
+    soft_read_noted(false);
+    transform_in_place(at)
+}
+
+/// [`transform_bytes`] from one copy ([`read_title`]); `None` if it cannot be
+/// made (the caller then reads in place).
+fn transform_read(at: u64) -> Option<[u8; 48]> {
+    read_title(at, 48)?.try_into().ok()
+}
+
+/// [`transform_bytes`] read in place, after [`title_readable`].
+fn transform_in_place(at: u64) -> Option<[u8; 48]> {
+    // SAFETY: `title_readable(at, 48)` verified.
+    title_readable(at, 48).then(|| unsafe { (at as *const [u8; 48]).read_unaligned() })
+}
+
 #[inline]
 fn align_stage(stage: &mut Vec<u8>) -> u64 {
     let rem = stage.len() & 15;
@@ -561,6 +902,94 @@ fn align_stage(stage: &mut Vec<u8>) -> u64 {
 ///   triangles `(i0_loc:7, i1_loc:7, i2_loc:7, meshlet_id:11)`
 /// - `[vertex_indices_off ..]`: `u16` vertex indices referenced by `base_vi + i_loc`
 fn decode_title_meshlet_ib(
+    ib_va: u64,
+    icount: u32,
+    vertex_count: u32,
+    flip_winding: bool,
+    stage: &mut Vec<u8>,
+) -> Option<(u64, u32)> {
+    if soft_reads()
+        && let Some(done) = decode_title_meshlet_ib_read(ib_va, icount, vertex_count, flip_winding, stage)
+    {
+        soft_read_noted(true);
+        return done;
+    }
+    soft_read_noted(false);
+    decode_title_meshlet_ib_in_place(ib_va, icount, vertex_count, flip_winding, stage)
+}
+
+/// [`decode_title_meshlet_ib_in_place`] from copies ([`read_title`]): `None`
+/// if a part could not be read (the caller then reads in place), else the
+/// decode's answer, the same triangles.
+fn decode_title_meshlet_ib_read(
+    ib_va: u64,
+    icount: u32,
+    vertex_count: u32,
+    flip_winding: bool,
+    stage: &mut Vec<u8>,
+) -> Option<Option<(u64, u32)>> {
+    let ib = ib_va & !3;
+    let req_tris = icount / 3;
+    if ib == 0 || req_tris == 0 || vertex_count == 0 {
+        return Some(None);
+    }
+    let head = read_title(ib, 12)?;
+    let num_meshlets = word_at(&head, 0) & 0x1_FFFF;
+    let num_packed_tris = word_at(&head, 4);
+    let tris = req_tris.min(num_packed_tris);
+    if num_meshlets == 0 || tris == 0 {
+        return Some(None);
+    }
+    // The meshlet headers and the triangles decoded, no further: the read in
+    // place also asked about every packed triangle, but needs none past
+    // `tris`, and copies of garbage headers would be unbounded.
+    let packed_tris_off = 12usize.checked_add((num_meshlets as usize).checked_mul(16)?)?;
+    let used_end = packed_tris_off.checked_add((tris as usize).checked_mul(4)?)?;
+    let vertex_indices_off = (packed_tris_off as u64).checked_add(u64::from(num_packed_tris).checked_mul(4)?)?;
+    let body = read_title(ib, used_end)?;
+    let base_of = |meshlet_id: u32| {
+        let m_off = 12 + meshlet_id as usize * 16;
+        let (m0, m1) = (word_at(&body, m_off), word_at(&body, m_off + 4));
+        ((m0 << 2) & 0x1_0000) | (m1 & 0xFFFF)
+    };
+    // The vertex indices the triangles reach (each at most `base_vi` (17
+    // bits) + a 7-bit local index): just those are read.
+    let mut reach = 0u32;
+    for t in 0..tris as usize {
+        let packed = word_at(&body, packed_tris_off + t * 4);
+        let meshlet_id = (packed >> 21) & 0x7FF;
+        if meshlet_id < num_meshlets {
+            let max_loc = (packed & 0x7F).max((packed >> 7) & 0x7F).max((packed >> 14) & 0x7F);
+            reach = reach.max(base_of(meshlet_id) + max_loc + 1);
+        }
+    }
+    let vi_addr = ib.checked_add(vertex_indices_off)?;
+    let vi = if reach == 0 {
+        // The read in place still asks whether the vertex indices begin in a
+        // readable page (`readable_len`), and drops the mesh if not: ask the
+        // same, so the two paths agree on when a mesh is dropped.
+        read_title(vi_addr, 2)?;
+        Vec::new()
+    } else {
+        read_title(vi_addr, reach as usize * 2)?
+    };
+    let vi_at = |i: u32| u16::from_le_bytes([vi[i as usize * 2], vi[i as usize * 2 + 1]]);
+    Some(Some(meshlet_triangles(
+        ib_va,
+        tris,
+        num_meshlets,
+        vertex_count,
+        flip_winding,
+        u64::from(reach),
+        stage,
+        |t| word_at(&body, packed_tris_off + t * 4),
+        base_of,
+        vi_at,
+    )))
+}
+
+/// [`decode_title_meshlet_ib`] read in place, after [`title_readable`].
+fn decode_title_meshlet_ib_in_place(
     ib_va: u64,
     icount: u32,
     vertex_count: u32,
@@ -596,16 +1025,58 @@ fn decode_title_meshlet_ib(
         return None;
     }
 
-    let stage_off = align_stage(stage);
-    stage.reserve((tris as usize) * 6);
     let base_ptr = ib as *const u8;
     let packed_ptr = (ib + packed_tris_off) as *const u32;
     let vi_ptr = vi_addr as *const u16;
+    Some(meshlet_triangles(
+        ib_va,
+        tris,
+        num_meshlets,
+        vertex_count,
+        flip_winding,
+        max_vi_u16s,
+        stage,
+        // SAFETY: `title_readable(ib, vertex_indices_off)` covers all packed tris.
+        |t| unsafe { packed_ptr.add(t).read_unaligned() },
+        |meshlet_id| {
+            let m_off = 12usize + (meshlet_id as usize) * 16;
+            // SAFETY: `meshlet_id < num_meshlets` is inside `[12, packed_tris_off)`.
+            unsafe {
+                let mp = base_ptr.add(m_off).cast::<u32>();
+                let (m0, m1) = (mp.read_unaligned(), mp.add(1).read_unaligned());
+                ((m0 << 2) & 0x1_0000) | (m1 & 0xFFFF)
+            }
+        },
+        // SAFETY: `base_vi + max_loc < max_vi_u16s` is checked by the loop
+        // before each read (`readable_len` counted those u16s).
+        |i| unsafe { vi_ptr.add(i as usize).read_unaligned() },
+    ))
+}
+
+/// One meshlet index buffer's triangles, from whatever holds its bytes:
+/// `packed_at(t)` the `t`th packed triangle, `base_of(meshlet_id)` the
+/// meshlet's first vertex index and `vi_at(i)` the `i`th 16-bit index. The
+/// copies and the reads in place share the rule, so the triangles are the
+/// same bytes whichever read them.
+#[allow(clippy::too_many_arguments)]
+fn meshlet_triangles(
+    ib_va: u64,
+    tris: u32,
+    num_meshlets: u32,
+    vertex_count: u32,
+    flip_winding: bool,
+    max_vi_u16s: u64,
+    stage: &mut Vec<u8>,
+    packed_at: impl Fn(usize) -> u32,
+    base_of: impl Fn(u32) -> u32,
+    vi_at: impl Fn(u32) -> u16,
+) -> (u64, u32) {
+    let stage_off = align_stage(stage);
+    stage.reserve((tris as usize) * 6);
     let mut bad_tris = 0u32;
 
     for t in 0..tris as usize {
-        // SAFETY: `title_readable(ib, vertex_indices_off)` covers all packed tris.
-        let packed = unsafe { packed_ptr.add(t).read_unaligned() };
+        let packed = packed_at(t);
         let i0_loc = packed & 0x7F;
         let i1_loc = (packed >> 7) & 0x7F;
         let i2_loc = (packed >> 14) & 0x7F;
@@ -615,27 +1086,14 @@ fn decode_title_meshlet_ib(
             stage.extend_from_slice(&[0u8; 6]);
             continue;
         }
-        let m_off = 12usize + (meshlet_id as usize) * 16;
-        // SAFETY: `meshlet_id < num_meshlets` is inside `[12, packed_tris_off)`.
-        let (m0, m1) = unsafe {
-            let mp = base_ptr.add(m_off).cast::<u32>();
-            (mp.read_unaligned(), mp.add(1).read_unaligned())
-        };
-        let base_vi = ((m0 << 2) & 0x1_0000) | (m1 & 0xFFFF);
+        let base_vi = base_of(meshlet_id);
         let max_loc = i0_loc.max(i1_loc).max(i2_loc);
         if u64::from(base_vi + max_loc) >= max_vi_u16s {
             bad_tris += 1;
             stage.extend_from_slice(&[0u8; 6]);
             continue;
         }
-        // SAFETY: `base_vi + max_loc < max_vi_u16s` verified by `readable_len`.
-        let (mut v0, v1, mut v2) = unsafe {
-            (
-                vi_ptr.add((base_vi + i0_loc) as usize).read_unaligned(),
-                vi_ptr.add((base_vi + i1_loc) as usize).read_unaligned(),
-                vi_ptr.add((base_vi + i2_loc) as usize).read_unaligned(),
-            )
-        };
+        let (mut v0, v1, mut v2) = (vi_at(base_vi + i0_loc), vi_at(base_vi + i1_loc), vi_at(base_vi + i2_loc));
         if flip_winding {
             std::mem::swap(&mut v0, &mut v2);
         }
@@ -662,7 +1120,7 @@ fn decode_title_meshlet_ib(
             );
         }
     }
-    Some((stage_off, tris * 3))
+    (stage_off, tris * 3)
 }
 
 /// Decodes the title's 24-24-16 quantized 3D vertex buffer (`VertexFormat == 16`,
@@ -678,7 +1136,60 @@ fn decode_title_quant24_vb(
     vcount: u32,
     stride: u64,
     stage: &mut Vec<u8>,
-) -> Option<(u64, [f32; 3], [f32; 3], u32, [f32; 3])> {
+) -> Option<(u64, [f32; 3], [f32; 3], u32, [f32; 3], Extrema)> {
+    if soft_reads()
+        && let Some(done) = decode_title_quant24_vb_read(vb_va, vcount, stride, stage)
+    {
+        soft_read_noted(true);
+        return done;
+    }
+    soft_read_noted(false);
+    decode_title_quant24_vb_in_place(vb_va, vcount, stride, stage)
+}
+
+/// [`decode_title_quant24_vb_in_place`] from one copy of the header and the
+/// vertices ([`read_title`]): `None` if it could not be read (the caller then
+/// reads in place), else the decode's answer, the same positions and extrema.
+#[allow(clippy::type_complexity)]
+fn decode_title_quant24_vb_read(
+    vb_va: u64,
+    vcount: u32,
+    stride: u64,
+    stage: &mut Vec<u8>,
+) -> Option<Option<(u64, [f32; 3], [f32; 3], u32, [f32; 3], Extrema)>> {
+    let actual_stride = (stride & 0x7FFF).max(8) as usize;
+    if vb_va < 0x20 || vcount == 0 {
+        return Some(None);
+    }
+    let vbytes = (vcount as usize - 1).checked_mul(actual_stride)?.checked_add(8)?;
+    let b = read_title(vb_va - 0x20, 0x20usize.checked_add(vbytes)?)?;
+    let f = |i: usize| f32::from_bits(word_at(&b, i * 4));
+    let (bias, swizzle, scale) = ([f(0), f(1), f(2)], word_at(&b, 12), [f(4), f(5), f(6)]);
+    if !bias.iter().all(|f| f.is_finite()) || !scale.iter().all(|f| f.is_finite()) {
+        return Some(None);
+    }
+    let (stage_off, first_pos, extrema) = quant24_positions(
+        vcount,
+        bias,
+        scale,
+        swizzle,
+        stage,
+        |i| {
+            let at = 0x20 + i * actual_stride;
+            (word_at(&b, at), word_at(&b, at + 4))
+        },
+    );
+    Some(Some((stage_off, bias, scale, swizzle, first_pos, extrema)))
+}
+
+/// [`decode_title_quant24_vb`] read in place, after [`title_readable`].
+#[allow(clippy::type_complexity)]
+fn decode_title_quant24_vb_in_place(
+    vb_va: u64,
+    vcount: u32,
+    stride: u64,
+    stage: &mut Vec<u8>,
+) -> Option<(u64, [f32; 3], [f32; 3], u32, [f32; 3], Extrema)> {
     let actual_stride = (stride & 0x7FFF).max(8);
     if vb_va < 0x20 || vcount == 0 || !title_readable(vb_va - 0x20, 0x20) {
         return None;
@@ -709,16 +1220,86 @@ fn decode_title_quant24_vb(
     if !bias.iter().all(|f| f.is_finite()) || !scale.iter().all(|f| f.is_finite()) {
         return None;
     }
+    let (stage_off, first_pos, extrema) = quant24_positions(
+        vcount,
+        bias,
+        scale,
+        swizzle,
+        stage,
+        // SAFETY: `title_readable(vb_va, vbytes)` verified.
+        |i| unsafe {
+            let p = (vb_va + (i as u64) * actual_stride) as *const u32;
+            (p.read_unaligned(), p.add(1).read_unaligned())
+        },
+    );
+    Some((stage_off, bias, scale, swizzle, first_pos, extrema))
+}
 
+/// The extrema of one decoded geometry's positions, taken as
+/// [`quant24_positions`] decodes each vertex: the largest magnitude of any
+/// component, and the box the vertices span (per-axis bounds; the AABB extent
+/// is their difference). Non-finite positions are left out — [`sane_position`]
+/// makes an insane vertex NaN so the build retires its triangles, and a NaN
+/// bound would say nothing about the geometry — so a buffer whose every
+/// vertex was insane reports no extent, as it was given no geometry.
+///
+/// `report_line` reads it (`LVINUX_HW_RT_EDGE`, on unless `0`) for the giant
+/// triangle slivers seen in play with hardware RT: a decoded geometry whose
+/// positions span a world-sized box is the one to look at, and its console
+/// vertex buffer VA says which geometry it was.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Extrema {
+    max_abs: f32,
+    min: [f32; 3],
+    max: [f32; 3],
+}
+
+impl Extrema {
+    fn new() -> Self {
+        Extrema { max_abs: 0.0, min: [f32::INFINITY; 3], max: [f32::NEG_INFINITY; 3] }
+    }
+
+    /// One decoded vertex: shifts the box and the largest component seen.
+    fn add(&mut self, p: [f32; 3]) {
+        if !p.iter().all(|c| c.is_finite()) {
+            return;
+        }
+        for (axis, &c) in p.iter().enumerate() {
+            self.max_abs = self.max_abs.max(c.abs());
+            self.min[axis] = self.min[axis].min(c);
+            self.max[axis] = self.max[axis].max(c);
+        }
+    }
+
+    /// The AABB's length per axis: zero on an axis no vertex touched.
+    fn extent(&self) -> [f32; 3] {
+        std::array::from_fn(|axis| {
+            let (min, max) = (self.min[axis], self.max[axis]);
+            if min <= max { max - min } else { 0.0 }
+        })
+    }
+}
+
+/// The positions of `vcount` 24-24-16 vertices appended into `stage`,
+/// `words_at(i)` giving vertex `i`'s two words: the copies and the reads in
+/// place decode them by the same rule, and append the same bytes. The extrema
+/// of the positions appended ([`Extrema`]) come back with them, for the
+/// periodic report: the CPU already touches every vertex, so they cost two
+/// compares a vertex.
+fn quant24_positions(
+    vcount: u32,
+    bias: [f32; 3],
+    scale: [f32; 3],
+    swizzle: u32,
+    stage: &mut Vec<u8>,
+    words_at: impl Fn(usize) -> (u32, u32),
+) -> (u64, [f32; 3], Extrema) {
     let stage_off = align_stage(stage);
     stage.reserve((vcount as usize) * 12);
     let mut first_pos = [0.0f32; 3];
+    let mut extrema = Extrema::new();
     for i in 0..vcount as usize {
-        // SAFETY: `title_readable(vb_va, vbytes)` verified.
-        let (w0, w1) = unsafe {
-            let p = (vb_va + (i as u64) * actual_stride) as *const u32;
-            (p.read_unaligned(), p.add(1).read_unaligned())
-        };
+        let (w0, w1) = words_at(i);
         let q0 = w0 >> 8;
         let q1 = ((w1 & 0xFFFF) << 8) | (w0 & 0xFF);
         let q2 = w1 >> 16;
@@ -730,6 +1311,7 @@ fn decode_title_quant24_vb(
             1 => [b, c, a],
             _ => [a, b, c],
         });
+        extrema.add(pos);
         if i == 0 {
             first_pos = pos;
         }
@@ -737,7 +1319,7 @@ fn decode_title_quant24_vb(
         stage.extend_from_slice(&pos[1].to_le_bytes());
         stage.extend_from_slice(&pos[2].to_le_bytes());
     }
-    Some((stage_off, bias, scale, swizzle, first_pos))
+    (stage_off, first_pos, extrema)
 }
 
 // ---------------------------------------------------------------------------
@@ -1260,6 +1842,165 @@ struct Work {
     /// (`NON_PIXEL_SHADER_RESOURCE`) before them, unordered access again
     /// after.
     touched: Vec<ID3D12Resource>,
+}
+
+/// One region of a BLAS batch's staging bytes whose contents come from title
+/// memory: reserved at translation — 16-byte aligned and zeroed — and
+/// decoded into the upload buffer as the list is submitted
+/// (`LVINUX_HW_RT_LATE_READ`). Translation can run before the submissions
+/// that write that memory have executed, so decoding there can bake
+/// last-submitted or mid-rewrite bytes into a structure; this fill runs with
+/// the list's other submission-time steps, before the list is executed.
+struct LateFill {
+    /// Byte offset of the region in the batch's staging block.
+    offset: u64,
+    /// Bytes reserved there: the most the decode may write.
+    reserved: usize,
+    source: LateSource,
+}
+
+/// What a [`LateFill`] decodes from title memory.
+enum LateSource {
+    /// `vcount` positions, 12 bytes each, from the title's 24-24-16
+    /// quantized buffer and the header at `vb_va - 0x20`.
+    Quant24 { vb_va: u64, vcount: u32, stride: u64 },
+    /// Up to `icount / 3` triangles, 6 bytes each (`u16` x3), from the
+    /// title's meshlet index buffer; the triangles past its packed count
+    /// stay `0,0,0`.
+    Meshlet { ib_va: u64, icount: u32, vertex_count: u32, flip_winding: bool },
+}
+
+impl LateFill {
+    /// Decodes this region into `dst`, the start of the staging block
+    /// already copied into its upload buffer: the bytes the decode wrote,
+    /// with the rest of the region left as it was (zeros). A decode that
+    /// cannot read the title's memory leaves the region zeroed — every
+    /// vertex at the origin, every triangle `0,0,0` — rather than leaving
+    /// the geometry out, which only translation could do.
+    ///
+    /// # Safety
+    /// `dst` must point at the staging block's first byte, and
+    /// `offset + reserved` must lie inside it (the caller reserved both).
+    unsafe fn fill(&self, dst: *mut u8) {
+        let mut bytes = Vec::new();
+        match self.source {
+            LateSource::Quant24 { vb_va, vcount, stride } => {
+                match decode_title_quant24_vb(vb_va, vcount, stride, &mut bytes) {
+                    Some((_, bias, scale, swizzle, first_pos, extrema)) => {
+                        STATS[15].fetch_add(u64::from(vcount) * 12, Ordering::Relaxed);
+                        note_decoded(vb_va, extrema);
+                        let qn = STATS[8].fetch_add(1, Ordering::Relaxed);
+                        if qn < 6 {
+                            tracing::debug!(
+                                idx = qn,
+                                vcount,
+                                swizzle,
+                                bias = ?bias,
+                                scale = ?scale,
+                                v0 = ?first_pos,
+                                "hwrt: decoded the title's quant24 3D vertex buffer as the list was submitted"
+                            );
+                        }
+                    }
+                    None => {
+                        static BAD: AtomicU64 = AtomicU64::new(0);
+                        if BAD.fetch_add(1, Ordering::Relaxed) < 8 {
+                            tracing::warn!(
+                                vb = format_args!("{vb_va:#x}"),
+                                vcount,
+                                "hwrt: could not decode the title's quant24 VB at submission; its vertices stay 0,0,0 (LVINUX_HW_RT_LATE_READ)"
+                            );
+                        }
+                    }
+                }
+            }
+            LateSource::Meshlet { ib_va, icount, vertex_count, flip_winding } => {
+                match decode_title_meshlet_ib(ib_va, icount, vertex_count, flip_winding, &mut bytes) {
+                    Some((_, n)) => {
+                        STATS[9].fetch_add(1, Ordering::Relaxed);
+                        STATS[15].fetch_add(u64::from(n) * 2, Ordering::Relaxed);
+                    }
+                    None => {
+                        static BAD: AtomicU64 = AtomicU64::new(0);
+                        if BAD.fetch_add(1, Ordering::Relaxed) < 8 {
+                            tracing::warn!(
+                                ib = format_args!("{ib_va:#x}"),
+                                icount,
+                                "hwrt: could not decode the title's meshlet IB at submission; its triangles stay 0,0,0 (LVINUX_HW_RT_LATE_READ)"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if bytes.len() > self.reserved {
+            static OVER: AtomicU64 = AtomicU64::new(0);
+            if OVER.fetch_add(1, Ordering::Relaxed) < 4 {
+                tracing::warn!(
+                    bytes = bytes.len(),
+                    reserved = self.reserved,
+                    "hwrt: a late decode wrote past its reservation; the rest is dropped"
+                );
+            }
+        }
+        let written = bytes.len().min(self.reserved);
+        // SAFETY: the caller reserved `offset + reserved` bytes of `dst`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.add(self.offset as usize), written);
+        }
+    }
+}
+
+/// Reserves `bytes` at the end of `stage`, 16-byte aligned and zeroed: the
+/// place a translation-time decode would have appended to.
+fn reserve_stage(stage: &mut Vec<u8>, bytes: u64) -> Option<u64> {
+    let bytes = usize::try_from(bytes).ok()?;
+    let off = align_stage(stage);
+    stage.resize(stage.len().checked_add(bytes)?, 0);
+    Some(off)
+}
+
+/// The late-read form of [`decode_title_quant24_vb`]
+/// (`LVINUX_HW_RT_LATE_READ`): reserves `vcount` positions of 12 bytes in
+/// `stage` from the title's structural count and answers where they go and
+/// what fills them at submission. The header's bias, scale and swizzle and
+/// the vertices are not read here.
+fn stage_quant24_late(stage: &mut Vec<u8>, vb_va: u64, vcount: u32, stride: u64) -> Option<(u64, LateFill)> {
+    let bytes = u64::from(vcount).checked_mul(12)?;
+    let offset = reserve_stage(stage, bytes)?;
+    Some((
+        offset,
+        LateFill {
+            offset,
+            reserved: usize::try_from(bytes).ok()?,
+            source: LateSource::Quant24 { vb_va, vcount, stride },
+        },
+    ))
+}
+
+/// The late-read form of [`decode_title_meshlet_ib`]
+/// (`LVINUX_HW_RT_LATE_READ`): reserves `icount / 3` triangles of 6 bytes in
+/// `stage` from the title's structural count and answers where they go and
+/// what fills them at submission. The header words, packed triangles and
+/// vertex indices are not read here; the triangles past the buffer's packed
+/// count keep their reserved `0,0,0`.
+fn stage_meshlet_late(
+    stage: &mut Vec<u8>,
+    ib_va: u64,
+    icount: u32,
+    vertex_count: u32,
+    flip_winding: bool,
+) -> Option<(u64, LateFill)> {
+    let bytes = u64::from(icount / 3).checked_mul(6)?;
+    let offset = reserve_stage(stage, bytes)?;
+    Some((
+        offset,
+        LateFill {
+            offset,
+            reserved: usize::try_from(bytes).ok()?,
+            source: LateSource::Meshlet { ib_va, icount, vertex_count, flip_winding },
+        },
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1812,6 +2553,9 @@ struct HostAs {
     refs: Mutex<Option<Arc<BlasRefs>>>,
     /// A BLAS: its bytes in the budget's ledger ([`BlasMemory`]).
     memory: Option<Arc<BlasMemory>>,
+    /// A BLAS: set when the build recorded in a list has been submitted, so
+    /// a refit may read it ([`refit_sources_built`]).
+    built: Arc<AtomicBool>,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -1938,21 +2682,77 @@ unsafe impl Send for HwRtManager {}
 // SAFETY: as above.
 unsafe impl Sync for HwRtManager {}
 
-static STATS: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
+static STATS: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
 // 0: blas_builds, 1: blas_refits, 2: tlas_builds, 3: rehydrates, 4: copies,
 // 5: evictions, 6: tlas_hits, 7: tlas_misses, 8: decoded_quant24_vbs,
 // 9: decoded_meshlet_ibs, 10: blas_update_fallbacks, 11: blas_waves,
 // 12: blas_prep_us, 13: tlas_prep_us,
 // (ours) 14: bytes of host structures alive, 15: bytes decoded (quant24
 // vertices, meshlet indices), 16: builds/refits skipped unchanged
-// (`LVINUX_SKIP_UNCHANGED_BLAS=1`)
+// (`LVINUX_SKIP_UNCHANGED_BLAS=1`), 17: decoded meshlet IB cache entries
+// dropped with the title memory that gave them (`title_memory_freed_many`)
 
 /// What the builds were given since the start (#3706): 0 index buffers
 /// clamped on the card, 1 vertex buffers sanitised on the card, 2 geometries
 /// given inactive in their place, 3 geometries whose `VertexCount` stays
 /// below an index the CPU saw (those triangles degenerate), 4 pieces of
-/// scratch/instance/copy memory made, 5 their bytes.
-static SANITY: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// scratch/instance/copy memory made, 5 their bytes, 6 index buffers widened
+/// by the translation-time hint (an index past the count the title gave,
+/// covered by the same shadow buffer: `eff_vc` rose to it).
+static SANITY: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// The decoded-geometry extrema since the last report line ([`note_decoded`],
+/// read by `report_line`): the widest per-axis AABB extent and the largest
+/// |component|, each with the console vertex buffer that gave it.
+#[derive(Clone, Copy, Default)]
+struct DecodedExtrema {
+    extent: f32,
+    extent_axes: [f32; 3],
+    extent_vb: u64,
+    max_abs: f32,
+    max_abs_vb: u64,
+}
+
+static DECODED: Mutex<DecodedExtrema> = Mutex::new(DecodedExtrema {
+    extent: 0.0,
+    extent_axes: [0.0; 3],
+    extent_vb: 0,
+    max_abs: 0.0,
+    max_abs_vb: 0,
+});
+
+/// The three widest decoded-geometry extents since the start, largest first:
+/// `(widest per-axis extent, the per-axis extents, console vertex buffer)`.
+/// Kept across report lines (the per-line pair above resets) so a burst
+/// between lines is not lost.
+static DECODED_TOP: Mutex<[(f32, [f32; 3], u64); 3]> = Mutex::new([(0.0, [0.0; 3], 0); 3]);
+
+/// Notes one decoded geometry for the next report line: its widest extent and
+/// largest |component|, each with the console vertex buffer that gave it, and
+/// the three widest extents since the start.
+fn note_decoded(vertex_buffer: u64, e: Extrema) {
+    let axes = e.extent();
+    let widest = axes.iter().copied().fold(0.0f32, f32::max);
+    {
+        let mut d = DECODED.lock().unwrap_or_else(|p| p.into_inner());
+        if widest >= d.extent {
+            d.extent = widest;
+            d.extent_axes = axes;
+            d.extent_vb = vertex_buffer;
+        }
+        if e.max_abs >= d.max_abs {
+            d.max_abs = e.max_abs;
+            d.max_abs_vb = vertex_buffer;
+        }
+    }
+    if widest > 0.0 {
+        let mut top = DECODED_TOP.lock().unwrap_or_else(|p| p.into_inner());
+        if widest > top[2].0 {
+            top[2] = (widest, axes, vertex_buffer);
+            top.sort_by(|a, b| b.0.total_cmp(&a.0));
+        }
+    }
+}
 
 /// Compute programs with traversal loops, as their translations come (from
 /// the translator or the shader cache): all lifted, some, none.
@@ -1995,6 +2795,15 @@ pub(crate) fn note_dispatch(q: &lvinux_shader::emit::RayQueries) {
     }
 }
 
+/// `LVINUX_HW_RT_EDGE` (on unless `0`): `report_line`'s decoded-geometry
+/// extrema ([`Extrema`]), for the giant triangle slivers seen in play with
+/// hardware RT. The per-vertex tracking itself is unconditional — a compare
+/// or two a vertex on a CPU pass that already reads every vertex — so the
+/// switch only leaves the line out.
+fn edge_report() -> bool {
+    crate::toggled!("LVINUX_HW_RT_EDGE")
+}
+
 /// The lines of the log every five seconds, over `frames` frames.
 pub(crate) fn report_line(frames: f64) {
     if !requested() {
@@ -2018,8 +2827,8 @@ pub(crate) fn report_line(frames: f64) {
     tracing::info!(
         "hardware RT: BLAS live {blas} (built {}, refit {}, refit->rebuild {}, rehydrated {}), TLAS live {tlas} \
          (builds {}), TLAS asked {} found / {} misses (console TLAS with no host one), copies {}, evicted {}, \
-         quant24 VB {} / meshlet IB {} decoded ({} MB), BLAS prep {} ms, TLAS prep {} ms, skipped unchanged {}, \
-         AS memory {} MB",
+         quant24 VB {} / meshlet IB {} decoded ({} MB), meshlet IB cache dropped {}, BLAS prep {} ms, TLAS prep \
+         {} ms, skipped unchanged {}, AS memory {} MB",
         s(0),
         s(1),
         s(10),
@@ -2032,6 +2841,7 @@ pub(crate) fn report_line(frames: f64) {
         s(8),
         s(9),
         s(15) >> 20,
+        s(17),
         s(12) / 1000,
         s(13) / 1000,
         s(16),
@@ -2041,16 +2851,47 @@ pub(crate) fn report_line(frames: f64) {
     let spare = mgr.leases.lock().unwrap_or_else(|e| e.into_inner()).free_bytes;
     tracing::info!(
         "hardware RT inputs: index buffers clamped on the card {}, vertex buffers sanitised {}, geometries \
-         given inactive in their place {}, with indices past their vertex count {}; build memory pieces made {} \
-         ({} MB), spare {} MB",
+         given inactive in their place {}, with indices past their vertex count {}, index buffers widened by the \
+         translation-time hint {}; build memory pieces made {} ({} MB), spare {} MB; BLAS inputs read by copies \
+         {}, in place {}",
         z(0),
         z(1),
         z(2),
         z(3),
+        z(6),
         z(4),
         z(5) >> 20,
         spare >> 20,
+        SOFT_READ_STATS[0].load(Ordering::Relaxed),
+        SOFT_READ_STATS[1].load(Ordering::Relaxed),
     );
+    // The decoded-geometry extrema ([`Extrema`]): reset every line, printed
+    // when `LVINUX_HW_RT_EDGE` allows it.
+    let (since, top) = {
+        let mut decoded = DECODED.lock().unwrap_or_else(|e| e.into_inner());
+        let since = *decoded;
+        *decoded = DecodedExtrema::default();
+        (since, *DECODED_TOP.lock().unwrap_or_else(|e| e.into_inner()))
+    };
+    if edge_report() && since.max_abs_vb != 0 {
+        let widest: Vec<String> = top
+            .iter()
+            .filter(|(extent, ..)| *extent > 0.0)
+            .map(|(extent, _, vb)| format!("{extent:.1e} at vb {vb:#x}"))
+            .collect();
+        tracing::info!(
+            "hardware RT decoded geometry since the last line: extent max {:.1e} (x {:.1e}, y {:.1e}, z {:.1e}) \
+             at vb {:#x}; max |pos| {:.1e} at vb {:#x}; widest this run {}",
+            since.extent,
+            since.extent_axes[0],
+            since.extent_axes[1],
+            since.extent_axes[2],
+            since.extent_vb,
+            since.max_abs,
+            since.max_abs_vb,
+            if widest.is_empty() { "none".to_string() } else { widest.join("; ") },
+        );
+    }
     let waiting = mgr.queue.lock().unwrap_or_else(|e| e.into_inner()).waiting.len();
     // The card's count of instances masked for a BLAS not built yet, as of
     // its last copy back (every TLAS build).
@@ -2407,6 +3248,8 @@ impl HwRtManager {
             num_descs: 0,
             refs: Mutex::new(None),
             memory: None,
+            // Built above, and waited for.
+            built: Arc::new(AtomicBool::new(true)),
         }))
     }
 
@@ -2649,7 +3492,11 @@ impl HwRtManager {
         force_new: bool,
     ) -> Option<Arc<HostAs>> {
         let need = size.max(256).next_multiple_of(256);
-        if !force_new {
+        let fresh = match kind {
+            AsKind::Tlas => tlas_fresh(),
+            AsKind::Blas => blas_fresh(),
+        };
+        if reuse_in_place(force_new, kind, fresh) {
             let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = map.get(&console_va)
                 && existing.kind == kind
@@ -2697,6 +3544,7 @@ impl HwRtManager {
             num_descs,
             refs: Mutex::new(None),
             memory: (kind == AsKind::Blas).then(|| Arc::new(BlasMemory::new(alloc_size, &LEDGER))),
+            built: Arc::new(AtomicBool::new(false)),
         });
         {
             let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
@@ -2956,6 +3804,15 @@ impl HwRtManager {
         STATS[11].fetch_add(1, Ordering::Relaxed);
 
         self.show(list, wave.iter().map(|r| (r.dest_va, r.dest_as.shown())).collect());
+        // From when this list is submitted, a build of this wave may be a
+        // refit's source ([`refit_sources_built`]): until then the buffer
+        // holds whatever it last did (nothing, for a new one).
+        let built: Vec<Arc<AtomicBool>> = wave.iter().map(|r| r.dest_as.built.clone()).collect();
+        list.at_submit(move || {
+            for b in &built {
+                b.store(true, Ordering::Release);
+            }
+        });
         let mut builds = 0u64;
         let mut refits = 0u64;
         let mut fallbacks = 0u64;
@@ -2992,11 +3849,13 @@ impl HwRtManager {
         list: &HostList,
         list4: &ID3D12GraphicsCommandList4,
         stage: &mut Vec<u8>,
+        late: &mut Vec<LateFill>,
         prepared: &mut Vec<PreparedBlas<'_>>,
         work: &mut Work,
     ) {
         if prepared.is_empty() {
             stage.clear();
+            late.clear();
             return;
         }
         // The sanitised copies, written by `SANITIZE_HLSL` in unordered
@@ -3017,7 +3876,7 @@ impl HwRtManager {
             // SAFETY: open list, pieces the list holds.
             unsafe { list4.ResourceBarrier(&to_read) };
         }
-        self.flush_blas_waves(list, list4, stage, prepared);
+        self.flush_blas_waves(list, list4, stage, late, prepared);
         let to_uav: Vec<D3D12_RESOURCE_BARRIER> = touched
             .iter()
             .map(|b| {
@@ -3039,15 +3898,21 @@ impl HwRtManager {
         list: &HostList,
         list4: &ID3D12GraphicsCommandList4,
         stage: &mut Vec<u8>,
+        late: &mut Vec<LateFill>,
         prepared: &mut Vec<PreparedBlas<'_>>,
     ) {
         let stage_base = if !stage.is_empty() {
             let bytes = std::mem::take(stage);
+            let fills = std::mem::take(late);
             let len = bytes.len() as u64;
             let Some(buf) = list.plane_upload(len, (0, 0), move |dst| {
-                // SAFETY: `plane_upload` allocated `len` writable bytes.
+                // SAFETY: `plane_upload` allocated `len` writable bytes, and
+                // each late region was reserved inside them.
                 unsafe {
                     std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst as *mut u8, bytes.len());
+                    for fill in &fills {
+                        fill.fill(dst as *mut u8);
+                    }
                 }
             }) else {
                 prepared.clear();
@@ -3122,6 +3987,7 @@ impl HwRtManager {
                     let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
                     if let Some(src_entry) = map.get(&pb.source_va)
                         && src_entry.kind == AsKind::Blas
+                        && source_built(src_entry)
                         && src_entry.allow_update
                         && src_entry.update_scratch > 0
                         && (cur_base_flags & !ALLOW_COMPACT)
@@ -3477,6 +4343,9 @@ impl HwRtManager {
         };
         let started = std::time::Instant::now();
         let mut stage: Vec<u8> = Vec::new();
+        // Regions of `stage` decoded from title memory as the list is
+        // submitted (`LVINUX_HW_RT_LATE_READ`).
+        let mut late: Vec<LateFill> = Vec::new();
         let mut work = Work::default();
         let mut prepared: Vec<PreparedBlas<'_>> = Vec::with_capacity(builds.len().min(64));
         // Destinations this call already gave a structure to: a later request
@@ -3523,6 +4392,7 @@ impl HwRtManager {
                             b,
                             g,
                             &mut stage,
+                            &mut late,
                             &mut work,
                             was_update_req,
                             &mut keyed,
@@ -3575,11 +4445,11 @@ impl HwRtManager {
                 // Cap per-chunk staging buffer at 16 MiB so large initial rehydrate
                 // batches stay friendly to upload-chunk pooling.
                 if stage.len() >= (16 << 20) {
-                    self.flush_blas_batch(list, &list4, &mut stage, &mut prepared, &mut work);
+                    self.flush_blas_batch(list, &list4, &mut stage, &mut late, &mut prepared, &mut work);
                 }
             }
         }
-        self.flush_blas_batch(list, &list4, &mut stage, &mut prepared, &mut work);
+        self.flush_blas_batch(list, &list4, &mut stage, &mut late, &mut prepared, &mut work);
         STATS[12].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
 
@@ -3640,6 +4510,7 @@ impl HwRtManager {
         b: &OwnedBuild,
         g: &OwnedGeometry,
         stage: &mut Vec<u8>,
+        late: &mut Vec<LateFill>,
         work: &mut Work,
         was_update_req: bool,
         keyed: &mut bool,
@@ -3668,44 +4539,68 @@ impl HwRtManager {
         let flip_winding = (vertex_stride & 0x8000) != 0;
         let actual_stride = vertex_stride & 0x7FFF;
 
+        // The decodes below read raw title memory, which a submission the
+        // title made earlier may still hold work that writes. With
+        // `LVINUX_HW_RT_DRAIN` the wait comes first, so what they read is as
+        // of the last executed submission. Nothing of this module's is locked
+        // here (`execute_blas_batch` takes its tables only around them).
+        if drain_wanted() && reads_title_content(vertex_format, index_format, index_buffer) {
+            drain_submitted_work();
+        }
+
         // Where the vertices come from: decoded into `stage` (sane already),
         // or the title's buffer on the card.
         let (mut vfmt, mut host_vb, mut vstride, vb_staged) = if vertex_format == TITLE_QUANT24_VFMT {
-            let Some((vb_off, bias, scale, swizzle, first_pos)) =
-                decode_title_quant24_vb(vertex_buffer, vertex_count, actual_stride, stage)
-            else {
-                static BAD_Q24: AtomicU64 = AtomicU64::new(0);
-                if BAD_Q24.fetch_add(1, Ordering::Relaxed) < 16 {
-                    tracing::warn!(
+            if late_read() {
+                // Structural only: the count the title gave. The header's
+                // bias, scale and swizzle and the vertices are read as the
+                // list is submitted (`LateFill`), so a rebuild cannot bake
+                // bytes from before the submissions that wrote them.
+                let (vb_off, fill) =
+                    stage_quant24_late(stage, vertex_buffer, vertex_count, actual_stride)?;
+                late.push(fill);
+                staged |= 1;
+                // Decoded from title memory: no shadow copy of the source is keyed.
+                *keyed = false;
+                (DXGI_FORMAT_R32G32B32_FLOAT, vb_off, 12u64, true)
+            } else {
+                let Some((vb_off, bias, scale, swizzle, first_pos, extrema)) =
+                    decode_title_quant24_vb(vertex_buffer, vertex_count, actual_stride, stage)
+                else {
+                    static BAD_Q24: AtomicU64 = AtomicU64::new(0);
+                    if BAD_Q24.fetch_add(1, Ordering::Relaxed) < 16 {
+                        tracing::warn!(
+                            rehydrate = b.is_rehydrate,
+                            dest = format_args!("{:#x}", b.dest_va),
+                            vb = format_args!("{vertex_buffer:#x}"),
+                            vertex_count,
+                            actual_stride,
+                            "hwrt: failed to decode the title's quant24 VB; geometry given inactive"
+                        );
+                    }
+                    return None;
+                };
+                STATS[15].fetch_add(u64::from(vertex_count) * 12, Ordering::Relaxed);
+                note_decoded(vertex_buffer, extrema);
+                let qn = STATS[8].fetch_add(1, Ordering::Relaxed);
+                if qn < 6 {
+                    tracing::debug!(
+                        idx = qn,
                         rehydrate = b.is_rehydrate,
                         dest = format_args!("{:#x}", b.dest_va),
-                        vb = format_args!("{vertex_buffer:#x}"),
-                        vertex_count,
-                        actual_stride,
-                        "hwrt: failed to decode the title's quant24 VB; geometry given inactive"
+                        vcount = vertex_count,
+                        swizzle,
+                        bias = ?bias,
+                        scale = ?scale,
+                        v0 = ?first_pos,
+                        "hwrt: decoded the title's quant24 3D vertex buffer"
                     );
                 }
-                return None;
-            };
-            STATS[15].fetch_add(u64::from(vertex_count) * 12, Ordering::Relaxed);
-            let qn = STATS[8].fetch_add(1, Ordering::Relaxed);
-            if qn < 6 {
-                tracing::debug!(
-                    idx = qn,
-                    rehydrate = b.is_rehydrate,
-                    dest = format_args!("{:#x}", b.dest_va),
-                    vcount = vertex_count,
-                    swizzle,
-                    bias = ?bias,
-                    scale = ?scale,
-                    v0 = ?first_pos,
-                    "hwrt: decoded the title's quant24 3D vertex buffer"
-                );
+                staged |= 1;
+                // Decoded from title memory: no shadow copy of the source is keyed.
+                *keyed = false;
+                (DXGI_FORMAT_R32G32B32_FLOAT, vb_off, 12u64, true)
             }
-            staged |= 1;
-            // Decoded from title memory: no shadow copy of the source is keyed.
-            *keyed = false;
-            (DXGI_FORMAT_R32G32B32_FLOAT, vb_off, 12u64, true)
         } else {
             let vfmt = pc_vertex_format(vertex_format);
             let Some(valign) = dxr_vertex_align(vfmt) else {
@@ -3745,7 +4640,20 @@ impl HwRtManager {
             }
             // Decoded on the CPU: triangles out of range are `0,0,0`
             // ([`sane_triangle`]).
-            let decoded = if !b.is_rehydrate {
+            let decoded = if late_read() {
+                // Structural only: the count the title gave. The header
+                // words, packed triangles and vertex indices are read as the
+                // list is submitted (`LateFill`); the triangles past the
+                // buffer's packed count keep their reserved `0,0,0`. The
+                // per-mesh cache is bypassed: its key is the address alone,
+                // so it could not tell a rewritten buffer from the one it
+                // decoded.
+                let (off, fill) =
+                    stage_meshlet_late(stage, index_buffer, index_count, vertex_count, flip_winding)?;
+                late.push(fill);
+                staged |= 2;
+                Some((off, (index_count / 3) * 3))
+            } else if !b.is_rehydrate {
                 // Dynamic/skinned BLASes rebuild every frame with the same
                 // immutable meshlet IB: cache the decoded buffer once.
                 self.cached_meshlet_ib(list, index_buffer, index_count, vertex_count, flip_winding)
@@ -3813,24 +4721,18 @@ impl HwRtManager {
                 } else {
                     None
                 };
-                let scanned_max = if let Some(m) = cached_max {
+                let scanned_max = if late_read() {
+                    // `LVINUX_HW_RT_LATE_READ`: the scan reads buffer
+                    // contents at translation, and its answer (`eff_vc`) is
+                    // baked into the build's `VertexCount` and the clamp
+                    // dispatch recorded now, so it cannot move to submission
+                    // without restructuring the build planner. The title's
+                    // `vertex_count` stands; triangles past it degenerate, as
+                    // before the hint widened anything.
+                    None
+                } else if let Some(m) = cached_max {
                     Some(m)
-                } else if title_readable(index_buffer, ibytes) {
-                    let m: u32 = if ifmt == DXGI_FORMAT_R16_UINT {
-                        // SAFETY: `title_readable` verified `ibytes`.
-                        unsafe { std::slice::from_raw_parts(index_buffer as *const u16, icount as usize) }
-                            .iter()
-                            .copied()
-                            .max()
-                            .map_or(0, u32::from)
-                    } else {
-                        // SAFETY: `title_readable` verified `ibytes`.
-                        unsafe { std::slice::from_raw_parts(index_buffer as *const u32, icount as usize) }
-                            .iter()
-                            .copied()
-                            .max()
-                            .unwrap_or(0)
-                    };
+                } else if let Some(m) = max_index(index_buffer, ibytes, icount, ifmt == DXGI_FORMAT_R16_UINT) {
                     if !b.is_rehydrate {
                         self.validated_ibs.write().unwrap_or_else(|e| e.into_inner()).insert(ib_key, m);
                     }
@@ -3856,6 +4758,7 @@ impl HwRtManager {
                             ranges.push((vertex_buffer, exp_bytes));
                         }
                         eff_vc = exp_vc;
+                        SANITY[6].fetch_add(1, Ordering::Relaxed);
                     } else {
                         // Before, the whole geometry was left out (and those
                         // after it took its `GeometryIndex`): now only its
@@ -3924,11 +4827,9 @@ impl HwRtManager {
                 let tx = sh.gpu(transform3x4);
                 if tx.is_multiple_of(16) {
                     tx
-                } else if title_readable(transform3x4, 48) {
+                } else if let Some(tx_bytes) = transform_bytes(transform3x4) {
                     let tx_off = align_stage(stage);
-                    // SAFETY: `title_readable(transform3x4, 48)` verified.
-                    let slice = unsafe { std::slice::from_raw_parts(transform3x4 as *const u8, 48) };
-                    stage.extend_from_slice(slice);
+                    stage.extend_from_slice(&tx_bytes);
                     staged |= 4;
                     tx_off
                 } else {
@@ -4924,7 +5825,14 @@ pub(crate) fn title_memory_freed_many(ranges: &[(u64, u64)]) {
     mgr.lru.lock().unwrap_or_else(|e| e.into_inner()).forget(gone);
     {
         let mut ibs = mgr.decoded_ibs.write().unwrap_or_else(|e| e.into_inner());
+        let before = ibs.len();
         ibs.retain(|&(ib_va, ..), _| !gone(ib_va));
+        let dropped = before - ibs.len();
+        if dropped > 0 {
+            // A cached decode whose title memory is gone, counted for the
+            // report line (`STATS[17]`).
+            STATS[17].fetch_add(dropped as u64, Ordering::Relaxed);
+        }
     }
     {
         let mut vibs = mgr.validated_ibs.write().unwrap_or_else(|e| e.into_inner());
@@ -5112,6 +6020,26 @@ mod tests {
         }
     }
 
+    /// `LVINUX_HW_RT_EDGE`: the per-geometry extrema the periodic report reads
+    /// — largest |component| and the AABB's extent per axis — including a
+    /// vertex far outside the rest.
+    #[test]
+    fn the_extrema_give_the_largest_component_and_the_extent_per_axis() {
+        use super::Extrema;
+        let mut e = Extrema::new();
+        for p in [[0.0, 0.0, 0.0], [1.0, 2.0, 3.0], [-4.0, 0.5, 1.0]] {
+            e.add(p);
+        }
+        assert_eq!(e.max_abs, 4.0, "the largest |component| is the -4");
+        assert_eq!(e.extent(), [5.0, 2.0, 3.0], "x -4..1, y 0..2, z 0..3");
+        e.add([1e4, -1e4, 2.0]);
+        assert_eq!(e.max_abs, 1e4, "one far vertex moves the largest |component|");
+        assert_eq!(e.extent(), [10_004.0, 10_002.0, 3.0], "and the box with it");
+        e.add([f32::NAN; 3]);
+        assert_eq!(e.extent(), [10_004.0, 10_002.0, 3.0], "an insane vertex is left out");
+        assert!(Extrema::new().extent().iter().all(|&x| x == 0.0), "no vertex: no box");
+    }
+
     #[test]
     fn triangles_naming_a_vertex_past_the_count_become_0_0_0_in_their_place() {
         assert_eq!(sane_triangle([0, 1, 2], 3), [0, 1, 2]);
@@ -5274,6 +6202,177 @@ mod tests {
         unsafe { VirtualFree(base as _, 0, MEM_RELEASE) };
     }
 
+    /// `LVINUX_HW_RT_SOFT_READS`: the decodes from copies give exactly what
+    /// the reads in place give for the same bytes (quant24 vertices, a
+    /// meshlet index buffer, 16- and 32-bit indices, a transform).
+    #[test]
+    fn the_decodes_from_copies_give_what_the_reads_in_place_give() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        // SAFETY: plain allocation, freed below.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 3 << 12, MEM_RESERVE, PAGE_READWRITE) } as u64;
+        assert_ne!(base, 0);
+        // SAFETY: inside the reservation.
+        assert!(!unsafe { VirtualAlloc(base as _, 3 << 12, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        let put = |at: u64, bytes: &[u8]| {
+            // SAFETY: the whole reservation is committed and ours.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len()) };
+        };
+
+        // A quant24 buffer: bias [1, 2, 3], swizzle 1, scale [.5, .25, .125];
+        // three vertices whose 24-24-16 words give (5, 3, 5), (9, 4, 3) and
+        // (1, 2, 3) unswizzled.
+        let vb = base + 0x100;
+        let mut quant = Vec::new();
+        for f in [1.0f32, 2.0, 3.0] {
+            quant.extend_from_slice(&f.to_le_bytes());
+        }
+        quant.extend_from_slice(&1u32.to_le_bytes());
+        for f in [0.5f32, 0.25, 0.125, 0.0] {
+            quant.extend_from_slice(&f.to_le_bytes());
+        }
+        for (w0, w1) in [(2052u32, 1_048_576u32), (4104, 0), (0, 0)] {
+            quant.extend_from_slice(&w0.to_le_bytes());
+            quant.extend_from_slice(&w1.to_le_bytes());
+        }
+        assert_eq!(quant.len(), 0x20 + 24, "the header and three 8-byte vertices");
+        put(vb - 0x20, &quant);
+        let mut copied = Vec::new();
+        let mut in_place = Vec::new();
+        let from_copy = super::decode_title_quant24_vb_read(vb, 3, 8, &mut copied);
+        let from_map = super::decode_title_quant24_vb_in_place(vb, 3, 8, &mut in_place);
+        assert_eq!(from_copy.flatten(), from_map, "the same answer");
+        assert_eq!(copied, in_place, "the same positions, byte for byte");
+        assert_eq!(copied.len(), 36);
+        let first = from_map.unwrap().4;
+        assert_eq!(first, [3.0, 5.0, 5.0], "swizzle 1: [b, c, a]");
+        let extrema = from_copy.flatten().unwrap().5;
+        assert_eq!(extrema.extent(), [2.0, 2.0, 8.0], "the box of [3,5,5], [4,3,9], [2,3,1]");
+        assert_eq!(extrema.max_abs, 9.0, "the 9 in the second vertex's z");
+
+        // A meshlet index buffer: two meshlets (first indices 100 and 200),
+        // three triangles decoded of the four packed.
+        let mesh = base + 0x600;
+        let mut ib = Vec::new();
+        for w in [
+            2u32, 4, // meshlets, packed triangles
+            0, // (bytes 8..12 are not read)
+            0, 100, 0, 0, // meshlet 0: first index 100
+            0, 200, 0, 0, // meshlet 1: first index 200
+            32_896, 2_113_538, 82_435, 0, // the packed triangles
+        ] {
+            ib.extend_from_slice(&w.to_le_bytes());
+        }
+        ib.extend((0..203u16).flat_map(|i| i.to_le_bytes()));
+        put(mesh, &ib);
+        let mut copied = Vec::new();
+        let mut in_place = Vec::new();
+        let from_copy = super::decode_title_meshlet_ib_read(mesh, 9, 1000, false, &mut copied);
+        let from_map = super::decode_title_meshlet_ib_in_place(mesh, 9, 1000, false, &mut in_place);
+        assert_eq!(from_copy.flatten(), from_map, "the same answer");
+        assert_eq!(copied, in_place, "the same triangles, byte for byte");
+        let triangles: Vec<u32> = copied.chunks_exact(2).map(|c| u32::from(u16::from_le_bytes([c[0], c[1]]))).collect();
+        assert_eq!(triangles, [100, 101, 102, 202, 200, 201, 103, 104, 105]);
+
+        // The largest index, both ways, 16- and 32-bit.
+        let idx16 = base + 0x900;
+        put(idx16, &[5u16, 900, 7, 3].iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<_>>());
+        let idx32 = base + 0x940;
+        put(idx32, &[5u32, 123_456, 7].iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<_>>());
+        assert_eq!(super::max_index_read(idx16, 8, 4, true), Some(900));
+        assert_eq!(super::max_index_in_place(idx16, 8, 4, true), Some(900));
+        assert_eq!(super::max_index_read(idx32, 12, 3, false), Some(123_456));
+        assert_eq!(super::max_index_in_place(idx32, 12, 3, false), Some(123_456));
+        assert_eq!(super::max_index(idx16, 8, 4, true), Some(900), "the switch's path too");
+
+        // A transform, byte for byte.
+        let tx = base + 0x980;
+        let tx_bytes: [u8; 48] = (0..48u8).collect::<Vec<_>>().try_into().unwrap();
+        put(tx, &tx_bytes);
+        assert_eq!(super::transform_read(tx), super::transform_in_place(tx));
+        assert_eq!(super::transform_read(tx), Some(tx_bytes));
+        assert_eq!(super::transform_bytes(tx), Some(tx_bytes));
+
+        // SAFETY: our reservation.
+        unsafe { VirtualFree(base as _, 0, MEM_RELEASE) };
+    }
+
+    /// `LVINUX_HW_RT_SOFT_READS`: a copy refused over a page that is not
+    /// there returns `None`, which is what sends the caller to the read in
+    /// place; that read decodes the triangle above its readable pages as
+    /// degenerate, as before.
+    #[test]
+    fn a_copy_refused_over_an_absent_page_falls_back_to_the_read_in_place() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        // Three pages reserved, the first two committed.
+        // SAFETY: plain allocation, freed below.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 3 << 12, MEM_RESERVE, PAGE_READWRITE) } as u64;
+        assert_ne!(base, 0);
+        // SAFETY: inside the reservation.
+        assert!(!unsafe { VirtualAlloc(base as _, 2 << 12, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        // One meshlet whose first vertex index is 4000: the indices its one
+        // triangle names run past the second committed page, where the read
+        // in place stops (the third page is not there).
+        let mesh = base + 0x100;
+        let ib: Vec<u8> = [1u32, 1, 0, 0, 4000, 0, 0, 32_896]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        // SAFETY: inside the first committed page.
+        unsafe { std::ptr::copy_nonoverlapping(ib.as_ptr(), mesh as *mut u8, ib.len()) };
+        let mut copied = Vec::new();
+        assert!(
+            super::decode_title_meshlet_ib_read(mesh, 3, 5000, false, &mut copied).is_none(),
+            "the copy crosses into the third page, so it is refused"
+        );
+        let mut in_place = Vec::new();
+        let from_map = super::decode_title_meshlet_ib_in_place(mesh, 3, 5000, false, &mut in_place);
+        assert_eq!(from_map, Some((0, 3)), "the read in place still decodes the triangle");
+        assert_eq!(in_place, [0u8; 6], "as degenerate: past its readable pages");
+        // SAFETY: our reservation.
+        unsafe { VirtualFree(base as _, 0, MEM_RELEASE) };
+    }
+
+    /// `LVINUX_HW_RT_TLAS_FRESH` / `LVINUX_HW_RT_BLAS_FRESH`: with either on,
+    /// every build of that kind of address makes a buffer of its own; with
+    /// both off the second rebuilds the first in place.
+    #[test]
+    fn a_fresh_build_of_either_kind_gets_a_buffer_of_its_own() {
+        use super::{AsKind, reuse_in_place};
+        // Two builds of one address of `kind`: each may take the buffer
+        // already there only when `reuse_in_place` says so; each that may not
+        // makes a new buffer (a distinct address).
+        let buffers = |fresh: bool, kind: AsKind, builds: usize| {
+            let mut made = Vec::new();
+            for build in 0..builds {
+                if build == 0 || !reuse_in_place(false, kind, fresh) {
+                    made.push(build as u64);
+                }
+            }
+            made
+        };
+        assert_eq!(buffers(true, AsKind::Tlas, 2), vec![0, 1], "two TLAS builds, two buffers");
+        assert_eq!(buffers(true, AsKind::Blas, 2), vec![0, 1], "two BLAS builds, two buffers");
+        assert_eq!(buffers(false, AsKind::Tlas, 2), vec![0], "the second rebuilds in place");
+        assert_eq!(buffers(false, AsKind::Blas, 2), vec![0], "the second rebuilds in place");
+        assert!(!reuse_in_place(true, AsKind::Tlas, false), "a request that must be new is");
+        assert!(!reuse_in_place(true, AsKind::Blas, false), "for either kind");
+    }
+
+    /// `LVINUX_HW_RT_REFIT_BUILT`: a refit may read only a source whose build
+    /// was submitted; an unbuilt one is built anew instead.
+    #[test]
+    fn a_refit_reads_only_a_source_whose_build_was_sent() {
+        use super::refit_may_read;
+        assert!(!refit_may_read(false, true), "recorded, not sent: built anew instead");
+        assert!(refit_may_read(true, true), "sent: a refit may read it");
+        assert!(refit_may_read(false, false), "switch off: any source, as before");
+        assert!(refit_may_read(true, false));
+    }
+
     #[test]
     fn the_budget_is_a_tenth_of_the_cards_capped_at_1_5_gb() {
         assert_eq!(blas_budget(0), 256 << 20, "unknown: the least");
@@ -5410,5 +6509,133 @@ mod tests {
         let wanted = lru.take_wanted();
         assert_eq!(wanted.len(), 1);
         assert_eq!(wanted[0].1.dest_va, 0xC);
+    }
+
+    /// `LVINUX_HW_RT_DRAIN` / `LVINUX_HW_RT_LATE_READ`: exactly `1` turns a
+    /// switch here on; unset, `0` and anything else leave it off.
+    #[test]
+    fn a_switch_here_is_on_only_for_exactly_one() {
+        use std::ffi::OsStr;
+        assert!(!super::switched_on(None), "unset");
+        for value in ["0", "true", "yes", "01", " 1", "1 ", "2", ""] {
+            assert!(!super::switched_on(Some(OsStr::new(value))), "{value:?}");
+        }
+        assert!(super::switched_on(Some(OsStr::new("1"))), "1");
+    }
+
+    /// `LVINUX_HW_RT_DRAIN`: the geometries whose translation reads title
+    /// memory — quant24 vertices, meshlet indices, a plain index buffer's
+    /// hint — are the ones the drain comes before.
+    #[test]
+    fn a_geometry_that_reads_title_content_is_the_one_drained() {
+        use super::{TITLE_MESHLET_IFMT, TITLE_QUANT24_VFMT, reads_title_content};
+        assert!(reads_title_content(TITLE_QUANT24_VFMT, 0, 0), "quant24 vertices");
+        assert!(reads_title_content(0, TITLE_MESHLET_IFMT, 0), "meshlet indices");
+        assert!(reads_title_content(0, 0, 0x1000), "a plain index buffer's hint");
+        assert!(reads_title_content(TITLE_QUANT24_VFMT, TITLE_MESHLET_IFMT, 0), "both");
+        assert!(!reads_title_content(0, 0, 0), "no buffer read: not waited for");
+    }
+
+    /// `LVINUX_HW_RT_LATE_READ`: with the switch on, a quant24 vertex buffer
+    /// and a meshlet index buffer are not read at translation — their regions
+    /// are reserved from the title's counts and zeroed — and the fill that
+    /// runs as the list is submitted writes what the translation-time decode
+    /// would have. A meshlet buffer with fewer packed triangles than the
+    /// count asks for keeps the rest `0,0,0`, and a region whose title memory
+    /// cannot be read stays zeroed rather than the geometry being left out.
+    #[test]
+    fn a_late_read_fills_what_the_translation_time_decode_gives() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        // SAFETY: the two names are read by this module's switches alone and
+        // no other test asks for them; the values are set before the switches
+        // cache (their first read is below).
+        unsafe {
+            std::env::set_var("LVINUX_HW_RT_LATE_READ", "1");
+            std::env::set_var("LVINUX_HW_RT_DRAIN", "1");
+        }
+        assert!(super::late_read(), "LVINUX_HW_RT_LATE_READ=1");
+        assert!(super::drain_wanted(), "LVINUX_HW_RT_DRAIN=1");
+
+        // SAFETY: plain allocation, freed below.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 3 << 12, MEM_RESERVE, PAGE_READWRITE) } as u64;
+        assert_ne!(base, 0);
+        // SAFETY: inside the reservation.
+        assert!(!unsafe { VirtualAlloc(base as _, 3 << 12, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        let put = |at: u64, bytes: &[u8]| {
+            // SAFETY: the whole reservation is committed and ours.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len()) };
+        };
+
+        // The quant24 buffer of `the_decodes_from_copies_give_...`: bias
+        // [1, 2, 3], swizzle 1, scale [.5, .25, .125], three vertices.
+        let vb = base + 0x100;
+        let mut quant = Vec::new();
+        for f in [1.0f32, 2.0, 3.0] {
+            quant.extend_from_slice(&f.to_le_bytes());
+        }
+        quant.extend_from_slice(&1u32.to_le_bytes());
+        for f in [0.5f32, 0.25, 0.125, 0.0] {
+            quant.extend_from_slice(&f.to_le_bytes());
+        }
+        for (w0, w1) in [(2052u32, 1_048_576u32), (4104, 0), (0, 0)] {
+            quant.extend_from_slice(&w0.to_le_bytes());
+            quant.extend_from_slice(&w1.to_le_bytes());
+        }
+        put(vb - 0x20, &quant);
+        let mut stage = Vec::new();
+        let (off, fill) = super::stage_quant24_late(&mut stage, vb, 3, 8).expect("reserved");
+        assert_eq!(off, 0);
+        assert_eq!(stage.len(), 36, "three vertices of 12 bytes, from the count alone");
+        assert!(stage.iter().all(|&b| b == 0), "nothing read at translation");
+        let mut upload = stage.clone();
+        // SAFETY: the reserved region is inside `upload`.
+        unsafe { fill.fill(upload.as_mut_ptr()) };
+        let mut direct = Vec::new();
+        super::decode_title_quant24_vb(vb, 3, 8, &mut direct).expect("decoded");
+        assert_eq!(direct.len(), 36);
+        assert_eq!(upload, direct, "the fill gives the decode's bytes, byte for byte");
+
+        // Two meshlets, two packed triangles of the three the count asks for:
+        // the third keeps its reserved 0,0,0.
+        let mesh = base + 0x600;
+        let mut ib = Vec::new();
+        for w in [2u32, 2, 0, 0, 100, 0, 0, 0, 200, 0, 0, 32_896, 2_113_538] {
+            ib.extend_from_slice(&w.to_le_bytes());
+        }
+        ib.extend((0..203u16).flat_map(|i| i.to_le_bytes()));
+        put(mesh, &ib);
+        let mut stage = Vec::new();
+        let (off, fill) = super::stage_meshlet_late(&mut stage, mesh, 9, 1000, false).expect("reserved");
+        assert_eq!(off, 0);
+        assert_eq!(stage.len(), 18, "three triangles of 6 bytes, from the count alone");
+        assert!(stage.iter().all(|&b| b == 0), "nothing read at translation");
+        let mut upload = stage.clone();
+        // SAFETY: the reserved region is inside `upload`.
+        unsafe { fill.fill(upload.as_mut_ptr()) };
+        let mut direct = Vec::new();
+        super::decode_title_meshlet_ib(mesh, 9, 1000, false, &mut direct).expect("decoded");
+        assert_eq!(direct.len(), 12, "two packed triangles of the three asked for");
+        assert_eq!(&upload[..12], direct.as_slice(), "the fill gives the decode's triangles");
+        assert_eq!(&upload[12..], &[0u8; 6], "the triangle past the packed count stays 0,0,0");
+
+        // A title buffer whose page is not there: the region stays as it was
+        // reserved (zeros), every vertex at the origin.
+        // SAFETY: plain reservation, freed below; nothing is committed.
+        let gone = unsafe { VirtualAlloc(std::ptr::null(), 1 << 12, MEM_RESERVE, PAGE_READWRITE) } as u64;
+        assert_ne!(gone, 0);
+        let mut stage = Vec::new();
+        let (_, fill) = super::stage_quant24_late(&mut stage, gone + 0x100, 3, 8).expect("reserved");
+        let mut upload = stage.clone();
+        // SAFETY: the reserved region is inside `upload`.
+        unsafe { fill.fill(upload.as_mut_ptr()) };
+        assert_eq!(upload, vec![0u8; 36], "unreadable title memory: the vertices stay 0,0,0");
+
+        // SAFETY: our reservations.
+        unsafe {
+            VirtualFree(base as _, 0, MEM_RELEASE);
+            VirtualFree(gone as _, 0, MEM_RELEASE);
+        }
     }
 }

@@ -1290,11 +1290,26 @@ fn once() -> bool {
     *ON.get_or_init(|| std::env::var_os("LVINUX_TEXTURE_ONCE").is_none_or(|v| v != "0"))
 }
 
-/// A 128-bit digest of `bytes`, to tell a texture's memory changed: four
-/// lanes of folded multiplications over 64 bytes at a time. (Not a
-/// cryptographic one, which took 0.27 ms a megabyte, four times the detiling
-/// it was to spare; nobody makes up textures to collide.)
+/// A 128-bit digest of `bytes`, to tell a texture's memory changed: AES-NI
+/// rounds over 128 bytes at a time where the processor has them
+/// ([`digest_aes`]), the folded-multiply form ([`digest_folded`]) otherwise.
+/// (Not a cryptographic one, which took 0.27 ms a megabyte, four times the
+/// detiling it was to spare; nobody makes up textures to collide.) The two
+/// forms give different values for the same bytes; nothing holds a digest
+/// across processes or builds, so both sides in one run always agree.
 pub(crate) fn digest(bytes: &[u8]) -> Digest {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("aes") {
+        // SAFETY: the processor has AES-NI (just detected).
+        return unsafe { digest_aes(bytes) };
+    }
+    digest_folded(bytes)
+}
+
+/// The folded-multiply digest: four lanes of folded multiplications over 64
+/// bytes at a time, and the length mixed into the result. Deterministic and
+/// RAM-only like [`digest_aes`], whose values it does not match.
+fn digest_folded(bytes: &[u8]) -> Digest {
     const K: [u64; 8] = [
         0xa076_1d64_78bd_642f,
         0xe703_7ed1_a0b4_28db,
@@ -1336,6 +1351,56 @@ pub(crate) fn digest(bytes: &[u8]) -> Digest {
     let low = fold(lanes[0] ^ K[1], lanes[1] ^ len) ^ fold(lanes[2] ^ K[3], lanes[3] ^ K[5]);
     let high = fold(lanes[0].rotate_left(32) ^ K[6], lanes[2] ^ len) ^ fold(lanes[1].rotate_left(32) ^ K[7], lanes[3] ^ K[2]);
     Digest(u128::from(low) << 64 | u128::from(high))
+}
+
+/// [`digest`] with AES-NI: eight independent 128-bit lanes, each advanced by
+/// one `_mm_aesenc_si128` round per 128-byte block, then folded together with
+/// two more rounds and the length. Ported from Leila V2 (`82424d1`
+/// `engine/patches/0003.patch:198-239`, "Faster texture checks"); the house
+/// dispatch shape is [`crate::shadow::merge_piece`]'s.
+///
+/// # Safety
+/// The processor must have AES-NI.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "aes,sse2")]
+unsafe fn digest_aes(bytes: &[u8]) -> Digest {
+    use std::arch::x86_64::{__m128i, _mm_aesenc_si128, _mm_loadu_si128, _mm_set_epi64x, _mm_storeu_si128, _mm_xor_si128};
+    // Eight round keys from a splitmix-style expansion.
+    let key = |i: u64| {
+        let a = (i + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let b = (a ^ a >> 31).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let c = (b ^ b >> 27).wrapping_mul(0x94d0_49bb_1331_11eb);
+        _mm_set_epi64x((c ^ c >> 31) as i64, (b ^ b >> 29) as i64)
+    };
+    let mut lanes: [__m128i; 8] = std::array::from_fn(|i| key(i as u64));
+    let mut take = |block: &[u8; 128]| {
+        for (i, lane) in lanes.iter_mut().enumerate() {
+            // SAFETY: lane `i` is block[16i..16i+16], inside the 128-byte
+            // block; the load is unaligned by design.
+            let word = unsafe { _mm_loadu_si128(block.as_ptr().add(16 * i).cast()) };
+            *lane = _mm_aesenc_si128(*lane, word);
+        }
+    };
+    let mut blocks = bytes.chunks_exact(128);
+    for block in &mut blocks {
+        take(block.try_into().expect("chunks_exact yields 128 bytes"));
+    }
+    // The remainder is zero-padded and always stepped, even when empty, so
+    // the digest never hashes nothing (as the folded form does).
+    let rest = blocks.remainder();
+    let mut last = [0u8; 128];
+    last[..rest.len()].copy_from_slice(rest);
+    take(&last);
+    let mut all = _mm_set_epi64x(bytes.len() as i64, !(bytes.len() as i64));
+    for (i, lane) in lanes.iter().enumerate() {
+        let own = _mm_aesenc_si128(_mm_aesenc_si128(*lane, key(8 + i as u64)), key(16 + i as u64));
+        all = _mm_xor_si128(all, own);
+    }
+    let all = _mm_aesenc_si128(_mm_aesenc_si128(all, key(24)), key(25));
+    let mut out = [0u8; 16];
+    // SAFETY: writing 16 bytes into our own array.
+    unsafe { _mm_storeu_si128(out.as_mut_ptr().cast(), all) };
+    Digest(u128::from_le_bytes(out))
 }
 
 /// See [`digest`].
@@ -3840,18 +3905,17 @@ mod allocation_costs {
         }
     }
 
-    /// The digest tells every length and every changed byte apart, zeros
-    /// among them.
-    #[test]
-    fn a_digest_tells_bytes_apart() {
-        use super::digest;
+    /// The bytes the digest tests probe with: every zero prefix up to 400
+    /// bytes (every length), one changed byte at a time, and every adjacent
+    /// swap of a patterned text.
+    fn digest_corpus() -> Vec<Vec<u8>> {
         let zeros = [0u8; 400];
-        let mut seen: Vec<super::Digest> = (0..400).map(|n| digest(&zeros[..n])).collect();
+        let mut corpus: Vec<Vec<u8>> = (0..400).map(|n| zeros[..n].to_vec()).collect();
         for at in 0..400 {
             for value in [1u8, 0x80, 0xff] {
-                let mut bytes = zeros;
+                let mut bytes = zeros.to_vec();
                 bytes[at] = value;
-                seen.push(digest(&bytes));
+                corpus.push(bytes);
             }
         }
         let text: Vec<u8> = (0..400u32).map(|i| ((i * 37) >> 2) as u8).collect();
@@ -3859,15 +3923,91 @@ mod allocation_costs {
             let mut bytes = text.clone();
             bytes.swap(at, at + 1);
             if bytes != text {
-                seen.push(digest(&bytes));
+                corpus.push(bytes);
             }
         }
-        seen.push(digest(&text));
+        corpus.push(text);
+        corpus
+    }
+
+    /// Every entry of [`digest_corpus`] gets its own digest from `digest`.
+    fn tells_the_corpus_apart(digest: impl Fn(&[u8]) -> super::Digest) -> usize {
+        let mut seen: Vec<super::Digest> = digest_corpus().iter().map(|bytes| digest(bytes)).collect();
         let n = seen.len();
         seen.sort_unstable_by_key(|d| d.0);
         seen.dedup();
-        assert_eq!(seen.len(), n);
-        assert_eq!(digest(&text), digest(&text.clone()));
+        assert_eq!(seen.len(), n, "two corpus entries share a digest");
+        n
+    }
+
+    /// The digest tells every length and every changed byte apart, zeros
+    /// among them, whichever form the dispatcher picked.
+    #[test]
+    fn a_digest_tells_bytes_apart() {
+        tells_the_corpus_apart(super::digest);
+        let text: Vec<u8> = (0..400u32).map(|i| ((i * 37) >> 2) as u8).collect();
+        assert_eq!(super::digest(&text), super::digest(&text.clone()));
+    }
+
+    /// The AES-NI form tells the same corpus apart as the folded form, is
+    /// what [`super::digest`] returns on a processor with AES-NI, and is
+    /// deterministic. (The two forms' values differ; nothing keeps one.)
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn the_aes_digest_tells_bytes_apart_too() {
+        assert!(
+            std::arch::is_x86_feature_detected!("aes"),
+            "this test forces the AES-NI digest, and this processor has none"
+        );
+        tells_the_corpus_apart(super::digest_folded);
+        // SAFETY: AES-NI detected above.
+        tells_the_corpus_apart(|bytes| unsafe { super::digest_aes(bytes) });
+        let text: Vec<u8> = (0..400u32).map(|i| ((i * 37) >> 2) as u8).collect();
+        // SAFETY: AES-NI detected above.
+        assert_eq!(super::digest(&text), unsafe { super::digest_aes(&text) }, "the dispatcher did not take the AES-NI path");
+        // SAFETY: AES-NI detected above.
+        assert_eq!(unsafe { super::digest_aes(&text) }, unsafe { super::digest_aes(&text.clone()) });
+    }
+
+    /// A measurement, not a check: the folded digest against the AES-NI one
+    /// over 64 MiB of mixed bytes, one thread. Measured on the dev profile
+    /// under Wine 11.23 on 2026-12-06; see the printed line.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn the_aes_digest_is_faster_than_the_folded_one() {
+        assert!(std::arch::is_x86_feature_detected!("aes"), "this measures the AES-NI digest; this processor has none");
+        const LEN: usize = 64 << 20;
+        let mut bytes = vec![0u8; LEN];
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        for chunk in bytes.chunks_mut(8) {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let word = seed.to_le_bytes();
+            chunk.copy_from_slice(&word[..chunk.len()]);
+        }
+        let time = |digest: &dyn Fn(&[u8]) -> super::Digest| {
+            let mut best = f64::INFINITY;
+            for _ in 0..3 {
+                let began = std::time::Instant::now();
+                std::hint::black_box(digest(std::hint::black_box(&bytes)));
+                best = best.min(began.elapsed().as_secs_f64() * 1e3);
+            }
+            best
+        };
+        let folded = time(&super::digest_folded);
+        let aes_digest = |bytes: &[u8]| unsafe { super::digest_aes(bytes) };
+        let aes = time(&aes_digest);
+        println!(
+            "digest over {} MiB: folded {folded:.1} ms ({:.2} GB/s), aes-ni {aes:.1} ms ({:.2} GB/s), {:.2}x",
+            LEN >> 20,
+            LEN as f64 / (folded * 1e6),
+            LEN as f64 / (aes * 1e6),
+            folded / aes
+        );
+        // SAFETY: AES-NI detected above.
+        assert_eq!(super::digest(&bytes), unsafe { super::digest_aes(&bytes) });
     }
 
     /// What a texture met for the first time costs, by step, in

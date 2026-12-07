@@ -1,5 +1,14 @@
 //! `lvinux warm`: host pipelines made ahead of a run (`known_pipelines`), in
 //! processes of their own: a compiler that crashes or hangs costs one pipeline.
+//!
+//! Hardware ray tracing has no separate path here, because the layer creates
+//! no ray tracing state objects (`CreateStateObject`/`DispatchRays` appear
+//! only in `replay`): `hwrt` builds BLAS/TLAS and the translator lifts the
+//! title's traversal loops to `RayQuery` inside ordinary compute and graphics
+//! programs. Those pipelines are in the same book and are made here like every
+//! other one. `LVINUX_HW_RT` is part of the translation key, so a warm for a
+//! run with hardware ray tracing must be given the switch too; play's preload
+//! inherits it, and a warm run by hand says when it is on.
 
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
@@ -163,6 +172,14 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     // (A first preload on a PC no run has written pipelines down on yet: none known.)
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     lvinux_hle::known_pipelines::use_translations(dir.with_file_name("shaders"));
+    // The RT shaders are in this book as ordinary compute and graphics
+    // pipelines (see the module doc); the switch is part of the translation
+    // key, so say when this warm makes that variant.
+    if lvinux_shader::emit::hw_rt() {
+        println!(
+            "Hardware ray tracing on: the RT shaders are compute and graphics pipelines lifted to RayQuery, warmed here like every other pipeline."
+        );
+    }
     // The driver keeps what is made here by program path and card: made by
     // another copy of this program, or on the other card of a PC with two, a
     // pipeline is not made for this one (v2026.11.27.8 made them all on an RTX

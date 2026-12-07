@@ -10,6 +10,22 @@ use std::collections::{BTreeMap, HashMap};
 pub mod census;
 pub mod opt;
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: what the modules written on this thread serialised, as their
+    /// records were built: the PARAMATTR group payloads, and every `BINARY`
+    /// record's `(opcode, fast-math flags, operand count)`. Written modules
+    /// are the only place these can be read back (there is no bitcode reader).
+    static WRITTEN_RECORDS: std::cell::RefCell<(Vec<Vec<u64>>, Vec<(u64, u8, usize)>)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+}
+
+/// Tests only: [`WRITTEN_RECORDS`] of this thread, emptied.
+#[cfg(test)]
+pub(crate) fn take_written_records() -> (Vec<Vec<u64>>, Vec<(u64, u8, usize)>) {
+    WRITTEN_RECORDS.with(|r| std::mem::take(&mut *r.borrow_mut()))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);
 
@@ -175,6 +191,10 @@ enum Op {
 struct Inst {
     ty: Ty,
     op: Op,
+    /// LLVM 3.7 fast-math flags on a floating-point `Bin` (0: none). Written
+    /// only for a `Float` result ([`Module::bin_flags`]; this module has no
+    /// `half` type, f16 values travelling in i32 lanes).
+    flags: u8,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -235,6 +255,9 @@ pub(crate) struct Module {
     tags: HashMap<u32, Tag>,
     /// A block that was closed by a meet: later instructions aimed at it belong in the continuation.
     redirect: HashMap<usize, usize>,
+    /// `fp32-denorm-mode` for the entry's attribute group ([`super::f32_denorm`]);
+    /// none writes no attribute, leaving the driver to pick, as before.
+    pub f32_denorm: Option<&'static str>,
 }
 
 impl Module {
@@ -530,7 +553,7 @@ impl Module {
     fn push(&mut self, block: usize, ty: Ty, op: Op) -> V {
         let block = self.follow(block);
         let i = self.insts.len() as u32;
-        self.insts.push(Inst { ty, op });
+        self.insts.push(Inst { ty, op, flags: 0 });
         // Terminators are kept apart, so a block can still grow at its end.
         self.blocks[block].body.push(i);
         V::Inst(i)
@@ -539,6 +562,22 @@ impl Module {
     pub fn bin(&mut self, block: usize, op: Bin, a: V, b: V) -> V {
         let ty = self.type_of(a);
         self.push(block, ty, Op::Bin(op, a, b))
+    }
+
+    /// [`Self::bin`] with LLVM fast-math flags on the result ([`super::fast_math`]).
+    pub fn bin_flags(&mut self, block: usize, op: Bin, a: V, b: V, flags: u8) -> V {
+        let v = self.bin(block, op, a, b);
+        if flags != 0 {
+            self.set_flags(v, flags);
+        }
+        v
+    }
+
+    /// Sets (or clears, with 0) the fast-math flags of an instruction.
+    pub fn set_flags(&mut self, v: V, flags: u8) {
+        if let V::Inst(i) = v {
+            self.insts[i as usize].flags = flags;
+        }
     }
     pub fn cast(&mut self, block: usize, op: Cast, v: V, to: Ty) -> V {
         self.push(block, to, Op::Cast(op, v))
@@ -574,6 +613,7 @@ impl Module {
         self.insts.push(Inst {
             ty,
             op: Op::Phi(Vec::new()),
+            flags: 0,
         });
         self.blocks[block].phis.push(i);
         V::Inst(i)
@@ -625,6 +665,82 @@ impl Module {
     }
     pub fn terminate(&mut self, block: usize, t: Term) {
         self.blocks[block].term = Some(t);
+    }
+
+    /// `LVINUX_JOIN_EDGES` (off by default, [`super::join_edges`]):
+    /// [`Self::skip_empty_edges`] where the translator asks for it. `shader::Shader::finish`
+    /// calls this before [`Self::single_latches`].
+    pub fn maybe_skip_empty_edges(&mut self) {
+        if super::join_edges() {
+            self.skip_empty_edges();
+        }
+    }
+
+    /// `LVINUX_JOIN_EDGES` (off by default, [`super::join_edges`]): a block with no phi and no
+    /// instruction that only jumps on -- the lowering gives every forward edge into a join a
+    /// block of its own for what it computes on that edge, and most stay empty -- is left out:
+    /// the block before it goes straight on and the target's phis name that block. A loop whose
+    /// exits all lead to one join then has one exit block, as DXC's code has, not one empty
+    /// block per exit, which the AMD compiler joined behind per-lane flags (144 -> 72 VGPRs,
+    /// 96 -> 45). Not where the block before already reaches the target (its two sides would
+    /// become one block with two values), nor for the entry. Exact: no instruction moves. A
+    /// block left out keeps no way in, so [`Self::write`] (laid out from the entry) leaves it
+    /// out; its terminator is cleared rather than made a return, so the return split and unify
+    /// never see it. Ported from larp ca64b8f (`LARP_JOIN_EDGES`; verified at FETCH_HEAD
+    /// bb5ca5b).
+    pub fn skip_empty_edges(&mut self) {
+        let n = self.blocks.len();
+        let reached = {
+            let mut seen = vec![false; n];
+            let mut stack = Vec::new();
+            if n > 0 {
+                seen[0] = true;
+                stack.push(0usize);
+            }
+            while let Some(b) = stack.pop() {
+                for &s in self.successors(b).iter() {
+                    if !seen[s] {
+                        seen[s] = true;
+                        stack.push(s);
+                    }
+                }
+            }
+            seen
+        };
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for b in (0..n).filter(|&b| reached[b]) {
+            for &s in self.successors(b).iter() {
+                preds[s].push(b);
+            }
+        }
+        for t in 1..n {
+            if !reached[t] || !self.blocks[t].phis.is_empty() || !self.blocks[t].body.is_empty() {
+                continue;
+            }
+            let Some(Term::Br(target)) = self.blocks[t].term else {
+                continue;
+            };
+            let [p] = preds[t][..] else { continue };
+            if target == t || p == t || self.successors(p).contains(&target) {
+                continue;
+            }
+            retarget(&mut self.blocks[p].term, t, target);
+            for &id in &self.blocks[target].phis {
+                if let Op::Phi(incoming) = &mut self.insts[id as usize].op {
+                    for (_, from) in incoming.iter_mut() {
+                        if *from == t {
+                            *from = p;
+                        }
+                    }
+                }
+            }
+            // (no way in: the layout in `write` starts at the entry, so the block is left out)
+            preds[t].clear();
+            if let Some(k) = preds[target].iter().position(|&q| q == t) {
+                preds[target][k] = p;
+            }
+            self.blocks[t].term = None;
+        }
     }
 
     /// Gives every loop header one back edge and every block at most one.
@@ -788,6 +904,12 @@ impl Module {
         live
     }
 
+    /// Each block's terminator, for tests of the structural passes.
+    #[cfg(test)]
+    pub(crate) fn block_terms(&self) -> Vec<Option<Term>> {
+        self.blocks.iter().map(|b| b.term).collect()
+    }
+
     #[cfg(test)]
     pub(crate) fn cmp_preds(&self) -> Vec<u8> {
         self.insts
@@ -941,7 +1063,9 @@ impl Module {
         w.enter(MODULE_BLOCK, 3);
         w.record(1, &[1]); // VERSION: relative value ids
 
-        // Attribute groups 1-4 and one list per group.
+        // Attribute groups 1-4 and one list per group; 5 the entry's float
+        // denormal mode when one is asked for ([`Module::f32_denorm`]).
+        let denorm = self.f32_denorm;
         w.enter(PARAMATTR_GROUP_BLOCK, 3);
         for (id, kinds) in [
             (1, &[18u64, 20][..]),
@@ -953,11 +1077,24 @@ impl Module {
             for &k in kinds {
                 r.extend([0, k]);
             }
+            #[cfg(test)]
+            WRITTEN_RECORDS.with(|w| w.borrow_mut().0.push(r.clone()));
+            w.record(3, &r);
+        }
+        if let Some(mode) = denorm {
+            // A string attribute (kind 4): key, 0, value, 0.
+            let mut r = vec![5, 0xFFFF_FFFF, 4];
+            r.extend(chars("fp32-denorm-mode"));
+            r.push(0);
+            r.extend(chars(mode));
+            r.push(0);
+            #[cfg(test)]
+            WRITTEN_RECORDS.with(|w| w.borrow_mut().0.push(r.clone()));
             w.record(3, &r);
         }
         w.exit();
         w.enter(PARAMATTR_BLOCK, 3);
-        for id in 1..=4 {
+        for id in 1..=if denorm.is_some() { 5 } else { 4 } {
             w.record(2, &[id]);
         }
         w.exit();
@@ -1240,7 +1377,25 @@ impl Module {
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
-                    Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
+                    Op::Bin(op, a, b) => {
+                        // Fast-math flags are written only on a floating-point result.
+                        if inst.flags != 0
+                            && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                        {
+                            #[cfg(test)]
+                            WRITTEN_RECORDS.with(|w| {
+                                w.borrow_mut().1.push((*op as u64, inst.flags, 4))
+                            });
+                            w.record(
+                                2,
+                                &[rel(*a), rel(*b), *op as u64, u64::from(inst.flags)],
+                            );
+                        } else {
+                            #[cfg(test)]
+                            WRITTEN_RECORDS.with(|w| w.borrow_mut().1.push((*op as u64, 0, 3)));
+                            w.record(2, &[rel(*a), rel(*b), *op as u64]);
+                        }
+                    }
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
                     Op::Select(c, t, f) => w.record(29, &[rel(*t), rel(*f), rel(*c)]),
@@ -2433,6 +2588,101 @@ mod tests {
         assert_eq!(build(true), build(false));
     }
 
+    /// `entry` branches to two empty edge blocks, each jumping to its own
+    /// join; both edges can be left out. Returns the blocks and the values
+    /// the phis must name after the pass.
+    fn empty_edges() -> (Module, usize, usize, V, V, V) {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let void = m.void();
+        let sink_ty = m.func_ty(void, vec![i32t]);
+        let sink = m.function("sink", sink_ty, Some(Attr::NoUnwind), false);
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let [entry, a, b, join, join2] = [(); 5].map(|()| m.new_block());
+        let (one, two) = (m.i32(1), m.i32(2));
+        let c = m.cmp(entry, pred::IULT, one, two);
+        m.terminate(entry, Term::CondBr(c, a, b));
+        m.terminate(a, Term::Br(join));
+        m.terminate(b, Term::Br(join2));
+        let p = m.phi(join, i32t);
+        let x = m.bin(join, Bin::Add, p, one);
+        let _ = m.call(join, sink, vec![x]);
+        m.terminate(join, Term::Br(join2));
+        let q = m.phi(join2, i32t);
+        let y = m.bin(join2, Bin::Add, q, two);
+        let _ = m.call(join2, sink, vec![y]);
+        m.terminate(join2, Term::Ret);
+        m.set_phi(p, vec![(one, a)]);
+        m.set_phi(q, vec![(x, join), (two, b)]);
+        (m, entry, join2, one, two, x)
+    }
+
+    /// The blocks reached from the entry: what `write` lays out.
+    fn reachable(m: &Module) -> usize {
+        let mut seen = vec![false; m.blocks.len()];
+        let mut stack = vec![0usize];
+        seen[0] = true;
+        while let Some(b) = stack.pop() {
+            for &s in m.successors(b).iter() {
+                if !seen[s] {
+                    seen[s] = true;
+                    stack.push(s);
+                }
+            }
+        }
+        seen.iter().filter(|&&s| s).count()
+    }
+
+    fn phi_input(m: &Module, block: usize) -> Vec<(V, usize)> {
+        let id = m.blocks[block].phis[0];
+        match &m.insts[id as usize].op {
+            Op::Phi(incoming) => incoming.clone(),
+            op => panic!("{op:?}"),
+        }
+    }
+
+    #[test]
+    fn an_empty_edge_block_is_left_out_and_phis_name_the_block_before() {
+        let (mut m, entry, join2, one, two, x) = empty_edges();
+        let bodies: Vec<Vec<u32>> = m.blocks.iter().map(|b| b.body.clone()).collect();
+        let insts = m.insts.len();
+        assert_eq!(reachable(&m), 5);
+        m.skip_empty_edges();
+        // Both edges collapse onto the entry; no instruction is made, dropped or reordered.
+        assert_eq!(&*m.successors(entry), &[3, join2]);
+        assert_eq!(reachable(&m), 3, "the empty edges are left out of the layout");
+        assert!(m.blocks[1].term.is_none() && m.blocks[2].term.is_none());
+        assert_eq!(m.insts.len(), insts, "no instruction is made or dropped");
+        for b in [0, 3, 4] {
+            assert_eq!(m.blocks[b].body, bodies[b], "block {b}'s instructions stay in order");
+        }
+        assert_eq!(phi_input(&m, 3), [(one, entry)], "the first join names the entry");
+        assert_eq!(phi_input(&m, 4), [(x, 3), (two, entry)], "the second join too");
+        assert!(!m.write().is_empty());
+    }
+
+    #[test]
+    fn the_join_edges_switch_gates_the_pass() {
+        assert!(!super::super::join_edges_for(None), "unset is off");
+        assert!(super::super::join_edges_for(Some(std::ffi::OsStr::new("1"))));
+        assert!(!super::super::join_edges_for(Some(std::ffi::OsStr::new("0"))));
+        assert!(
+            !super::super::join_edges_for(Some(std::ffi::OsStr::new("on"))),
+            "only `1` asks for it"
+        );
+
+        let (mut m, ..) = empty_edges();
+        super::super::TEST_JOIN_EDGES.with(|c| c.set(Some(false)));
+        m.maybe_skip_empty_edges();
+        assert_eq!(reachable(&m), 5, "off leaves every empty edge block");
+        let (mut m, ..) = empty_edges();
+        super::super::TEST_JOIN_EDGES.with(|c| c.set(Some(true)));
+        m.maybe_skip_empty_edges();
+        assert_eq!(reachable(&m), 3, "on leaves them out");
+        super::super::TEST_JOIN_EDGES.with(|c| c.set(None));
+    }
+
     #[test]
     fn successors_of_each_terminator() {
         assert!(successors(None).is_empty());
@@ -2453,6 +2703,100 @@ mod tests {
             let bytes = synthetic(regs, stages, read).write();
             assert_eq!((bytes.len(), fnv(&bytes)), (len, hash), "{regs}x{stages}");
         }
+    }
+
+    /// A floating-point `Bin` with fast-math flags writes them as the
+    /// record's fourth operand (`LVINUX_FAST_MATH`); without flags (the
+    /// default) the record keeps three. An integer result writes none.
+    #[test]
+    fn a_float_binary_writes_its_fast_math_flags() {
+        let build = |flags: u8, float: bool| {
+            let mut m = Module::default();
+            let void = m.void();
+            let main_ty = m.func_ty(void, vec![]);
+            m.function("main", main_ty, None, true);
+            let b = m.new_block();
+            let (x, y) = if float {
+                (m.f32(1.0f32.to_bits()), m.f32(2.0f32.to_bits()))
+            } else {
+                (m.i32(1), m.i32(2))
+            };
+            m.bin_flags(b, Bin::Mul, x, y, flags);
+            m.terminate(b, Term::Ret);
+            let _ = take_written_records();
+            let bytes = m.write();
+            (bytes, take_written_records().1)
+        };
+        let (plain, none) = build(0, true);
+        assert_eq!(none, vec![(Bin::Mul as u64, 0, 3)], "no flags, no fourth operand");
+        let (flagged, written) = build(0x18, true);
+        assert_eq!(written, vec![(Bin::Mul as u64, 0x18, 4)]);
+        assert_ne!(plain, flagged, "the flags word is in the written module");
+        let (int_flagged, written) = build(0x18, false);
+        let (int_plain, _) = build(0, false);
+        assert_eq!(
+            written,
+            vec![(Bin::Mul as u64, 0, 3)],
+            "an integer product has no fast-math flags"
+        );
+        assert_eq!(int_flagged, int_plain, "and is written as without them");
+    }
+
+    /// A module with a float multiply writes exactly the bytes the writer
+    /// wrote before fast-math flags existed: the pair below was captured by
+    /// running this test against that writer. With the flags at 0 the record
+    /// is the old three-operand one, so the default translation is unchanged.
+    #[test]
+    fn a_float_binary_module_is_written_as_before() {
+        let mut m = Module::default();
+        let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let b = m.new_block();
+        let (x, y) = (m.f32(1.0f32.to_bits()), m.f32(2.0f32.to_bits()));
+        m.bin(b, Bin::Mul, x, y);
+        m.terminate(b, Term::Ret);
+        let bytes = m.write();
+        assert_eq!(
+            (bytes.len(), fnv(&bytes)),
+            (620usize, 0x6d10_4f16_b9bf_d038),
+            "the old writer's bytes"
+        );
+    }
+
+    /// [`Module::f32_denorm`] adds attribute group 5, `fp32-denorm-mode` with
+    /// the mode as a string attribute; none writes the four groups as before.
+    #[test]
+    fn the_entry_declares_the_f32_denormal_mode() {
+        let build = |mode: Option<&'static str>| {
+            let mut m = Module::default();
+            let void = m.void();
+            let main_ty = m.func_ty(void, vec![]);
+            m.function("main", main_ty, None, true);
+            let b = m.new_block();
+            m.terminate(b, Term::Ret);
+            m.f32_denorm = mode;
+            let _ = take_written_records();
+            let bytes = m.write();
+            (bytes, take_written_records().0)
+        };
+        let want = |mode: &str| {
+            let mut r = vec![5, 0xFFFF_FFFF, 4];
+            r.extend(chars("fp32-denorm-mode"));
+            r.push(0);
+            r.extend(chars(mode));
+            r.push(0);
+            r
+        };
+        let (plain, groups) = build(None);
+        assert_eq!(groups.len(), 4, "no denormal mode, the four groups as before");
+        let (ftz, groups) = build(Some("ftz"));
+        assert_eq!(groups.len(), 5);
+        assert_eq!(groups[4], want("ftz"));
+        assert_ne!(plain, ftz, "the attribute is in the written module");
+        let (preserve, groups) = build(Some("preserve"));
+        assert_eq!(groups[4], want("preserve"));
+        assert_ne!(ftz, preserve);
     }
 
     #[test]

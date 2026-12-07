@@ -5860,12 +5860,52 @@ fn placed_key(desc: &[u32; 14]) -> [u32; 14] {
     key
 }
 
+// A test's stand-in for the two points of `texture_at_table` that decide
+// its lock order: "before-making", after the first lookup missed and just
+// before `MAKING` is taken, and "making", inside `MAKING` where the
+// resource is made (the table's lock let go). A test can hold a thread at
+// either and see what another thread's lookup does meanwhile. Tests only.
+#[cfg(all(test, windows))]
+thread_local! {
+    static PLACED_TEST_HOOK: std::cell::RefCell<Option<Box<dyn Fn(&'static str)>>> =
+        std::cell::RefCell::new(None);
+}
+
+/// Runs `f` with `hook` as this thread's [`PLACED_TEST_HOOK`], then clears
+/// it (also if `f` unwinds).
+#[cfg(all(test, windows))]
+fn with_placed_test_hook<R>(hook: impl Fn(&'static str) + 'static, f: impl FnOnce() -> R) -> R {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            PLACED_TEST_HOOK.with(|hook| hook.borrow_mut().take());
+        }
+    }
+    PLACED_TEST_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    let _clear = Clear;
+    f()
+}
+
+/// Calls this thread's [`PLACED_TEST_HOOK`] at `step`, if a test set one.
+#[cfg(all(test, windows))]
+fn placed_test_hook(step: &'static str) {
+    PLACED_TEST_HOOK.with(|hook| {
+        if let Some(hook) = hook.borrow().as_ref() {
+            hook(step);
+        }
+    });
+}
+
 /// [`texture_at`] by the table of placed textures ([`PLACED_TEXTURES`]): the
 /// resource `address` and `_desc` name, keyed by `key` ([`placed_key`]), made
 /// on first use.
+///
+/// The table's lock is held only for its lookups and for the one insert;
+/// the resource itself is made outside it (see the comment in the body).
+/// Lock order: `MAKING` before `PLACED_TEXTURES`, never the other way (the
+/// fast lookup lets the table's guard go before it takes `MAKING`).
 #[cfg(windows)]
 fn texture_at_table(address: u64, _desc: &[u32; 14], key: &[u32; 14]) -> Option<usize> {
-    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
     // the log: `placed_filler_twins`). Diagnostics builds only: without
     // that feature this whole block -- its mutex, its set, and its O(seen
@@ -5890,28 +5930,60 @@ fn texture_at_table(address: u64, _desc: &[u32; 14], key: &[u32; 14]) -> Option<
             }
         }
     }
+    let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(&r) = map.get(&(address, *key)) {
         return Some(r);
     }
+    // The table's lock is let go before the resource is made: the list
+    // threads look textures up in it all the time, and while one was made
+    // under it they all waited (xmem f84b643 measured a busy scene where
+    // about 40% of the list calls of 5 ms or more was waiting, most of it
+    // for this lock). `MAKING` lets one thread make a resource at a time
+    // and it looks again under the table's lock once it holds `MAKING`, so
+    // a second caller for the same place and description finds the first's
+    // resource and makes none of its own: no twin is made to be dropped,
+    // and the insert below cannot take a twin's place.
+    drop(map);
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { key.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     if d.dimension == BUFFER {
         return None;
     }
-    let mut out = std::ptr::null();
-    let made = create_at_address(
-        std::ptr::null(),
-        address,
-        &d,
-        0,
-        std::ptr::null(),
-        &RESOURCE_IIDS[0],
-        &mut out,
-    );
-    if made != S_OK {
-        return None;
+    #[cfg(all(test, windows))]
+    placed_test_hook("before-making");
+    static MAKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _making = MAKING.lock().unwrap_or_else(|e| e.into_inner());
+    {
+        let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&r) = map.get(&(address, *key)) {
+            return Some(r);
+        }
     }
-    map.insert((address, *key), out as usize);
+    let made = {
+        let mut out = std::ptr::null();
+        #[cfg(all(test, windows))]
+        placed_test_hook("making");
+        let made = create_at_address(
+            std::ptr::null(),
+            address,
+            &d,
+            0,
+            std::ptr::null(),
+            &RESOURCE_IIDS[0],
+            &mut out,
+        );
+        if made != S_OK {
+            return None;
+        }
+        out
+    };
+    // (The guard goes at the end of its statement: the table's lock is
+    // never held below, where `TARGETS_AT` and the host-written table are
+    // taken.)
+    PLACED_TEXTURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((address, *key), made as usize);
     tracing::debug!(
         address = format_args!("{address:#x}"),
         width = d.width,
@@ -5923,22 +5995,20 @@ fn texture_at_table(address: u64, _desc: &[u32; 14], key: &[u32; 14]) -> Option<
         layout = format_args!("{:#x}", d.layout),
         "placed texture from a view"
     );
-    // (The table's lock goes before anything below takes it again.)
-    drop(map);
     // Over a texture the host copied into, of another block format: its
     // levels from that texture, not from title memory.
     if placed_copied()
         && let Some(source) = crate::texture::host_written_block_like(address, key)
     {
-        crate::texture::seed_later(out as This, source);
+        crate::texture::seed_later(made, source);
     }
     crate::texture::placed_in_host_written(address, key);
-    placed_inside_target(address, out);
-    resource(out)
+    placed_inside_target(address, made);
+    resource(made)
         .host
         .placed
         .store(true, std::sync::atomic::Ordering::Relaxed);
-    Some(out as usize)
+    Some(made as usize)
 }
 
 pub(crate) extern "system" fn create_placed(
@@ -6703,10 +6773,11 @@ mod tests {
         };
         let descs = [buffer(100), texture(256, 256, 28, 0)];
         allocation_info(&mut info, std::ptr::null(), 0, 2, descs.as_ptr());
+        // The aggregate is rounded to the largest alignment too (`place`, :1275; Microsoft's GetResourceAllocationInfo example).
         assert_eq!(
             info,
             AllocationInfo {
-                size: KIB_64 + size(&descs[1]).unwrap(),
+                size: (KIB_64 + size(&descs[1]).unwrap()).next_multiple_of(KIB_64),
                 alignment: KIB_64
             }
         );
@@ -9169,5 +9240,175 @@ float4 lit() : SV_Target { return 1.0; }
             assert_eq!((footprint.Footprint.Width, footprint.Footprint.Height), (16, 16));
         }
         assert!(host_target(texture.0, 4).is_none(), "beyond both planes");
+    }
+
+    /// The two tests of [`texture_at_table`]'s lock order fill the table of
+    /// placed textures (kept for the run, as the title keeps it) and share
+    /// `MAKING`: they take turns.
+    #[cfg(windows)]
+    static PLACED_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// `desc` as [`texture_at`] takes it: 14 words of the resource description.
+    #[cfg(windows)]
+    fn placed_words(desc: &ResourceDesc) -> [u32; 14] {
+        // SAFETY: 56 bytes in the description's layout (`ResourceDesc`).
+        unsafe { std::ptr::from_ref(desc).cast::<[u32; 14]>().read_unaligned() }
+    }
+
+    /// Takes the table's entry for `(address, key)` (as [`placed_key`] keys
+    /// it) out and lets its resource go: what a test placed, so nothing of
+    /// it outlives the test in the table the title keeps for the run. The
+    /// last reference must be the table's: a twin left alive would show here.
+    #[cfg(windows)]
+    fn forget_placed(address: u64, key: &[u32; 14]) {
+        let made = PLACED_TEXTURES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(address, *key));
+        if let Some(made) = made {
+            assert_eq!(
+                resource_release(made as This),
+                0,
+                "the table's reference is the last one to a test's placed resource"
+            );
+        }
+    }
+
+    /// The table of placed textures is not held while a resource is made: a
+    /// lookup of a texture already in it returns while another thread is
+    /// still inside the creation of a different one. (Sabotage: take the
+    /// table's lock around the creation, and this lookup waits for it.)
+    #[cfg(windows)]
+    #[test]
+    fn a_placed_lookup_does_not_wait_for_anothers_creation() {
+        let _serial = PLACED_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let words = placed_words(&texture(64, 64, 28, 1));
+        let key = placed_key(&words);
+        let (made_at, waiting_at) = (0x5A5A_0000_1000u64, 0x5A5A_0000_2000u64);
+        // (Addresses never dereferenced: a placed resource views title memory,
+        // and its host copy waits for a first use the test never makes.)
+        let kept = texture_at(made_at, &words).expect("a placed texture is made");
+        assert_eq!(
+            texture_at(made_at, &words).map(|r| r as usize),
+            Some(kept as usize),
+            "the table has it"
+        );
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let maker = std::thread::spawn(move || {
+            with_placed_test_hook(
+                move |step| {
+                    if step == "making" {
+                        let _ = started_tx.send(());
+                        let _ = release_rx.recv_timeout(std::time::Duration::from_secs(30));
+                    }
+                },
+                || texture_at(waiting_at, &words).map(|r| r as usize),
+            )
+        });
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the making thread reached the creation");
+        let (lookup_tx, lookup_rx) = std::sync::mpsc::channel();
+        let looker = std::thread::spawn(move || {
+            let _ = lookup_tx.send(texture_at(made_at, &words).map(|r| r as usize));
+        });
+        // While the maker is held inside the creation (five seconds is a
+        // lookup, or a wait for a lock held across that creation; a loaded
+        // machine does not take five seconds over one map lookup).
+        let quick = lookup_rx.recv_timeout(std::time::Duration::from_secs(5));
+        let _ = release_tx.send(());
+        let created = maker.join().expect("the making thread");
+        looker.join().expect("the looking thread");
+        match quick {
+            Ok(Some(at)) => assert_eq!(at, kept as usize, "the lookup got the texture placed there"),
+            Ok(None) => panic!("the lookup found nothing for a texture already placed"),
+            Err(_) => panic!(
+                "a lookup of a texture already placed waited for another thread's creation: \
+                 the table's lock was held across it"
+            ),
+        }
+        assert_eq!(
+            created,
+            PLACED_TEXTURES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&(waiting_at, key))
+                .copied()
+        );
+        forget_placed(waiting_at, &key);
+        forget_placed(made_at, &key);
+    }
+
+    /// Two threads ask for the same placed texture at once: the first is
+    /// held inside the creation, the second waits on `MAKING` and then finds
+    /// the first's resource under the table's lock. Exactly one resource is
+    /// made, both callers get it, and the table holds one entry. (Sabotage:
+    /// drop the second lookup, and the second thread makes a twin.)
+    #[cfg(windows)]
+    #[test]
+    fn one_placed_texture_is_made_once_for_two_threads_asking_at_once() {
+        use std::sync::atomic::Ordering;
+
+        let _serial = PLACED_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let words = placed_words(&texture(64, 64, 28, 1));
+        let key = placed_key(&words);
+        let at = 0x5A5A_0000_3000u64;
+        let makes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (at_making_tx, at_making_rx) = std::sync::mpsc::channel();
+        let first_makes = makes.clone();
+        let first = std::thread::spawn(move || {
+            with_placed_test_hook(
+                move |step| {
+                    if step == "making" {
+                        first_makes.fetch_add(1, Ordering::Relaxed);
+                        let _ = started_tx.send(());
+                        let _ = release_rx.recv_timeout(std::time::Duration::from_secs(30));
+                    }
+                },
+                || texture_at(at, &words).map(|r| r as usize),
+            )
+        });
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the first thread reached the creation");
+        let second_makes = makes.clone();
+        let second = std::thread::spawn(move || {
+            with_placed_test_hook(
+                move |step| {
+                    if step == "before-making" {
+                        // The first lookup missed and the second is about to
+                        // wait on `MAKING`: the first cannot have inserted
+                        // yet (it is still held in the creation).
+                        let _ = at_making_tx.send(());
+                    }
+                    if step == "making" {
+                        second_makes.fetch_add(1, Ordering::Relaxed);
+                    }
+                },
+                || texture_at(at, &words).map(|r| r as usize),
+            )
+        });
+        at_making_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the second thread missed the table and stands at the making lock");
+        let _ = release_tx.send(());
+        let one = first.join().expect("the first thread").expect("made");
+        let two = second.join().expect("the second thread").expect("found");
+        assert_eq!(
+            makes.load(Ordering::Relaxed),
+            1,
+            "one resource was made for the place, not a twin for each caller"
+        );
+        assert_eq!(one, two, "both callers got the resource made for the place");
+        let held = PLACED_TEXTURES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(at, key))
+            .copied();
+        assert_eq!(held, Some(one), "the table holds that one resource");
+        forget_placed(at, &key);
     }
 }

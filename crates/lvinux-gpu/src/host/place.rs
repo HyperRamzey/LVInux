@@ -441,13 +441,25 @@ fn shaders_own(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
     crate::shadow::peek(src as u64, len as u64).filter(|s| owned(s.written(), s.in_place(), s.stores_kept(), by_address_sources()))
 }
 
-/// `LVINUX_BVH_SIZE_COPY=1` (off unless asked for): a source that shaders
-/// store in by address without declaring it (the ray-tracing structure
-/// builder's compacted sizes, which the title copies from where the builder
-/// put them to its own structures in the same list) is copied out of its host
-/// copy on the card at the copy's place, as a declared one is. Off, such a
-/// source counts as the title's CPU's, and the copy takes the bytes title
-/// memory has at submission: the sizes from before the builder stored them.
+/// `LVINUX_BVH_SIZE_COPY=1` (off by default): a source that shaders store in
+/// by address without declaring it (the ray-tracing structure builder's
+/// compacted sizes, which the title copies from where the builder put them to
+/// its own structures in the same list) is copied out of its host copy on the
+/// card at the copy's place, as a declared one is. Off, such a source counts
+/// as the title's CPU's, and the copy takes the bytes title memory has at
+/// submission: the sizes from before the builder stored them.
+///
+/// Off is the default because that stale read is already prevented earlier,
+/// by `LVINUX_BVH_SIZE_ANSWER` (on by default, with the builder enabled):
+/// `crate::dxr`'s batched-build wrapper stores each compacted size into the
+/// title slot with a CPU write before the list is submitted, and
+/// [`crate::dxr::keep_answers`] keeps the builder's own late store off the
+/// slot when it lands. The switch matters only when that answer is turned off
+/// (`LVINUX_BVH_BUILDER=1 LVINUX_BVH_SIZE_ANSWER=0`): then the slot's truth
+/// is the builder's own store, and a submission-time copy reads what was
+/// there before it. The hardware-RT answer needs no help either: it declares
+/// the answer range written (`Shadow::gpu_writes`) before writing it on the
+/// card, so it is placed with this switch off.
 pub(crate) fn by_address_sources() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LVINUX_BVH_SIZE_COPY").is_some_and(|v| v == "1"))

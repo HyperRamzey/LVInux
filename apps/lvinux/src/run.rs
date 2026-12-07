@@ -425,6 +425,11 @@ pub fn run(
     if let Some(why) = changed {
         println!("upscaling      {why}");
     }
+    // An external upscaler answering the title's upscale dispatches: DLSS
+    // (`streamline::upscaling`, set by `init` above) or the PC FidelityFX
+    // provider (`pc_fsr`). With one active, the title's own TAA is a second
+    // temporal filter on top of it (`lvinux_loader::taa_bypass`).
+    let external_upscaler = lvinux_hle::streamline::upscaling() || pc_fsr;
     // What this card does for frame generation (also on the picture for the first seconds).
     for (i, line) in lvinux_hle::streamline::notice_at_start().iter().enumerate() {
         println!("{}{line}", if i == 0 { "frame gen      " } else { "               " });
@@ -828,6 +833,36 @@ pub fn run(
     lvinux_hle::runtime::use_console_timers();
     // SAFETY: the title image is mapped and bound, and no title thread runs yet.
     unsafe { lvinux_hle::mousehook::install(image.base()) };
+    // The title's own TAA beside an external upscaler (`LVINUX_TAA_BYPASS=1`,
+    // off by default: a picture change until an A/B run). With DLSS or the PC
+    // FidelityFX provider answering the title's upscales, the title's TAA is
+    // a second temporal filter in series (`lvinux_loader::taa_bypass`, after
+    // larp's b76c36c): its `graphics.taa` field is written to 0 in the
+    // settings block `frame_settings_mgr_apply` is about to make current.
+    // Nothing is hooked when no external upscaler answers.
+    #[cfg(windows)]
+    if lvinux_loader::taa_bypass::asked() {
+        if build.is_none() {
+            println!(
+                "taa bypass     the apply entry is pinned to the known retail build; this executable is unknown, so it is left alone"
+            );
+        } else {
+            use lvinux_loader::taa_bypass::{Installed, install};
+            let size = image.info().size_of_image as usize;
+            // SAFETY: the image is mapped, imports are bound, and no title thread runs yet.
+            match unsafe { install(image.base(), size, external_upscaler) } {
+                Installed::Hooked => println!(
+                    "taa bypass     the title's TAA is turned off in its settings block while the external upscaler runs (LVINUX_TAA_BYPASS)"
+                ),
+                Installed::Keep => println!("taa bypass     the title's TAA stays on (LVINUX_KEEP_GAME_TAA)"),
+                Installed::NoUpscaler => {
+                    println!("taa bypass     no external upscaler answers: the title's TAA stays on")
+                }
+                Installed::Off => {}
+                Installed::Failed(why) => println!("taa bypass     not installed: {why}"),
+            }
+        }
+    }
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
     // `LVINUX_PROFILE` in release builds too (the busiest threads' stacks, sampled; nothing

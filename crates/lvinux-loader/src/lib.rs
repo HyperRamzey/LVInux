@@ -39,6 +39,8 @@ pub mod rt_preset;
 pub(crate) mod publish;
 pub mod resolve;
 pub mod scenes;
+/// The title's own TAA beside an external upscaler (`LVINUX_TAA_BYPASS`).
+pub mod taa_bypass;
 #[cfg(windows)]
 mod profile;
 #[cfg(windows)]

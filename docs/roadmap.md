@@ -53,6 +53,141 @@ uniform-mask joins and per-site barrier modes (one translator bump), the
 sixmoon port guard, longroad's tightest-fit allocator, and the structural CPU
 lanes (mandy `HEAP_WORKER`, NVIctory fresh-first texture queue).
 
+## Hardware-RT artefact wave and wave-3 integration (2026-12-07, live runs)
+
+The title runs with full hardware RT. Giant triangle slivers appear in play —
+clusters fixed in world position, blinking at the BLAS rebuild cadence (~30
+builds/s measured). Runs #2/#3 (Series S 720p source, DLSS preset L, balanced to
+1440p, RT on, no FG; driver 620.85.02): baseline 59–69 ms/frame (15–17 fps);
+the artefacts persist with `LVINUX_HW_RT_TLAS_FRESH=1`, `LVINUX_HW_RT_REFIT_BUILT=1`
+and `LVINUX_HW_RT_SOFT_READS=1`. Run #3 with `LVINUX_HW_RT_LIFT=0` (every
+traversal loop unlifted, every ray misses) showed no crisp sliver across 8+
+sampled frames over ~3.5 minutes while builds and refits continued (refit
+469,998, refit→rebuild 2,065): the slivers are produced by ray hits — corrupt
+acceleration-structure content or how hit data is consumed — not by the raster
+path or the build machinery's side effects.
+
+Ranked causes (ana-hwrt-artefact, file:line in that report): (1)
+translation-time CPU reads of GPU-written quant24 vertex and meshlet index data —
+the only formats decoded straight from title memory (plain VBs, plain IBs,
+transforms and TLAS instance descriptors all use shadows refreshed at submit);
+queued submissions may still be unrun at the read; (2) `validated_ibs` widening
+from a translation-time `max_index` hint (previously uncounted); (3)
+`cached_meshlet_ib` VA-key reuse across rewritten buffers. Excluded by
+measurement: refit-from-unsubmitted-source (guarded by REFIT_BUILT, refusals
+observed), TLAS buffer aliasing (guarded by TLAS_FRESH), the soft-read reader
+(`read_title` is a CPU safecopy in both modes), no-lift programs (forced misses,
+0.0 such dispatches/frame), budget deferral (masked instances 0).
+
+Implemented this wave (each default preserves old behaviour; every lane green
+with a red-under-sabotage proof and `cargo xwin clippy --all-targets … -D
+warnings` exit 0):
+
+| lever | switch (default) | evidence |
+|---|---|---|
+| Drain submitted work before a translation-time decode (diagnostic discriminator for cause 1) | `LVINUX_HW_RT_DRAIN` (off) | hwrt.rs:241/305/4547; lock-safety argument in the doc (no manager lock held; THIN self-drain is a no-op via `queue::no_drain_here`); sabotage red on the switch predicate |
+| quant24 VB and meshlet IB bytes decoded as the list is **submitted** (`LateFill` in `plane_upload`'s `Step::Plane`), not at translation | `LVINUX_HW_RT_LATE_READ` (off) | hwrt.rs:262/1854/3906; carve-outs named: plain-IB `max_index` widening skipped (answer is baked into VertexCount and the recorded clamp), `cached_meshlet_ib` bypassed (address-only key cannot tell a rewritten buffer); sabotage 2 (`written = 0`) red "the fill gives the decode's bytes, byte for byte"; sabotage 3 (`reads_title_content` → false) red "quant24 vertices"; md5 5e522811… before/after restore |
+| Every BLAS build gets a buffer of its own (mirror of TLAS_FRESH) | `LVINUX_HW_RT_BLAS_FRESH` (off) | hwrt.rs:133/147/3214; refit source cloned before the fresh destination is inserted (source≠dest is legal for PERFORM_UPDATE); sabotage (`reuse_in_place` → true) red `left [0], right [0, 1]` |
+| Decoded-geometry extents in the periodic report: widest AABB per axis, max abs position, each with the console VB VA; top-3 since start | `LVINUX_HW_RT_EDGE` (on; tracking always on) | hwrt.rs:1121-1168/2425-2473/2586-2612; extrema accumulated per decoded vertex in both read paths; sabotage (empty `Extrema::add`) red 0.0 vs 4.0 |
+| Always-on counters for causes 2 and 3 | none | SANITY[6] "index buffers widened by the translation-time hint" (hwrt.rs:4761/2861); STATS[17] "meshlet IB cache dropped" (hwrt.rs:5834/2844) |
+| Bounded heap-worker mailbox (8 due heaps, oldest dropped and counted once per power of two), promotion refuses without a tripwire, `arm_with` refuses unaligned/uncoverable specs | none | heap_worker.rs:250-296; shadow/gpu_only.rs:551-572/952-975; three sabotages red→green with hashes |
+| Review nits: per-thread draw pass budget (`FRAME`/`SPENT` thread-local; worker unbounded by budget), pure `forced_pressure_from`, deterministic freed-address tests (decommit inside a held reservation), AVX2 tests early-return, lock-free `dynamic_handle` for slots the list just took, behavioural texback `DEFAULT_KINDS` test | none / `LVINUX_HEAP_WORKER` test now pure | draw.rs:8430-8444/4292-4305; residency.rs:519-521; watch.rs:5146/5148-5152; shadow.rs:2370/2457; descriptor/host.rs:6015-6041; texback.rs:769-786 |
+
+Gates: release build `cargo xwin build --release -p lvinux --locked --target
+x86_64-pc-windows-msvc` exit 0 in 3m33s (2026-12-07 02:18, exe 17,530,368 B at
+`target/x86_64-pc-windows-msvc/release/lvinux.exe`, all four new switch strings
+present); per-lane Windows test runs under Wine green (late-read focused filter
+13 passed; the two HLSL-compile environment failures — `SANITIZE_HLSL`,
+`REMAP_HLSL` under wine — are pre-existing). `docs/env-options.md` has rows for
+every switch above.
+
+Run plan (next): #4 `LVINUX_HW_RT_LATE_READ=1` with the same scene. `play` sets
+`LVINUX_THIN=1`, and under THIN the lane thread that translates a list is in the
+submission line itself, so DRAIN's self-drain is a documented no-op there — the
+DRAIN arm needs `LVINUX_THIN=0` and is a separate run, not the first. DRAIN is
+also the only arm that can separate cause 1 from causes 2/3 cleanly, because
+LATE_READ's own carve-outs (plain-IB widening skipped, meshlet cache bypassed)
+remove those two at the same time; if #4 removes the slivers, a DRAIN arm with
+THIN=0 decides whether ordering alone was the cause. d9978's share is captured
+in the same runs with `LVINUX_CARD_TIME=1 LVINUX_CARD_TIME_EVERY=4
+LVINUX_CARD_METER_PIPELINES=1`. Then the perf ABBA campaign (one switch per run,
+fresh cache): `LVINUX_QUARTET_REORDER=1` (bit-exact reorder),
+`LVINUX_HOST_FLOAT=1`, `LVINUX_FAST_MATH=1`, `LVINUX_JOIN_EDGES=1` /
+`LVINUX_LOOP_EXIT=1` (both in this tree with golden tests pinning default-off
+translation), and `LVINUX_RT_PRESET=balanced` only after the others are
+attributed.
+
+Results: pending the game run; this section is updated with measured numbers at
+the wave gate.
+
+### Run #4 and the driver wedge (2026-12-07 03:08–06:11 MSK)
+
+The run plan above was executed as run #4: started 02:54:47 MSK (same recipe,
+`LVINUX_HW_RT_LATE_READ=1` the only functional delta vs run #2; the switch
+line and the startup line "hwrt: quant24 vertex and meshlet index bytes are
+decoded as the list is submitted … on=true" both confirm it; `LVINUX_CARD_
+METER_PIPELINES=1` added for the d9978 share, `TLAS_FRESH`/`REFIT_BUILT`/
+`SOFT_READS` as in #2). Scene up 03:06:49, intro interior 11.5 fps / 86.8 ms
+/ 4197 draws; LATE_READ worked across ~1 minute of heavy churn — BLAS live
+3208 (built 4189, refit 6678, refit→rebuild 459, rehydrated 2004), TLAS
+builds 860, TLAS asked 13,302/73, quant24 VB 8,222 / meshlet IB 43,063
+decoded (289 MB), AS memory 361 MB, and both carve-out counters read 0
+(index buffers widened by the translation-time hint 0; meshlet IB cache
+dropped 0), as designed. EDGE extents were world-scale and sane (widest
+2.4e3 units, max |pos| 1.2e3, first at vb 0x5b2b10080) — no corrupted
+decode visible before the freeze. The open world was never reached, so
+there is no sliver verdict from #4.
+
+Then the driver wedged. Last card-time line 00:07:50Z, last log line
+00:09:08Z; the game's main thread sat in `ntsync_schedule` waiting on a
+fence with no D-state thread of its own, 2 threads running. Kernel journal
+(`target/run4-wedge-journal-k.log`, 03:00–03:25 MSK):
+
+- 03:08:15–03:08:44 — 18 × `NVRM: intermapRegisterDmaMapping: Failed to
+  insert new mapping node for range …` (64, 448, 256, 192, 256 and 1,344 KiB
+  ranges in the 0xDDF59../0xDEA2C../0xDE342.. GPU VA windows), 17 ×
+  `gpu_vaspace.c:4155` and 17 × `gpu_vaspace.c:1846` asserts on GPU0. The
+  first fault window matches the world-load upload burst.
+- 03:10:28 — kwin_wayland and nvidia-modeset enter D; first hung-task
+  report 03:12:30 ("blocked for more than 122 s").
+- The lockup detector names the RM rw-semaphore's **writer**:
+  `lvinux-list-7:154100` (tgid 130556 = the game), state **R** (spinning),
+  stack `serverInterUnmapInternal → serverInterUnmapMapping →
+  rmclientInterUnmap_IMPL → dmaUpdateVASpace_GF100 → virtmemUnmapFrom_IMPL
+  → intermapDelDmaMapping → btreeUnlink`. So the deadlock originates in
+  our run's intermap unmap path, in kernel, holding the RM write lock;
+  kwin (reader) and a co-tenant CUDA test (writer) blocked behind it. The
+  03:14:33 report also names `ntt::tests::gpu:209659` (a peer session's
+  CUDA test, project g6me) as blocked — a victim of the same lock, not the
+  holder, though its mappings added VA pressure.
+- 03:16:36 — SIGTERM'd the run tree (alt+F4 was delivered but never
+  serviced by the frozen main thread; `RUN_EXIT=241`); the driver's own
+  resource teardown also spun (`serverFreeResourceTree` /
+  `portSyncSpinlockAcquire`), then "Future hung task reports are
+  suppressed". nvidia-smi and a fresh vulkaninfo both hung; only a reboot
+  (~06:11) cleared it. A peer CUDA co-tenant (g6me-a7) has been given the
+  evidence and a serialize-before-you-start protocol; a game run and their
+  CUDA suites must not share this GPU again.
+
+Attribution, stated narrowly: the holder of the deadlocked RM lock is our
+list thread, and the first fault is the driver's internal mapping-btree
+insert failure under a small-mapping burst. That insert failure is a
+driver-side bug (`gpu_vaspace.c` asserts, no Xid, unrecoverable RM
+spinlock), but whether LATE_READ's per-batch reservations are what pushed
+the mapping count over the edge is unproven: #4 differs from the working
+full-RT baseline (#2) only in LATE_READ, yet the trigger coincided with the
+world-load burst and a co-tenant CUDA client. Two read-only lanes are
+checking the code while the box is free of GPU work: `ana-late-read-va`
+(allocation/lifetime profile of the late-read reservation path — does it
+create fresh VA mappings per batch or reuse a pool, and can it grow
+unbounded) and `ana-late-read-bounds` (can any carve-out — skipped plain-IB
+widening with the baked VertexCount, meshlet `(n/3)*3`, bypassed
+`cached_meshlet_ib`, a short fill — feed a malformed or out-of-range build
+input). Decision gate before the next run: if either lane finds a real
+hazard, harden it first; otherwise re-run the same configuration with the
+GPU exclusively ours (no CUDA co-tenant) to decide whether #4 reproduces
+alone.
+
 ## Static implementation waves (2026-12-06, no runs — the box is out)
 
 The run matrix is closed (driver reinstall pending), so these waves implement
@@ -608,7 +743,11 @@ Ray Reconstruction (needs engine guide data, not a drop-in accelerator).
   occupancy** (>=115 VGPRs -> 16 warps -> 16-48 in-flight chains instead of
   48-144; falsifier: Nsight `launch__registers_per_thread` and `sm__warps_active`;
   <=42 regs or >=24 warps kills it); **H2 serialized gathers** (four at one
-  coordinate split 1+3 by a full wait; an emit-side reorder is the only test);
+  coordinate split 1+3 by a full wait; an emit-side reorder is the only test —
+  2026-12-06 disk check: in the ctl IR all 18/18 tails are data-independent of
+  the quartet head, every quartet has 21-72 IR lines of headroom before the
+  head's first consumer, and the gathers are `nounwind readonly`, so the motion
+  is legal and bit-exact; `scope/d9978-latency.md` §Q3);
   **H3 loop-carried control depth** (trip count on 0x7d8); **H4 attribution
   gate — settled as far as disk allows (a-shader-rt)**: the row is a within-list
   GPU interval, opened at the PSO's first bind and closed at the next distinct
@@ -625,10 +764,14 @@ Ray Reconstruction (needs engine guide data, not a drop-in accelerator).
   The 320x180x1 grid is arithmetic (2560/8 x 1440/8), not measured; only a diag
   `dispatch xxyxz` note or a record capture would confirm it; **H5 EXEC
   divergence** (`s_cbranch_execz`; threads-vs-warps active gap); **H6
-  descriptor-heap
-  indirection** (58 `createHandleFromHeap` + 58 `rawBufferLoad`, including the
-  loop copy D:301-303 where the native has one `global_load_dwordx2`; if dxc does
-  not hoist the create, the loop read is 2-deep). Order: H4 first, then
+  descriptor-heap indirection** (57 `createHandleFromHeap` + 57 `rawBufferLoad`
+  sites, all uniform `(cb0 + K) >> 5`, collapsing to 48 distinct descriptors —
+  the native's 48 large loads, so no multiplier in fetch count. The earlier
+  "loop copy D:301-303" reading is refuted: that sequence is prologue, its
+  repeats at L2047-2049/L2366-2368 are outside every loop, and the hot loop's
+  handle is created at L105-107 before it — the loop's rawBufferLoads are
+  L1075/L1594 at byte 0x38, matching native `s_buffer_load_dword s2,[72:75]`;
+  `scope/d9978-latency.md`, 2026-12-06). Order: H4 first, then
   H1 > H2 > H3 > H5 > H6.
 - **Title-side simplification** (screen-space data from previous frames, simplify
   secondary shading, dynamic branching, terminate rays on first hit): potentially

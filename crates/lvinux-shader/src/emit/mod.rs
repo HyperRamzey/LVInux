@@ -146,7 +146,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, lds_clamped, lds_clamped_mesh, sampled_marks_on, set_host_max_wave, set_host_rdna, with_pixel_mask, with_program};
+pub use lower::{host_settings, lds_clamped, lds_clamped_mesh, sampled_marks_on, set_host_max_wave, set_host_nvidia, set_host_rdna, with_pixel_mask, with_program};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX,
@@ -194,6 +194,54 @@ pub fn helper_own() -> bool {
     *ON.get_or_init(|| std::env::var_os("LVINUX_HELPER_OWN").is_none_or(|v| v != "0"))
 }
 
+/// `LVINUX_JOIN_EDGES=1`: empty edge blocks are left out of a translated
+/// module ([`bitcode::Module::skip_empty_edges`]), before the latches are made one, so a loop
+/// whose exits all lead to one join has one exit block, as DXC's code has, not one empty block
+/// per exit, which the AMD compiler joined behind per-lane flags. Exact: no instruction moves.
+/// Two compute programs of the larp fork measured 144 -> 72 and 96 -> 45 VGPRs on an RX 7900 XT
+/// under Windows. Off by default: never measured under vkd3d-proton, and it changes the form of
+/// every translation; `0` / `1` say otherwise. Part of the translation: the shader cache keys on
+/// it. Ported from larp ca64b8f (`LARP_JOIN_EDGES`; verified in the read-only clone at FETCH_HEAD
+/// bb5ca5b).
+pub fn join_edges() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_JOIN_EDGES.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| join_edges_for(std::env::var_os("LVINUX_JOIN_EDGES").as_deref()))
+}
+
+/// [`join_edges`]'s decision for one variable value: only `1` asks for it. Pure, for testing.
+pub(crate) fn join_edges_for(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "1")
+}
+
+/// `LVINUX_LOOP_EXIT=1`: a counted loop whose latch is a block of its own meets its iteration
+/// limit in the branch that leads to the latch and leaves through the loop's own exit, as a loop
+/// whose branch goes straight back to its header already does, instead of returning from the
+/// program at the latch. That return inside each loop made AMD's compiler keep the whole
+/// program's values live through its loops (a compute program of the larp fork: 256 VGPRs and
+/// spills, 144 without). A lane stopped by the limit then goes on after the loop (a pixel lane is
+/// no longer discarded). Off by default: measured on an RX 7900 XT under Windows only, never under
+/// vkd3d-proton, and the limits it stops at are ours (128 iterations a pixel, 256 a vertex or mesh
+/// loop, 4,096 a compute loop, `lower::Lower::loop_cap`); the A/B on the heavy frame is the
+/// arbiter. `0` / `1` say otherwise. Part of the translation: the shader cache keys on it. Ported
+/// from larp ca64b8f (`LARP_LOOP_EXIT`; verified in the read-only clone at FETCH_HEAD bb5ca5b).
+pub fn loop_exit() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LOOP_EXIT.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| loop_exit_for(std::env::var_os("LVINUX_LOOP_EXIT").as_deref()))
+}
+
+/// [`loop_exit`]'s decision for one variable value: only `1` asks for it. Pure, for testing.
+pub(crate) fn loop_exit_for(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "1")
+}
+
 /// `DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER` of a console pixel program: the
 /// depth and stencil tests (and the depth write) run before the program, as
 /// HLSL's `[earlydepthstencil]` asks.
@@ -206,6 +254,10 @@ const DEPTH_STENCIL_COVERAGE_EXPORT: u32 = 0b111 | (1 << 8);
 thread_local! {
     /// [`early_depth`] for the tests of one thread.
     static EARLY_DEPTH_FOR_TESTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// [`join_edges`] for the tests of one thread.
+    pub(crate) static TEST_JOIN_EDGES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// [`loop_exit`] for the tests of one thread.
+    pub(crate) static TEST_LOOP_EXIT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// `LVINUX_EARLY_DEPTH=1`: a pixel program whose console code tests depth and
@@ -468,7 +520,8 @@ pub(crate) fn bvh_no_hit_for(
 ///   four (on by default since Darner `de329bf`: `447` leaves it out), 128 pure
 ///   loop-invariant code motion, 256 adjacent and read-after-read redundant
 ///   barrier elimination. 512, the gather reorder, is asked for by name:
-///   `LVINUX_GATHER_ORDER=1` (off by default).
+///   `LVINUX_QUARTET_REORDER=1` (or its first name, `LVINUX_GATHER_ORDER=1`;
+///   off by default).
 ///
 /// Part of the translation: the shader cache keys on it (`lvinux-gpu`'s
 /// does).
@@ -480,7 +533,7 @@ pub fn shader_opt() -> u32 {
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| {
         let passes = parse_shader_opt(std::env::var("LVINUX_SHADER_OPT").ok().as_deref());
-        if gather_order() {
+        if quartet_reorder() {
             passes | bitcode::opt::GATHER
         } else {
             passes
@@ -488,12 +541,27 @@ pub fn shader_opt() -> u32 {
     })
 }
 
-/// `LVINUX_GATHER_ORDER=1`: a block's later gather run moves before the
+/// `LVINUX_QUARTET_REORDER=1`: a block's later gather run moves before the
 /// earliest consumer of an earlier gather (`bitcode::opt::GATHER`; the d9978
-/// compute shader's four `textureGather` issues). Off by default.
-fn gather_order() -> bool {
+/// compute shader's six unconditional quartets). `LVINUX_GATHER_ORDER=1` is the
+/// name it had first and still asks for it. Off by default.
+fn quartet_reorder() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LVINUX_GATHER_ORDER").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        quartet_reorder_for(
+            std::env::var_os("LVINUX_QUARTET_REORDER").as_deref(),
+            std::env::var_os("LVINUX_GATHER_ORDER").as_deref(),
+        )
+    })
+}
+
+/// [`quartet_reorder`]'s decision for two variable values: the newer name decides when set,
+/// the older one asks for the pass when the newer one is not set.
+pub(crate) fn quartet_reorder_for(reorder: Option<&std::ffi::OsStr>, gather: Option<&std::ffi::OsStr>) -> bool {
+    match reorder {
+        Some(v) => v == "1",
+        None => gather.is_some_and(|v| v == "1"),
+    }
 }
 
 #[cfg(test)]
@@ -538,7 +606,132 @@ pub fn rdna_float() -> u32 {
     })
 }
 
-/// The bits of [`rdna_float`].
+/// On an NVIDIA host ([`set_host_nvidia`]), and only when `LVINUX_HOST_FLOAT`
+/// asks: which of [`rdna`]'s forms are written as the one host operation the
+/// card makes of them, each kept only where it gives the console's result to
+/// the bit (`emit::valu_tests::nvidia_forms_give_what_the_spelled_out_ones_give`);
+/// the legacy product then asks its factors whether one is 0 even where both
+/// are finite ([`rdna::ZERO_SIGN`]), so a product that rounds to -0 stays -0
+/// as on the console. Never [`rdna::FRACT`] (hosts that give 1.0).
+/// `LVINUX_HOST_FLOAT`: unset or `0` => none (the spelled-out forms, as
+/// before); `1` => all of [`HOST_FLOAT_ALL`]; any other number (decimal or
+/// `0x` hex) => those of its bits. Part of the translation: the shader cache
+/// keys on it ([`host_settings`]).
+///
+/// Measured on an RTX 4070 SUPER (a night drive replayed turn by turn, with
+/// the CPU's writes as recorded, in two of four replays): the title's
+/// pipelines 50.7 -> 40.3 and 44.4 -> 36.5 ms,
+/// `CS_GatherRaymarchedLocalLightsClassified30` 5.0 -> 1.2 ms (MAX_MIN and
+/// MED3), `TL_PS_NoDir` 4.1 -> 0.2 ms (LEGACY with ZERO_SIGN); on an RTX
+/// 3090 Ti the cell 33.2 -> 33.9 fps. On a 12 GB RTX card the outputs of both
+/// differ between translations no more than between two runs of one with a
+/// full wait after every command (`--wait-all`); without that wait the faster
+/// lighting read unfinished inputs in two of five replays (a band without
+/// light: the capture lacked the frame's 80 enhanced barriers).
+///
+/// From HUAXIANs/VIctory-RTX 7ef45ba4 (`DARNER_HOST_FLOAT`; GPL-3.0), itself
+/// from readmet3xt-lab/foxhound 9b11fac5 via KyleS98/VIctory-Neo e23accf and
+/// Corgansm/victory-corgi f9cf4cb3.
+pub fn host_float() -> u32 {
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| parse_host_float(std::env::var("LVINUX_HOST_FLOAT").ok().as_deref()))
+}
+
+/// Every form [`host_float`] may write on an NVIDIA card.
+pub const HOST_FLOAT_ALL: u32 = rdna::MAX_MIN | rdna::LEGACY | rdna::MED3 | rdna::ZERO_SIGN;
+
+/// `LVINUX_HOST_FLOAT`'s value ([`host_float`]): unset, empty or `0` => none;
+/// `1` => all of [`HOST_FLOAT_ALL`]; otherwise those of its bits. Pure, for
+/// testing.
+fn parse_host_float(value: Option<&str>) -> u32 {
+    match value.map(str::trim) {
+        None | Some("") => 0,
+        Some("1") => HOST_FLOAT_ALL,
+        other => parse_set(other, 0, HOST_FLOAT_ALL),
+    }
+}
+
+/// Per-instruction LLVM 3.7 fast-math flags for general floating-point ALU,
+/// `LVINUX_FAST_MATH`: unset, empty or `0` => `0` (off); `1` or `2` =>
+/// `nsz | arcp` (`0x18`, which turns `v_rcp_f32` into the hardware's
+/// one-instruction reciprocal while strictly preserving NaN and infinity;
+/// LLVM 3.7's bit `0x01` `UnsafeAlgebra` implies full `fast`, `nnan | ninf`
+/// included); `3` or `fast` => full `fast` (`0x1F`), opt-in only: the
+/// reference measured full `fast` breaking the volumetric raymarch loop
+/// exits of `CS_Gather_Classified_0`. Strict operations (`v_div_*`,
+/// `v_intersect_*`, `v_cvt_f16_f32`'s nearest rounding, a legacy product
+/// whose tests have not been elided) always keep `flags = 0`.
+///
+/// Part of the translation: the shader cache keys on it
+/// (`lvinux-gpu`'s does). From revictory-rdna3's `VICTORY_FAST_MATH`
+/// (GPL-3.0).
+pub fn fast_math() -> u8 {
+    #[cfg(test)]
+    if let Some(flags) = TEST_FAST_MATH.with(std::cell::Cell::get) {
+        return flags;
+    }
+    static FLAGS: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *FLAGS.get_or_init(|| parse_fast_math(std::env::var("LVINUX_FAST_MATH").ok().as_deref()))
+}
+
+/// `LVINUX_FAST_MATH`'s value ([`fast_math`]): `1` and `2` are `0x18`, `3`
+/// and `fast` are `0x1F`, everything else (unset included) is off. Pure, for
+/// testing.
+fn parse_fast_math(value: Option<&str>) -> u8 {
+    match value.map(str::trim) {
+        Some("1") | Some("2") => 0x18,
+        Some("3") | Some("fast") => 0x1F,
+        _ => 0,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`fast_math`] overridden on this thread, whatever the variable says.
+    static TEST_FAST_MATH: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with [`fast_math`] overridden to `flags` on the current thread
+/// (tests only; restores the previous override on unwind).
+#[cfg(all(test, windows))]
+pub(crate) fn with_fast_math<R>(flags: u8, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<u8>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_FAST_MATH.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_FAST_MATH.with(|c| c.replace(Some(flags)));
+    let _guard = Reset(prev);
+    f()
+}
+
+/// The f32 denormal mode a translation declares on its entry
+/// (DXIL's `fp32-denorm-mode` attribute), `LVINUX_F32_DENORM`: unset or
+/// anything else => none (DXIL's "any": the driver picks); `ftz` flushes f32
+/// denormals, as the console does (every program the title made starts with
+/// MODE 0xC0: f32 denormals flushed on input and output, f16 and f64 kept,
+/// whatever the HLSL compiler's `-denorm` said; checked with its compiler,
+/// GDK 2610); `preserve` keeps them.
+///
+/// Part of the translation: the shader cache keys on it (`lvinux-gpu`'s
+/// does). From revictory-rdna3's `VICTORY_F32_DENORM` (GPL-3.0).
+pub(crate) fn f32_denorm() -> Option<&'static str> {
+    static MODE: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| parse_f32_denorm(std::env::var("LVINUX_F32_DENORM").ok().as_deref()))
+}
+
+/// `LVINUX_F32_DENORM`'s value ([`f32_denorm`]): `ftz` and `preserve` as
+/// themselves, everything else (unset included) none. Pure, for testing.
+fn parse_f32_denorm(value: Option<&str>) -> Option<&'static str> {
+    match value.map(str::trim) {
+        Some("ftz") => Some("ftz"),
+        Some("preserve") => Some("preserve"),
+        _ => None,
+    }
+}
+
+/// The bits of [`rdna_float`] (and of [`host_float`]).
 pub mod rdna {
     /// `v_max_f32` and the like: the host's FMax and FMin, without the code
     /// that orders -0 below +0.
@@ -552,6 +745,11 @@ pub mod rdna {
     pub const MED3: u32 = 4;
     /// `v_fract_f32`: the host's Frc as it is.
     pub const FRACT: u32 = 8;
+    /// With [`LEGACY`]: the product is +0 exactly where a factor is 0, asked
+    /// of the factors, so a product of two numbers that are not 0 keeps the
+    /// -0 it may round to, as on the console (NVIDIA's forms,
+    /// [`super::host_float`]). Not one of [`ALL`].
+    pub const ZERO_SIGN: u32 = 16;
     pub const ALL: u32 = 15;
 }
 
@@ -2570,6 +2768,44 @@ mod tests {
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }
 
+    /// `LVINUX_FAST_MATH`: off unless asked; `1` and `2` are `nsz | arcp`
+    /// (`0x18`), `3` and `fast` full fast (`0x1F`), anything else off.
+    #[test]
+    fn the_fast_math_switch_parses_its_forms() {
+        let parse = super::parse_fast_math;
+        for off in [None, Some(""), Some("0"), Some("off"), Some("0x18"), Some("FAST"), Some("4")] {
+            assert_eq!(parse(off), 0, "{off:?}");
+        }
+        for partial in [Some("1"), Some("2"), Some(" 1 "), Some("2\n")] {
+            assert_eq!(parse(partial), 0x18, "{partial:?}");
+        }
+        for full in [Some("3"), Some("fast"), Some(" fast ")] {
+            assert_eq!(parse(full), 0x1F, "{full:?}");
+        }
+    }
+
+    /// `LVINUX_F32_DENORM`: none unless asked, `ftz` and `preserve` as
+    /// themselves, anything else none.
+    #[test]
+    fn the_f32_denorm_switch_parses_its_modes() {
+        let parse = super::parse_f32_denorm;
+        for none in [None, Some(""), Some("any"), Some("ftz!"), Some("PRESERVE")] {
+            assert_eq!(parse(none), None, "{none:?}");
+        }
+        assert_eq!(parse(Some("ftz")), Some("ftz"));
+        assert_eq!(parse(Some(" preserve ")), Some("preserve"));
+    }
+
+    /// [`super::fast_math`] reads the override the tests set, and default
+    /// (no override, no variable) is off.
+    #[cfg(windows)]
+    #[test]
+    fn fast_math_reads_the_switch_or_the_override() {
+        assert_eq!(super::with_fast_math(0x18, super::fast_math), 0x18);
+        assert_eq!(super::with_fast_math(0x1F, super::fast_math), 0x1F);
+        assert_eq!(super::with_fast_math(0, super::fast_math), 0);
+    }
+
     #[test]
     fn the_loop_limit_switch_parses_or_falls_back() {
         assert_eq!(parse_loop_limit(None), LOOP_LIMIT);
@@ -2579,6 +2815,52 @@ mod tests {
         for bad in ["", "0", "-5", "lots", "0x", "4294967296"] {
             assert_eq!(parse_loop_limit(Some(bad)), LOOP_LIMIT, "{bad:?}");
         }
+    }
+
+    /// `LVINUX_HOST_FLOAT` is off unless set; `1` is all of `HOST_FLOAT_ALL`;
+    /// another number picks some of its bits; never `FRACT`.
+    #[test]
+    fn the_host_float_switch_is_off_unless_set() {
+        use super::rdna::{FRACT, LEGACY, MAX_MIN, MED3, ZERO_SIGN};
+        let parse = super::parse_host_float;
+        let all = super::HOST_FLOAT_ALL;
+        assert_eq!(all, MAX_MIN | LEGACY | MED3 | ZERO_SIGN);
+        assert_eq!(all & FRACT, 0, "never the host's Frc");
+        for off in [None, Some(""), Some("0"), Some("off"), Some("-1"), Some("0x")] {
+            assert_eq!(parse(off), 0, "{off:?}");
+        }
+        for on in [Some("1"), Some(" 1 ")] {
+            assert_eq!(parse(on), all, "{on:?}");
+        }
+        assert_eq!(parse(Some("0x1")), MAX_MIN);
+        assert_eq!(parse(Some("4")), MED3);
+        assert_eq!(parse(Some("18")), LEGACY | ZERO_SIGN);
+        assert_eq!(parse(Some("0x12")), LEGACY | ZERO_SIGN);
+        assert_eq!(parse(Some("8")), 0, "FRACT is left out");
+        assert_eq!(parse(Some("0xffffffff")), all);
+    }
+
+    /// The host's float forms are in the cache's key (`host_settings`): with
+    /// NVIDIA's forms and without them the keys differ, with none the key is
+    /// as before (0), and an RDNA host's bits are keyed as before.
+    #[test]
+    fn host_float_forms_are_in_the_key() {
+        let key = |forms: Option<u32>| {
+            super::lower::TEST_FORMS.set(forms);
+            let settings = super::host_settings();
+            super::lower::TEST_FORMS.set(None);
+            settings
+        };
+        let (off, on) = (key(Some(0)), key(Some(super::HOST_FLOAT_ALL)));
+        assert_ne!(off, on);
+        assert_eq!(off[3], 0);
+        assert_eq!(on[3], super::HOST_FLOAT_ALL << 8);
+        assert_eq!(off[..3], on[..3], "only the float forms differ");
+        assert_ne!(key(Some(super::rdna::LEGACY)), key(Some(super::rdna::LEGACY | super::rdna::ZERO_SIGN)));
+        super::lower::TEST_RDNA.set(Some(super::rdna::ALL));
+        let rdna = super::host_settings();
+        super::lower::TEST_RDNA.set(None);
+        assert_eq!(rdna[3], super::rdna::ALL, "an RDNA host keys as before");
     }
 
     #[test]
@@ -3011,6 +3293,8 @@ mod tests {
                 .expect("in the block")
         };
         let before = s.m.block_body(b);
+        let before_shape: Vec<(u32, Vec<V>)> =
+            before.iter().map(|&id| (id, s.m.operands_of(id))).collect();
         assert!(at(&before, first) < at(&before, consumer));
         assert!(
             at(&before, consumer) < at(&before, second),
@@ -3035,6 +3319,28 @@ mod tests {
             extract_args,
             "the extract's gather changed"
         );
+        // Only the order changed: every instruction and every operand is there, as it was.
+        let mut before_shape = before_shape;
+        let mut after_shape: Vec<(u32, Vec<V>)> =
+            after.iter().map(|&id| (id, s.m.operands_of(id))).collect();
+        before_shape.sort_by_key(|x| x.0);
+        after_shape.sort_by_key(|x| x.0);
+        assert_eq!(after_shape, before_shape, "the pass changed an instruction");
+    }
+
+    /// `LVINUX_QUARTET_REORDER` asks for [`super::bitcode::opt::GATHER`]; its first name,
+    /// `LVINUX_GATHER_ORDER`, still does when the newer one is not set; the newer one decides
+    /// when it is set at all (`=0` leaves the pass out).
+    #[test]
+    fn the_quartet_reorder_switch_has_its_old_name_too() {
+        use std::ffi::OsStr;
+        let os = |s: &'static str| Some(OsStr::new(s));
+        assert!(!super::quartet_reorder_for(None, None));
+        assert!(super::quartet_reorder_for(os("1"), None));
+        assert!(super::quartet_reorder_for(None, os("1")));
+        assert!(!super::quartet_reorder_for(None, os("0")));
+        assert!(!super::quartet_reorder_for(os("0"), os("1")), "the newer name decides");
+        assert!(!super::quartet_reorder_for(os("yes"), None));
     }
 
     #[test]

@@ -13,6 +13,12 @@
 
 use super::*;
 
+// The pass over textures picked by index on a thread of its own
+// (`LVINUX_HEAP_WORKER`): declared here because this module is the host's
+// beside-the-recording corner, and `host.rs` is not ours to add a line to.
+#[path = "heap_worker.rs"]
+pub(crate) mod heap_worker;
+
 /// A host copy, and the title memory of it (from, to).
 pub(crate) type Refresh = (std::sync::Arc<crate::shadow::Shadow>, u64, u64);
 

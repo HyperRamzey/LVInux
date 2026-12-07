@@ -30,6 +30,7 @@
 //! hand). It writes its own logs and settings beside the program.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
@@ -417,6 +418,19 @@ fn home() -> Result<PathBuf> {
     };
     lvinux_core::ensure_outside_repo(&home)?;
     Ok(home)
+}
+
+/// The folder vkd3d-proton keeps the pipelines it compiled in, named at a
+/// start: the player's own `VKD3D_SHADER_CACHE_PATH` is kept as it is (`None`
+/// here, nothing is set), and without one the cache goes under `home` — the
+/// same folder the other caches are in, which [`home`] keeps outside the
+/// repository (asset policy rule #1). Named only under Wine ([`prepare`]):
+/// native Windows' Direct3D 12 never reads the variable.
+fn vkd3d_cache_path(explicit: Option<&OsStr>, home: &Path) -> Option<PathBuf> {
+    match explicit {
+        Some(named) if !named.is_empty() => None,
+        _ => Some(home.join("vkd3d")),
+    }
 }
 
 /// `lvinux pads`: the pad settings `lvinux-settings.txt` holds (`LVINUX_PAD_BUTTONS`,
@@ -1277,6 +1291,21 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     }
     let streamline = streamline_dir(&here);
     let (mut s, series_s) = settings(o, &menu, streamline.as_deref());
+    // vkd3d-proton compiles the title's pipelines on the CPU and keeps them in a
+    // shader cache of its own: under umu-run nothing names one, so every run
+    // compiles every pipeline again (docs/linux-proton.md, "Compiled pipelines
+    // between runs": three minutes into play, NVIDIA's compiler was 46 % of the
+    // CPU samples). Named under `home` unless the player named one, which is
+    // kept; native Windows' Direct3D 12 never reads it.
+    if crate::on_wine()
+        && let Some(cache) = vkd3d_cache_path(std::env::var_os("VKD3D_SHADER_CACHE_PATH").as_deref(), &home)
+    {
+        if let Err(e) = std::fs::create_dir_all(&cache) {
+            println!("vkd3d-proton's shader cache folder was not made ({}): {e}", cache.display());
+        }
+        println!("vkd3d-proton shader cache: {}", cache.display());
+        s.insert("VKD3D_SHADER_CACHE_PATH".to_owned(), cache.to_string_lossy().into_owned());
+    }
     let no_dlss_note = s.remove(NO_DLSS_NOTE).unwrap_or_default();
     // Mouse and keyboard (F1, MOUSE AND KEYBOARD; ItsMK1/LVInux-MnK-patches, GPL-3.0): the
     // bindings in `bindings.ini` here, written with the defaults the first time; a
@@ -1693,6 +1722,22 @@ mod tests {
         }
         assert!(stale_switch("LVINUX_PRELOAD"));
         assert!(stale_switch("LVINUX_LOG_FILE"));
+    }
+
+    /// A start names vkd3d-proton's shader cache under the same
+    /// `%LOCALAPPDATA%\lvinux` as the other caches, and only where the player
+    /// named none: a folder of their own is kept (the start sets nothing).
+    #[test]
+    fn the_vkd3d_shader_cache_is_named_once_and_never_over_the_players() {
+        let home = Path::new(r"C:\Users\player\AppData\Local\lvinux");
+        let ours = home.join("vkd3d");
+        assert_eq!(vkd3d_cache_path(None, home), Some(ours.clone()), "unset: ours, under home");
+        // An empty value names nothing (the other path settings treat it so too).
+        assert_eq!(vkd3d_cache_path(Some(OsStr::new("")), home), Some(ours));
+        // Named by the player: kept, whatever it is and however it is cased.
+        for mine in [r"D:\caches\vkd3d", r"Z:\home\player\.cache\lvinux\vkd3d"] {
+            assert_eq!(vkd3d_cache_path(Some(OsStr::new(mine)), home), None, "{mine}");
+        }
     }
 
     #[test]

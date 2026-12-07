@@ -2588,8 +2588,15 @@ mod tests {
     /// A flight's `texture_back_ranges` reach title memory only when `texback::land`
     /// runs at landing: `writers` records `Writer { shadow: None }` for them so
     /// `holder` refuses to serve stale `Shadow` bytes over `[from, to)`.
+    /// Making the copy the test registers needs the host device
+    /// (`shadow::buffer_sides`), so on a bare runner it returns early as the
+    /// other device tests in this file do.
     #[test]
     fn flight_texture_back_ranges_refuse_stale_shadow_holder() {
+        if host().is_none() {
+            eprintln!("no host D3D12 device: the texture-back shadow test is skipped");
+            return;
+        }
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         const LEN: usize = 64 << 10;
         // SAFETY: private committed test pages kept alive for the registered Shadow.
@@ -2614,6 +2621,7 @@ mod tests {
             back,
             own: None,
             texture_back_ranges: textures,
+            ahead: Vec::new(),
         })];
         let active = writers(&items);
         assert!(

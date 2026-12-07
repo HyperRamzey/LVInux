@@ -25,6 +25,20 @@
 //! page shown in more than [`MANY_VIEWS`] places (what the title shows where
 //! it has nothing). `LVINUX_VIEW_GUARD=0`: each address for itself, as
 //! before.
+//!
+//! Whether a page a write fault met is writable now is one question about one
+//! page (`K32QueryWorkingSetEx`) where the kernel has that page in memory,
+//! and the region walk (`VirtualQuery`) only where it has not, or would not
+//! say ([`page_protection`]). The walk answers for the whole run of pages
+//! around an address that are alike and walks to the run's end to say how
+//! long it is; the reference fork measured 91 such questions a frame of 245
+//! microseconds each, 22 ms a frame of the title's threads' time (a timeline
+//! of the prologue's cell at 38 frames a second, RTX 3090 Ti, Ryzen 9
+//! 9950X3D). Wine 11.23 (Proton's ntdll) reports the page present and fills
+//! the same `PAGE_*` protection into the working-set record, which the tests
+//! here check against the walk for committed, reserved and freed pages under
+//! Wine; a query it cannot answer falls back to the walk unchanged.
+//! `LVINUX_PAGE_ASK=0`: the walk, as before.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Bound, RangeBounds};
@@ -2922,10 +2936,51 @@ thread_local! {
     static HOT_IN_TEST: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
 }
 
+/// Whether this process runs under Wine (Proton included): its ntdll
+/// exports `wine_get_version`. (`lvinux-hle`'s xmem and the CLI have their
+/// own probe; both depend on this crate, so theirs cannot be called here.)
+#[cfg(not(test))]
+fn on_wine() -> bool {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WINE.get_or_init(|| {
+        // SAFETY: plain lookups in ntdll, which is loaded in every process.
+        unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+        }
+    })
+}
+
+/// What `LVINUX_GUARD_HOT` resolves to in milliseconds, before the
+/// `LVINUX_AB` gate: `given` is its value as set, `named` whether
+/// `LVINUX_AB` names it, `wine` whether we run under Wine. An explicit
+/// value stands, `0` included (off); unset, it is 20 ms under Wine and off
+/// elsewhere; a switch `LVINUX_AB` names keeps 50 ms when its own variable
+/// gives none, as before.
+fn guard_hot_ms(given: Option<&str>, named: bool, wine: bool) -> f64 {
+    let given = given.and_then(|text| text.trim().parse::<f64>().ok());
+    if named {
+        return given.filter(|ms| *ms > 0.0).unwrap_or(50.0);
+    }
+    match given {
+        Some(ms) => ms.max(0.0),
+        None if wine => 20.0,
+        None => 0.0,
+    }
+}
+
 /// How long a block the title writes again and again is left open
-/// (`LVINUX_GUARD_HOT=<milliseconds>`; off unless given, 50 when only
-/// `LVINUX_AB` names it, which turns it on and off): a block that a write
-/// fault opens within that time after its last rest ended rests that long.
+/// (`LVINUX_GUARD_HOT=<milliseconds>`; 20 under Wine (Proton included)
+/// unless given, off elsewhere unless given, 50 when only `LVINUX_AB`
+/// names it, which turns it on and off): a block that a write fault opens
+/// within that time after its last rest ended rests that long.
+///
+/// Under Wine a fault is a signal and a change of protection waits for
+/// Wine's one lock over the address space, where on Windows both are cheap,
+/// so the default is on there and stays off elsewhere. Measured on an RTX
+/// 5070 Ti under Proton: frames over 70 ms 331 -> 286 with 20 ms at an
+/// unchanged frame rate; 50 ms cut as many but cost 1.4 fps.
 ///
 /// Nearly every block a frame makes read-only is written again and faults:
 /// 321 to 1,017 blocks made read-only and 323 to 331 guard faults a frame
@@ -2944,12 +2999,12 @@ fn hot() -> Option<std::time::Duration> {
     {
         static HOT: std::sync::OnceLock<(std::time::Duration, Option<u32>)> = std::sync::OnceLock::new();
         let &(keep, _bit) = HOT.get_or_init(|| {
-            let ms = std::env::var("LVINUX_GUARD_HOT").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|ms| *ms > 0.0);
             #[cfg(any(feature = "diagnostics", feature = "ab"))]
             let bit = crate::ab::bit("LVINUX_GUARD_HOT");
             #[cfg(not(any(feature = "diagnostics", feature = "ab")))]
-            let bit = None;
-            let ms = ms.or(bit.map(|_| 50.0)).unwrap_or(0.0);
+            let bit: Option<u32> = None;
+            let given = std::env::var("LVINUX_GUARD_HOT").ok();
+            let ms = guard_hot_ms(given.as_deref(), bit.is_some(), on_wine());
             (std::time::Duration::from_secs_f64(ms.min(1e6) / 1000.0), bit)
         });
         #[cfg(any(feature = "diagnostics", feature = "ab"))]
@@ -4828,16 +4883,90 @@ pub(crate) fn install() {
     });
 }
 
-/// Whether `at` is committed read-write memory now.
+/// The protection of the one page `at` lies in, where the system has that
+/// page in memory (`None`: it has not, or would not say).
+///
+/// `VirtualQuery` answers for the whole run of pages around an address that
+/// are alike, and walks to the end of it to say how long it is: for a view of
+/// hundreds of megabytes whose blocks are all read-only, hundreds of
+/// microseconds with the address space held against every change of
+/// protection. A write fault of the title's on a block that another of its
+/// threads is opening asked it so ([`writable`]): 91 such questions a frame
+/// of 245 microseconds each, 22 ms a frame of the title's threads' time, and
+/// the openings themselves (a change of protection each) 235 microseconds
+/// behind them; 3.2 ms of every frame's chain (the reference fork's timeline
+/// of the prologue's cell at 38 frames a second, RTX 3090 Ti, Ryzen 9
+/// 9950X3D). This asks about one page and walks nothing.
+/// `LVINUX_PAGE_ASK=0`: the region walk, as before.
+///
+/// The answer is the working set's: bit 0 says the page is in memory, bits 4
+/// to 14 its protection then, in the same `PAGE_*` values `VirtualQuery`
+/// gives. A page that is not in memory proves nothing — it may be committed
+/// and trimmed, or reserved — so the caller walks. Wine 11.23 fills both
+/// fields (its pagemap says which pages are resident), checked against the
+/// walk for committed read-write, committed read-only, reserved and freed
+/// pages by `the_one_page_answer_matches_the_region_walk_in_every_state`.
+fn page_protection(at: usize) -> Option<u32> {
+    use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if !crate::toggled!("LVINUX_PAGE_ASK") {
+        return None;
+    }
+    #[cfg(test)]
+    {
+        if ASK_FAILS_IN_TEST.with(std::cell::Cell::get) {
+            return None;
+        }
+    }
+    // SAFETY: plain data, the address asked about in it.
+    let mut info: PSAPI_WORKING_SET_EX_INFORMATION = unsafe { std::mem::zeroed() };
+    info.VirtualAddress = at as *mut _;
+    // SAFETY: our own process; an array of one record of that size.
+    let ok = unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), std::ptr::from_mut(&mut info).cast(), size_of_val(&info) as u32) } != 0;
+    // SAFETY: every form of the answer is these bits.
+    let flags = unsafe { info.VirtualAttributes.Flags };
+    // Bit 0: the page is in memory; bits 4 to 14: its protection then.
+    (ok && flags & 1 != 0).then_some(((flags >> 4) & 0x7ff) as u32)
+}
+
+/// Whether `at` is committed read-write memory now: one page's answer
+/// ([`page_protection`]), or the region walk where the system cannot give
+/// one ([`region_writable`]).
 fn writable(at: usize) -> bool {
+    use windows_sys::Win32::System::Memory::PAGE_READWRITE;
+    match page_protection(at) {
+        Some(protection) => protection == PAGE_READWRITE,
+        None => region_writable(at),
+    }
+}
+
+/// The region walk's answer to [`writable`]: one `VirtualQuery`, whose answer
+/// covers the whole run of pages around `at` that are alike.
+fn region_writable(at: usize) -> bool {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualQuery,
     };
+    #[cfg(test)]
+    {
+        REGION_WALKS_IN_TEST.with(|walks| walks.set(walks.get() + 1));
+    }
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
     let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
     n != 0 && info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`page_protection`] answers `None` for this thread's asks, as a query
+    /// the kernel cannot answer for does; a thread's own, so parallel tests
+    /// are not touched (`a_failed_one_page_query_falls_back_to_the_region_walk`).
+    static ASK_FAILS_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
+    /// How often [`region_writable`] has been asked on this thread since the
+    /// test last looked.
+    static REGION_WALKS_IN_TEST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// A runtime that keeps views in its books alone, for tests
@@ -4966,6 +5095,136 @@ mod parts_tests {
         let one = [AtomicU64::new(11)];
         assert!(!table.all_within(high, high + 1, &one, 0));
         assert!(table.all_within(high, high + 1, &one, 12));
+    }
+}
+
+#[cfg(test)]
+mod page_ask_tests {
+    use super::*;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc,
+        VirtualFree,
+    };
+
+    /// One 64 KiB page of each state the walk tells apart, released with the
+    /// test; the committed ones are made resident, so the kernel has them in
+    /// its working set (a page never touched is not). The decommitted page
+    /// stays inside the test's reservation: a released address could be
+    /// handed to a parallel test's `VirtualAlloc` between the release and
+    /// the asserts, and a test that took it turned this one red with no bug
+    /// here.
+    struct Pages {
+        committed: *mut u8,
+        readonly: *mut u8,
+        reserved: *mut u8,
+        decommitted: *mut u8,
+    }
+
+    impl Pages {
+        fn new() -> Pages {
+            let alloc = |flags: u32, protect: u32| {
+                // SAFETY: our own reservation of one page.
+                let at = unsafe { VirtualAlloc(std::ptr::null(), PAGE, flags, protect) } as *mut u8;
+                assert!(!at.is_null(), "VirtualAlloc({flags:#x}, {protect:#x})");
+                at
+            };
+            let pages = Pages {
+                committed: alloc(MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE),
+                readonly: alloc(MEM_COMMIT | MEM_RESERVE, PAGE_READONLY),
+                reserved: alloc(MEM_RESERVE, PAGE_READWRITE),
+                decommitted: alloc(MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE),
+            };
+            // SAFETY: inside our committed read-write page.
+            unsafe { pages.committed.write_volatile(1) };
+            // SAFETY: inside our committed read-only page; a read makes it resident.
+            unsafe { std::ptr::read_volatile(pages.readonly) };
+            // Decommitted, not released: the page is free to the kernel
+            // (no working-set answer, the walk says not writable) while the
+            // reservation still covers its address, so no other allocation
+            // can take it before the asserts.
+            // SAFETY: our own committed page, whole.
+            assert_ne!(unsafe { VirtualFree(pages.decommitted.cast(), PAGE, MEM_DECOMMIT) }, 0);
+            // SAFETY: asking to reserve a range that is still ours: the call
+            // must fail, which is what keeps the state check race-free.
+            assert!(
+                unsafe { VirtualAlloc(pages.decommitted.cast(), PAGE, MEM_RESERVE, PAGE_READWRITE) }.is_null(),
+                "a decommitted page left the test's reservation"
+            );
+            pages
+        }
+    }
+
+    impl Drop for Pages {
+        fn drop(&mut self) {
+            for at in [self.committed, self.readonly, self.reserved, self.decommitted] {
+                // SAFETY: our own reservations, released whole.
+                unsafe { VirtualFree(at.cast(), 0, MEM_RELEASE) };
+            }
+        }
+    }
+
+    /// Makes [`page_protection`] answer `None` for this thread until dropped,
+    /// as a query the kernel cannot answer for does.
+    struct AskFails;
+
+    impl AskFails {
+        fn new() -> AskFails {
+            ASK_FAILS_IN_TEST.with(|ask| ask.set(true));
+            AskFails
+        }
+    }
+
+    impl Drop for AskFails {
+        fn drop(&mut self) {
+            ASK_FAILS_IN_TEST.with(|ask| ask.set(false));
+        }
+    }
+
+    fn walks() -> u64 {
+        REGION_WALKS_IN_TEST.with(std::cell::Cell::get)
+    }
+
+    /// The one-page answer, where it gives one, is the region walk's, for
+    /// committed (read-write and read-only), reserved and decommitted pages
+    /// (the decommitted one inside a reservation the test keeps: [`Pages`]);
+    /// where it gives none, `writable` asks the walk and answers the same.
+    #[test]
+    fn the_one_page_answer_matches_the_region_walk_in_every_state() {
+        let pages = Pages::new();
+        // (Address, the one-page answer, the walk's answer.)
+        let states = [
+            (pages.committed as usize, Some(PAGE_READWRITE), true),
+            (pages.readonly as usize, Some(PAGE_READONLY), false),
+            (pages.reserved as usize, None, false),
+            (pages.decommitted as usize, None, false),
+        ];
+        for (at, one, walk) in states {
+            assert_eq!(page_protection(at), one, "the one-page answer at {at:#x}");
+            assert_eq!(region_writable(at), walk, "the region walk at {at:#x}");
+            assert_eq!(writable(at), walk, "writable at {at:#x}");
+        }
+    }
+
+    /// A query the kernel cannot answer for falls back to the region walk
+    /// unchanged: the walk is asked for every state, and its answer stands.
+    #[test]
+    fn a_failed_one_page_query_falls_back_to_the_region_walk() {
+        let pages = Pages::new();
+        let at = pages.committed as usize;
+        // The kernel answers for this page, so the one-page path is the one
+        // that would answer unforced.
+        assert_eq!(page_protection(at), Some(PAGE_READWRITE));
+        let _fails = AskFails::new();
+        REGION_WALKS_IN_TEST.with(|walks| walks.set(0));
+        assert!(writable(at), "a failed query lost the committed page");
+        assert_eq!(walks(), 1, "the region walk was not asked");
+        assert!(!writable(pages.reserved as usize));
+        assert!(!writable(pages.decommitted as usize));
+        assert_eq!(walks(), 3, "the region walk was not asked for every state");
+        drop(_fails);
+        REGION_WALKS_IN_TEST.with(|walks| walks.set(0));
+        assert!(writable(at));
+        assert_eq!(walks(), 0, "the one-page answer was not used when it could be");
     }
 }
 
@@ -6146,6 +6405,23 @@ mod tests {
         assert!(!writable(two) && !writable(one));
         assert_eq!(guard(one, one + BLOCK), Some(Vec::new()));
         drop_views(section, &[one, two], BLOCK);
+    }
+
+    /// `LVINUX_GUARD_HOT` resolves to 20 ms under Wine unless given; an
+    /// explicit value stands (`0`: off), and elsewhere unset stays off.
+    #[test]
+    fn guard_hot_defaults_to_20_ms_under_wine_only() {
+        assert_eq!(guard_hot_ms(None, false, false), 0.0);
+        assert_eq!(guard_hot_ms(None, false, true), 20.0);
+        assert_eq!(guard_hot_ms(Some("0"), false, true), 0.0);
+        assert_eq!(guard_hot_ms(Some("0"), false, false), 0.0);
+        assert_eq!(guard_hot_ms(Some("35"), false, true), 35.0);
+        assert_eq!(guard_hot_ms(Some("35"), false, false), 35.0);
+        assert_eq!(guard_hot_ms(Some(" 35 "), false, true), 35.0);
+        // A switch `LVINUX_AB` names still gives 50 ms on the phases it
+        // turns on.
+        assert_eq!(guard_hot_ms(None, true, false), 50.0);
+        assert_eq!(guard_hot_ms(None, true, true), 50.0);
     }
 
     /// A block written again soon after it rested ([`hot`]) rests longer: no

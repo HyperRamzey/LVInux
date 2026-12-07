@@ -17,6 +17,23 @@
 //! `known-pipelines.bin` (length, then the key, the shaders' stages and
 //! hashes, and the graphics state). They hold the title's own code: they stay
 //! in the cache folder.
+//!
+//! The pair is this fork's recorder, in SCSKiller's sense: a play session
+//! with `LVINUX_PIPELINE_BOOK=1` (`lvinux play` sets it) or `LVINUX_RECORD=1`
+//! writes down every pipeline it creates and every shader container it
+//! creates it from, deduplicated by content hash, appended, and read back by
+//! the next `lvinux preload --max`, which translates the containers with
+//! [`each_shader`] and makes every recorded pipeline (`warm`). That covers
+//! what a folder walk of the title cannot see: containers packed inside the
+//! title's `.rpf` archives, and containers a mod or a later build makes.
+//!
+//! Ray tracing needs no separate record here. The layer creates no ray
+//! tracing state objects (`CreateStateObject`/`DispatchRays` exist only in
+//! the replay recorder): the title's ray-tracing work is ordinary compute
+//! and graphics pipelines whose traversal loops the translator lifts to
+//! `RayQuery` (`LVINUX_HW_RT=1`). Those pipelines are recorded and warmed
+//! like every other one, and `LVINUX_HW_RT=1` is part of the translation
+//! key, so a preload or warm must run with the switch the play session used.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::CString;
@@ -37,10 +54,16 @@ const PIPELINES: &str = "known-pipelines.bin";
 const STAGES: [&str; 8] =
     ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
 
-/// `LVINUX_PIPELINE_BOOK=1`: the pipelines the title creates are kept.
+/// `LVINUX_PIPELINE_BOOK=1` (the name `lvinux play` sets) or
+/// `LVINUX_RECORD=1` (the same record, for a `run` without play's settings):
+/// the pipelines and containers the title creates are kept.
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LVINUX_PIPELINE_BOOK").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        ["LVINUX_PIPELINE_BOOK", "LVINUX_RECORD"]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some_and(|v| v == "1"))
+    })
 }
 
 /// The bytes a pipeline still owes to the shader and pipeline files.
@@ -372,6 +395,46 @@ fn walk_shaders(dir: &Path, mut f: impl FnMut(u8, [u8; 32], u64, u32)) -> u64 {
         at += 37 + u64::from(size);
     }
     at
+}
+
+/// Calls `f` with each shader container the book recorded in `dir`, once per
+/// content hash, and returns how many there were. This is the record's shader
+/// side: every container a recorded session created a pipeline from,
+/// including containers inside the title's packed archives that the folder
+/// walk `lvinux preload` does cannot see. A torn tail is left out.
+///
+/// The bytes are read from the file as it was when the walk began: a writer
+/// appending to it meanwhile does not change what is handed out.
+pub fn each_shader(dir: &Path, mut f: impl FnMut(&'static str, [u8; 32], &[u8])) -> usize {
+    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return 0 };
+    let len = file.metadata().map_or(0, |m| m.len());
+    let mut seen = HashSet::new();
+    let mut count = 0;
+    let mut at = 0u64;
+    let mut head = [0u8; 37];
+    loop {
+        if at + 37 > len || file.seek(SeekFrom::Start(at)).is_err() || file.read_exact(&mut head).is_err() {
+            break;
+        }
+        let size = u64::from(u32::from_le_bytes([head[33], head[34], head[35], head[36]]));
+        let Some(stage) = STAGES.get(usize::from(head[0])) else { break };
+        let mut hash = [0; 32];
+        hash.copy_from_slice(&head[1..33]);
+        let start = at + 37;
+        if start + size > len {
+            break;
+        }
+        if seen.insert(hash) {
+            let mut bytes = vec![0; size as usize];
+            if file.read_exact(&mut bytes).is_err() {
+                break;
+            }
+            f(stage, hash, &bytes);
+            count += 1;
+        }
+        at = start + size;
+    }
+    count
 }
 
 /// Calls `f` with each pipeline's number and entry; where the last whole one
@@ -849,6 +912,44 @@ mod tests {
         let mut seen = Vec::new();
         assert_eq!(walk_shaders(&dir, |stage, hash, at, len| seen.push((stage, hash[0], at, len))), one);
         assert_eq!(seen, [(5, 9, 37, 4)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The record's shader side (`each_shader`): a synthetic `known-shaders.bin`
+    /// holding two distinct containers, one of them twice, and a torn tail.
+    /// Every container is handed out once, with its stage and bytes; the torn
+    /// record is left out.
+    #[test]
+    fn the_record_hands_out_each_container_once_and_stops_at_a_torn_tail() {
+        let dir = scratch("each-shader");
+        let a = b"synthetic container a".to_vec();
+        let b = b"synthetic container b".to_vec();
+        let mut bytes = Vec::new();
+        for (stage, container) in [(5u8, &a), (1u8, &b), (5u8, &a)] {
+            bytes.push(stage);
+            bytes.extend(blake3::hash(container).as_bytes());
+            bytes.extend((container.len() as u32).to_le_bytes());
+            bytes.extend(container);
+        }
+        // A record cut inside its container is not handed out.
+        bytes.push(5);
+        bytes.extend([7u8; 32]);
+        bytes.extend(64u32.to_le_bytes());
+        bytes.extend([1, 2, 3]);
+        std::fs::write(dir.join(SHADERS), &bytes).unwrap();
+        let mut seen = Vec::new();
+        let n = each_shader(&dir, |stage, hash, container| seen.push((stage, hash, container.to_vec())));
+        assert_eq!(n, 2, "the duplicate is handed out once and the torn tail not at all");
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].0, "compute");
+        assert_eq!(seen[0].1, *blake3::hash(&a).as_bytes());
+        assert_eq!(seen[0].2, a);
+        assert_eq!(seen[1].0, "pixel");
+        assert_eq!(seen[1].1, *blake3::hash(&b).as_bytes());
+        assert_eq!(seen[1].2, b);
+        // A cache folder with no record is empty, not an error: the first
+        // preload of a title no run has recorded yet.
+        assert_eq!(each_shader(&dir.join("none"), |_, _, _| panic!("nothing to hand out")), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

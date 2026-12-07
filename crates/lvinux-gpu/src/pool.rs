@@ -1070,6 +1070,87 @@ fn small_placement() -> bool {
     *ON.get_or_init(|| std::env::var_os("LVINUX_POOL_SMALL").is_none_or(|v| v != "0"))
 }
 
+/// `D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT` (0x400; the windows crate 0.62.2
+/// names neither it nor the feature below): the host lays the resource out at
+/// its own granularity, which `GetResourceAllocationInfo` answers, instead of
+/// a whole multiple of 64 KiB.
+const TIGHT: D3D12_RESOURCE_FLAGS = D3D12_RESOURCE_FLAGS(0x400);
+
+/// `D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT`: a support tier of 1 or more says
+/// the host places resources with [`TIGHT`].
+const TIGHT_ALIGNMENT: D3D12_FEATURE = D3D12_FEATURE(54);
+
+/// Whether textures are placed at the host's tight alignment
+/// (`LVINUX_POOL_TIGHT=1`; off unless asked), where the host reports the
+/// feature ([`tight_tier`]).
+///
+/// At 64 KiB a piece takes a whole multiple of it whatever the texture is.
+/// Upstream measured 1,161 MB of rounding in 2,760 MB of pieces, and 108 MB
+/// in 2,123 MB with the flag, 415 MB more of texture on the card and 68.4 %
+/// fewer evictions (`51704b2`, an RX 7900 XT under RADV; their number, no run
+/// of ours). The same rounding on a 12 GB card is worth more.
+///
+/// Off by default because placing a texture at a multiple of 4 KiB inside a
+/// block is what the two device losses of the night of 2026-11-25 faulted
+/// in: GPU virtual-memory (GPUVM) page faults in a 256x256 block-compressed
+/// 7-level texture at 0x406000 and 0x3fe6000 of its block, the card reading
+/// it the moment its slot was made (runs steps-ab2 and start-3 in
+/// Belobug/VIctory-Belobug-AMD's report; [`small_placement`]). The flag is a
+/// different ask — the host is told and lays the texture out itself, and the
+/// reference never saw it refused — but what faulted was never proven. A run
+/// of ours decides; unset, every piece is placed exactly as before. (Ported
+/// from VIctory upstream 51704b2 and the `=0` hatch of its
+/// `gpu/pool-tight-switch`.)
+fn tight_asked() -> bool {
+    // `LVINUX_HOT_AB` file: new placements only (each piece keeps the
+    // alignment it was made with).
+    if let Some(v) = crate::hot::over("LVINUX_POOL_TIGHT") {
+        return v == "1";
+    }
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
+    if let Some(on) = crate::ab::pick("LVINUX_POOL_TIGHT") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LVINUX_POOL_TIGHT").is_some_and(|v| v == "1"))
+}
+
+/// Whether `device` places resources at tight alignment: the support tier it
+/// answers for `D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT` is 1 or more. Asked
+/// once; a host that does not know the feature fails the query and answers
+/// no (`CheckFeatureSupport` writes nothing then).
+///
+/// vkd3d-proton answers tier 1 when the Vulkan driver's
+/// `bufferImageGranularity` is 4 KiB or less, and not supported otherwise
+/// (`d3d12_device_caps_init_feature_tight_alignment`); on this machine's RTX
+/// 5070 that granularity is 0x400, so the feature is there under
+/// vkd3d-proton (measured with `vulkaninfo`, 2026-12-06). A host that answers
+/// a tier and then refuses the flag falls back to today's placement
+/// ([`placed`]).
+fn tight_tier(device: &ID3D12Device) -> bool {
+    static TIER: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    let tier = *TIER.get_or_init(|| {
+        let mut tier = 0i32;
+        // SAFETY: the feature's data is one tier (`D3D12_FEATURE_DATA_TIGHT_ALIGNMENT`
+        // is one enum), written in place.
+        let asked = unsafe {
+            device.CheckFeatureSupport(TIGHT_ALIGNMENT, (&raw mut tier).cast(), std::mem::size_of::<i32>() as u32)
+        };
+        let tier = if asked.is_ok() { tier } else { 0 };
+        tracing::info!(tier, "pool: the host's tight alignment tier");
+        tier
+    });
+    tier >= 1
+}
+
+/// Whether textures are placed with [`TIGHT`]: the switch asked for it and
+/// the host's probe ([`tight_tier`]) says it has it. The probe is not run
+/// when the switch is off, so an off switch costs nothing and changes
+/// nothing.
+fn tight_placement(asked: bool, probe: impl FnOnce() -> bool) -> bool {
+    asked && probe()
+}
+
 /// Diagnostics: whether the card reads a pooled texture inside the piece it
 /// was placed in. A block's address is taken as the lowest of its textures'
 /// descriptor bases less their pieces' starts (a texture's first level may
@@ -1247,6 +1328,43 @@ fn give_back_to(texture: &ID3D12Resource, piece: Piece, small: u64, to: &'static
     }
 }
 
+/// The description a texture is placed with, and what the host says its
+/// piece takes at the alignment it answers: with the [`TIGHT`] flag when
+/// `tight` ([`tight_placement`]) — the piece is then a multiple of the
+/// host's granularity, not of 64 KiB — and as before otherwise.
+///
+/// A host that answered a tier but refuses the flag falls back to the path
+/// below, which is the one this function had before the flag. `ask` is the
+/// host's `GetResourceAllocationInfo`, so the decision can be checked
+/// without a device.
+fn placed(
+    desc: &D3D12_RESOURCE_DESC,
+    tight: bool,
+    small: bool,
+    ask: impl Fn(&D3D12_RESOURCE_DESC) -> D3D12_RESOURCE_ALLOCATION_INFO,
+) -> Option<(D3D12_RESOURCE_DESC, D3D12_RESOURCE_ALLOCATION_INFO)> {
+    if tight {
+        let mut d = *desc;
+        d.Alignment = 0;
+        d.Flags |= TIGHT;
+        let info = ask(&d);
+        if info.SizeInBytes != u64::MAX {
+            return Some((d, info));
+        }
+    }
+    // Small textures lie at multiples of 4 KiB where the host allows it
+    // (the top mip is 64 KiB at most) and [`small_placement`] says so: 64 KiB
+    // each otherwise.
+    let mut d = *desc;
+    d.Alignment = if small { u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) } else { 0 };
+    let mut info = ask(&d);
+    if info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment {
+        d.Alignment = 0;
+        info = ask(&d);
+    }
+    (info.SizeInBytes != u64::MAX).then_some((d, info))
+}
+
 /// A texture of `desc` (no target, depth or unordered access) in a block;
 /// `None`: not pooled, or the host refused.
 ///
@@ -1260,26 +1378,17 @@ pub(crate) unsafe fn texture(
     if !on() {
         return None;
     }
-    // Small textures lie at multiples of 4 KiB where the host allows it
-    // (the top mip is 64 KiB at most) and [`small_placement`] says so: 64 KiB
-    // each otherwise.
     // SAFETY: the caller's description.
-    let mut d = unsafe { *desc };
-    d.Alignment = if small_placement() { u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) } else { 0 };
-    // SAFETY: plain queries.
-    let mut info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
-    if info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment {
-        d.Alignment = 0;
-        info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
-    }
-    if info.SizeInBytes == u64::MAX {
-        return None;
-    }
+    let desc = unsafe { *desc };
+    let tight = tight_placement(tight_asked(), || tight_tier(device));
+    // SAFETY: plain queries of a description derived from the caller's.
+    let (d, info) = placed(&desc, tight, small_placement(), |d| unsafe {
+        device.GetResourceAllocationInfo(0, &[*d])
+    })?;
     // For the census ([`stats_on`]): what its piece would be at multiples of
     // 4 KiB, if it does not lie at those and the host would have it there.
     let small = if stats_on() && info.Alignment > u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) {
-        // SAFETY: the caller's description.
-        let mut at = unsafe { *desc };
+        let mut at = desc;
         at.Alignment = u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT);
         // SAFETY: a plain query.
         let there = unsafe { device.GetResourceAllocationInfo(0, &[at]) };
@@ -2355,5 +2464,203 @@ mod tests {
             // SAFETY: plain query.
             assert!(host.device.GetDeviceRemovedReason().is_ok());
         }
+    }
+
+    /// The tight switch must be on and the host must answer the feature; the
+    /// probe is not even asked when the switch is off.
+    #[test]
+    fn tight_placement_needs_the_switch_and_the_probe() {
+        assert!(!tight_placement(false, || panic!("the probe runs with the switch off")));
+        assert!(!tight_placement(true, || false));
+        assert!(tight_placement(true, || true));
+    }
+
+    /// A host's `GetResourceAllocationInfo`, as the D3D12 rules give it: an
+    /// ask at 4 KiB is honoured only for a texture whose top mip is 64 KiB or
+    /// less, and refused (the documented `u64::MAX`) otherwise; an ask at no
+    /// alignment answers 64 KiB multiples; with the tight flag, the host's
+    /// own granularity — 256 bytes for the smallest textures, `tight`
+    /// otherwise up to 64 KiB, 64 KiB beyond, or refused (`None`) where the
+    /// host has no such tier.
+    fn host(
+        tight: Option<u64>,
+        honours_4k: bool,
+    ) -> impl Fn(&D3D12_RESOURCE_DESC) -> D3D12_RESOURCE_ALLOCATION_INFO {
+        move |d| {
+            let bytes = d.Width.max(1);
+            let small = bytes <= 64 << 10;
+            let asked_4k = d.Alignment == u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT);
+            let align = if d.Flags.0 & TIGHT.0 != 0 {
+                tight.map(|g| if bytes <= 4096 { 256 } else if small { g } else { 64 << 10 })
+            } else if asked_4k {
+                (honours_4k && small).then_some(4096)
+            } else {
+                Some(64 << 10)
+            };
+            match align {
+                Some(align) => D3D12_RESOURCE_ALLOCATION_INFO { SizeInBytes: bytes.next_multiple_of(align), Alignment: align },
+                None => D3D12_RESOURCE_ALLOCATION_INFO { SizeInBytes: u64::MAX, Alignment: 0 },
+            }
+        }
+    }
+
+    /// Today's placement, as it stood before the tight flag.
+    fn todays_placement(
+        desc: &D3D12_RESOURCE_DESC,
+        small: bool,
+        ask: impl Fn(&D3D12_RESOURCE_DESC) -> D3D12_RESOURCE_ALLOCATION_INFO,
+    ) -> Option<(D3D12_RESOURCE_DESC, D3D12_RESOURCE_ALLOCATION_INFO)> {
+        let mut d = *desc;
+        d.Alignment = if small { u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) } else { 0 };
+        let mut info = ask(&d);
+        if info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment {
+            d.Alignment = 0;
+            info = ask(&d);
+        }
+        (info.SizeInBytes != u64::MAX).then_some((d, info))
+    }
+
+    /// The switch off, and the switch on where the host has no tier, place
+    /// every texture exactly as before the flag: the same description and
+    /// the same piece, for small and large textures, with a host that honours
+    /// the 4 KiB ask and one that refuses it.
+    #[test]
+    fn the_switch_off_or_the_probe_failed_places_exactly_as_before() {
+        let descs = [
+            D3D12_RESOURCE_DESC { Width: 260, ..Default::default() },
+            D3D12_RESOURCE_DESC { Width: 32_768, ..Default::default() },
+            D3D12_RESOURCE_DESC { Width: 262_144, ..Default::default() },
+        ];
+        for desc in descs {
+            for small in [false, true] {
+                for honours_4k in [false, true] {
+                    let ask = host(Some(4096), honours_4k);
+                    let today = todays_placement(&desc, small, &ask).unwrap();
+                    // The switch off: the same description, the same piece.
+                    let off = placed(&desc, false, small, &ask).unwrap();
+                    assert_eq!(off, today);
+                    assert_eq!(off.0.Flags.0 & TIGHT.0, 0);
+                    // The switch on but no tier: the flag is asked and
+                    // refused, and the fallback is the same path.
+                    let no_tier = host(None, honours_4k);
+                    assert_eq!(
+                        placed(&desc, true, small, &no_tier).unwrap(),
+                        todays_placement(&desc, small, &no_tier).unwrap()
+                    );
+                }
+            }
+        }
+        // A host that refuses every ask: no placement, as before.
+        let never = |_: &D3D12_RESOURCE_DESC| D3D12_RESOURCE_ALLOCATION_INFO { SizeInBytes: u64::MAX, Alignment: 0 };
+        for small in [false, true] {
+            assert!(todays_placement(&D3D12_RESOURCE_DESC::default(), small, never).is_none());
+            assert!(placed(&D3D12_RESOURCE_DESC::default(), false, small, never).is_none());
+            assert!(placed(&D3D12_RESOURCE_DESC::default(), true, small, never).is_none());
+        }
+    }
+
+    /// With the switch and the tier, a texture is asked with the flag at no
+    /// alignment and its piece is the size the host answers at the alignment
+    /// it answers: 256 bytes for the smallest, 4 KiB for the rest of the
+    /// small ones, 64 KiB beyond. The description the size was asked for is
+    /// the one made.
+    #[test]
+    fn tight_placement_takes_the_hosts_size_and_alignment() {
+        let ask = host(Some(4096), false);
+        for (bytes, granularity) in [(260u64, 256u64), (4096, 256), (10_240, 4096), (49_152, 4096), (65_536, 4096)] {
+            let desc = D3D12_RESOURCE_DESC { Width: bytes, ..Default::default() };
+            let (d, info) = placed(&desc, true, true, &ask).unwrap();
+            assert_eq!(d.Flags.0 & TIGHT.0, TIGHT.0, "the flag is in the description the size was asked for");
+            assert_eq!(d.Alignment, 0);
+            assert_eq!(info.Alignment, granularity);
+            assert_eq!(info.SizeInBytes, bytes.next_multiple_of(granularity));
+        }
+        // A texture above 64 KiB is a multiple of 64 KiB under the flag too.
+        let large = D3D12_RESOURCE_DESC { Width: 262_144, ..Default::default() };
+        let (_, info) = placed(&large, true, false, &ask).unwrap();
+        assert_eq!((info.Alignment, info.SizeInBytes), (64 << 10, 262_144));
+    }
+
+    /// Pieces at the tight granularity pack without overlap, every one inside
+    /// its block, the block's free bytes account for each piece taken, and
+    /// giving them back makes the block whole again. The same footprints take
+    /// far less at 256 bytes/4 KiB than at 64 KiB multiples — upstream's
+    /// 1,161 MB of 2,760 MB of rounding, in miniature.
+    #[test]
+    fn tight_pieces_pack_without_overlap_and_the_block_accounts_for_them() {
+        const FOOTPRINTS: [u64; 10] = [260, 1_024, 4_096, 10_240, 16_384, 20_000, 32_768, 49_152, 65_536, 262_144];
+        let desc = |width| D3D12_RESOURCE_DESC { Width: width, ..Default::default() };
+        let pack = |tight: bool, small: bool, granularity: u64| {
+            let ask = host(Some(granularity), false);
+            let mut pool: Pool<u32> = Pool::new(1);
+            pool.add(0, BLOCK, 0);
+            let mut pieces = Vec::new();
+            let mut bytes = 0u64;
+            for &width in FOOTPRINTS.iter().cycle().take(300) {
+                let (_, info) = placed(&desc(width), tight, small, &ask).unwrap();
+                let (piece, _, _) = pool
+                    .take(info.SizeInBytes, info.Alignment.max(1), 0, || None)
+                    .unwrap_or_else(|| panic!("no room for {width} bytes at {}", info.Alignment));
+                assert_eq!((piece.block, piece.len), (0, info.SizeInBytes));
+                assert_eq!(piece.start % info.Alignment.max(1), 0, "a piece off its alignment");
+                assert!(piece.start + piece.len <= BLOCK, "a piece past its block");
+                bytes += piece.len;
+                assert_eq!(pool.free_bytes, BLOCK - bytes, "the free bytes account for every piece");
+                pieces.push((piece, info.Alignment));
+            }
+            // No two pieces overlap.
+            let mut ranges: Vec<(u64, u64)> = pieces.iter().map(|p| (p.0.start, p.0.len)).collect();
+            ranges.sort_unstable();
+            for w in ranges.windows(2) {
+                assert!(w[0].0 + w[0].1 <= w[1].0, "{:?} and {:?} overlap", w[0], w[1]);
+            }
+            // Every piece comes back and the block is whole again.
+            for (piece, _) in &pieces {
+                pool.give(*piece, 0);
+            }
+            pool.reclaim(REST, 1, false);
+            assert_eq!(pool.free_bytes, BLOCK, "every piece back: the block is whole");
+            let all_64k = pieces.iter().all(|(p, _)| p.start.is_multiple_of(64 << 10));
+            let off_64k = pieces.iter().any(|(p, _)| !p.start.is_multiple_of(64 << 10));
+            let on_alignment = pieces.iter().all(|(p, a)| p.start.is_multiple_of(*a));
+            (bytes, all_64k, off_64k, on_alignment)
+        };
+        let (at_64k, all_64k, _, _) = pack(false, false, 4096);
+        let (at_4k, _, off_64k, on_alignment) = pack(true, true, 4096);
+        let (at_256, _, _, _) = pack(true, true, 256);
+        assert!(all_64k, "at 64 KiB every piece is at a multiple of 64 KiB");
+        assert!(on_alignment, "every tight piece is at a multiple of its alignment");
+        assert!(off_64k, "a tight piece lies off a 64 KiB multiple");
+        assert!(at_4k < at_64k, "tight placement takes less: {at_4k} against {at_64k}");
+        assert!(at_256 < at_4k, "the smallest pieces at 256 bytes take less than at 4 KiB: {at_256} against {at_4k}");
+    }
+
+    /// What the host answers to the tight alignment probe, and what it says
+    /// a small texture takes with the flag, beside the same texture at 64 KiB
+    /// multiples. Printed: the tier differs by driver (`vkd3d-proton` answers
+    /// 1 when the Vulkan driver's `bufferImageGranularity` is 4 KiB or less).
+    /// The flag never asks for more than the 64 KiB placement, on a host
+    /// without the tier as much as on one with it.
+    #[test]
+    fn the_host_answers_the_tight_alignment_probe() {
+        let Some(host) = crate::host::host() else { return };
+        let ask = |d: &D3D12_RESOURCE_DESC| unsafe { host.device.GetResourceAllocationInfo(0, &[*d]) };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 256,
+            Height: 256,
+            DepthOrArraySize: 1,
+            MipLevels: 7,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_BC1_UNORM,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let tier = tight_tier(&host.device);
+        let (tight, at_64k) = (placed(&desc, true, false, ask).unwrap(), placed(&desc, false, false, ask).unwrap());
+        println!(
+            "the host's tight alignment tier: {tier}; a 256x256 BC1 texture of 7 levels: {} bytes at {} with the flag, {} bytes at {} without",
+            tight.1.SizeInBytes, tight.1.Alignment, at_64k.1.SizeInBytes, at_64k.1.Alignment
+        );
+        assert!(tight.1.SizeInBytes <= at_64k.1.SizeInBytes, "the flag asked for more than 64 KiB multiples");
     }
 }

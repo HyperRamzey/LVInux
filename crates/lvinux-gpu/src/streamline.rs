@@ -1597,12 +1597,31 @@ pub fn upscale(up: &Upscale) -> Taken {
     if !asked {
         return Taken::No("the title's list records nowhere (no host list)");
     }
-    if dlss { Taken::Dlss } else { Taken::Noted }
+    if dlss {
+        Taken::Dlss
+    } else {
+        note_exposure_unapplied("only frame generation was noted; the title's own upscaling runs");
+        Taken::Noted
+    }
 }
 
 /// The title's own upscaling ran for this reason.
 pub fn forwarded() {
     FORWARDED.fetch_add(1, Relaxed);
+    note_exposure_unapplied("the title's own FidelityFX upscaling ran");
+}
+
+/// One line when `LVINUX_EXPOSURE` asks for the exposure pass but DLSS is
+/// not the one upscaling: the pass lives in [`evaluate`] and will not run.
+/// Saying nothing would read as "applied".
+fn note_exposure_unapplied(why: &str) {
+    if crate::compose::exposure_ev().abs() > 1e-4 {
+        once!(
+            warn,
+            "LVINUX_EXPOSURE is set but {}: exposure is not applied (it runs on the DLSS route only)",
+            why
+        );
+    }
 }
 
 /// The selected host device, shared with the title-facing PC upscaler.
@@ -2146,6 +2165,7 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
     let camera = up.camera;
     let fail = |why: &str| {
         FAILED.fetch_add(1, Relaxed);
+        note_exposure_unapplied("DLSS could not record the upscaling");
         tracing::warn!(id, "DLSS: the upscaling was not recorded: {why} (the output keeps what it had)");
         false
     };
@@ -2178,6 +2198,21 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         Ok(recorded) => recorded,
         Err(why) => return fail(&why),
     };
+    // Fidelity plan F3, live exposure: right after DLSS produced the scene,
+    // before the title's interface composite. Real frames, DLSS-G and FSR 3
+    // FG all read this one exposed scene (the HUD-less copy for generated
+    // frames is taken at the present, after this list, so the interface
+    // extraction stays just the interface). Order: DLSS → exposure → a
+    // future NIS pass; a multiply and sharpening commute, but this is the
+    // fixed order. The output is left in the state DLSS left it.
+    if let Some((output, state)) = &textures[OUTPUT] {
+        crate::compose::expose(
+            &host.list,
+            output,
+            *state,
+            camera.flags & plan::FFX_HIGH_DYNAMIC_RANGE != 0,
+        );
+    }
     crate::external::output_written(up.resources[OUTPUT].0);
     EVALUATED.fetch_add(1, Relaxed);
     let all = EVALUATED_ALL.fetch_add(1, Relaxed) + 1;

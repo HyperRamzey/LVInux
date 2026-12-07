@@ -2431,6 +2431,92 @@ fn a_first_lane_read_of_a_uniform_shared_memory_read_lowers_on_wave32() {
     assert!(err.contains("a first-lane read where not every lane runs"), "got: {err}");
 }
 
+/// `LVINUX_EXCHANGE_JOIN=1`: a guarded first-lane read of two host waves gives the "has a
+/// lane" word and the first lane's value in one meeting (two group barriers, four loads)
+/// instead of two (four barriers, two loads each). The same words are read, so the result
+/// is the same. A `v_readlane_b32` makes the program cross its halves (an exchange of its
+/// own, in either form), and the EXEC saved around the first-lane read gives it a guard,
+/// which keeps the lowering on the exchanging path.
+#[test]
+fn a_guarded_first_lane_read_exchanges_both_words_in_one_meeting() {
+    let words = [
+        0xD760_000E,
+        0x0001_0B00, // v_readlane_b32 s14, v0, 40 (crosses the halves: exchange)
+        0x4A12_00FF,
+        100,         // v_add_nc_u32 v9, 100, v0
+        0x7D88_0081, // v_cmp_gt_u32_e32 vcc, 1, v0: lane 0 alone
+        0xBE86_246A, // s_and_saveexec_b64 s[6:7], vcc
+        0x7E20_0509, // v_readfirstlane_b32 s16, v9 (guarded)
+        0x7E04_0210, // v_mov_b32 v2, s16
+        0xBEFE_0406, // s_mov_b64 exec, s[6:7]
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0xE070_1000,
+        0x8002_020F, // buffer_store_dword v2, v1, s[8:11], 0 offen
+        S_ENDPGM,
+    ];
+    let native = native(&words);
+    let p = ir::build(&native.code, true, native.vgprs).unwrap();
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let lower_once = |joined: bool| {
+        // The short form (every lane in EXEC) is not this path: leave it out of the passes.
+        let passes = super::bitcode::opt::DEFAULT & !super::bitcode::opt::FIRST;
+        let was_wave = lower::TEST_HOST_WAVE.replace(Some(32));
+        let out = lower::with_exchange_join(joined, || {
+            super::with_shader_opt(passes, || {
+                lower::lower_counted(
+                    &lower::Parts {
+                        native: &native,
+                        p: &p,
+                        st: &st,
+                        io: &io,
+                        res: &res,
+                        inputs: Vec::new(),
+                        outputs: Vec::new(),
+                        prims: Vec::new(),
+                        mesh_stride: 0,
+                    },
+                    false,
+                )
+            })
+        });
+        lower::TEST_HOST_WAVE.set(was_wave);
+        out.expect("lower")
+    };
+    let apart = lower_once(false);
+    let joined = lower_once(true);
+    assert_eq!(
+        joined.group_barriers + 2,
+        apart.group_barriers,
+        "the joined exchange is one meeting, not two ({} vs {})",
+        joined.group_barriers,
+        apart.group_barriers
+    );
+
+    // The same words are read: run both translations when the host takes waves of 32.
+    let shader = |out: &lower::Lowered| HostShader {
+        ray_queries: Default::default(),
+        stage: HwStage::Cs,
+        dxil: out.dxil.clone(),
+        user_data: out.user_data.clone(),
+        samplers: out.samplers.clone(),
+        static_samplers: Vec::new(),
+        root_cbvs: out.root_cbvs.clone(),
+        root_srvs: out.root_srvs.clone(),
+        root_uavs: out.root_uavs.clone(),
+        root_indexed_views: res.root_indexed_views.clone(),
+    };
+    let ran_apart = run_group64_on_hosts(&shader(&apart), 0, 1);
+    let ran_joined = run_group64_on_hosts(&shader(&joined), 0, 1);
+    if !ran_apart.is_empty() && !ran_joined.is_empty() {
+        assert_eq!(ran_apart, ran_joined, "the joined exchange reads different words");
+        for (label, out) in ran_joined {
+            assert_eq!(out[0], 100, "{label}: the console's first lane");
+        }
+    }
+}
+
 #[test]
 fn the_builders_prefix_sum_lowers_and_validates_as_a_spilled_dispatch_x_program() {
     // Spilled user-data table (s[0:1], user data 16), so DispatchX counts

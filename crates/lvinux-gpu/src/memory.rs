@@ -874,7 +874,7 @@ impl Memory {
     /// the write watch here: the submission's asking stands.)
     fn land(&mut self, address: u64) {
         let page = address / PAGE;
-        if !crate::texture::committed((page * PAGE) as *const u8, PAGE as usize) {
+        if !page_there(page) {
             return;
         }
         let Some((len, header)) = self.packed_at(address) else {
@@ -1151,6 +1151,91 @@ impl Memory {
         );
         self.stats.from = Some((now, self.frame));
     }
+}
+
+/// A kernel page, for the working-set answer below.
+const KERNEL_PAGE: usize = 4096;
+/// The kernel pages of one 64 KiB title page.
+const KERNEL_PAGES: usize = PAGE as usize / KERNEL_PAGE;
+
+/// Whether the runtime's views of physical pages are believed without asking
+/// Windows (`LVINUX_MAPPED_BY_VIEWS=0`: not), which `crate::texture` reads
+/// before its own view-based answers; read once, as there.
+fn by_views() -> bool {
+    static BY_VIEWS: OnceLock<bool> = OnceLock::new();
+    *BY_VIEWS.get_or_init(|| std::env::var_os("LVINUX_MAPPED_BY_VIEWS").is_none_or(|v| v != "0"))
+}
+
+/// What the runtime's view table answers of a 64 KiB page: `shown` is how
+/// many of its bytes lie in views of physical pages (`None`: no view). A
+/// section's pages are reserved and the runtime commits each before it shows
+/// it (`crate::inplace`), so a page shown whole is committed as far as the
+/// title goes.
+fn shown_commits(shown: Option<u64>, len: usize) -> bool {
+    len != 0 && shown == Some(len as u64)
+}
+
+/// What one working-set answer proves of the kernel pages asked about:
+/// `true` only when the query succeeded and every page is physically present
+/// (bit 0 of its flags), which no reserved page is. Nothing else is proved: a
+/// page that is committed may be trimmed, and then it is reported as a
+/// reserved one is (`QueryWorkingSetEx`: "reports only those pages that are
+/// physically present at the exact moment it is called").
+fn working_set_proves(asked: bool, flags: &[usize]) -> bool {
+    asked && !flags.is_empty() && flags.iter().all(|flags| flags & 1 != 0)
+}
+
+/// One question to the kernel for the pages in `entries`: whether it
+/// answered (a failed batch proves nothing).
+fn ask_working_set(entries: &mut [windows_sys::Win32::System::ProcessStatus::PSAPI_WORKING_SET_EX_INFORMATION]) -> bool {
+    use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: a valid nonempty slice of the structures the query fills, in our own process.
+    unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), entries.as_mut_ptr().cast(), std::mem::size_of_val(entries) as u32) != 0 }
+}
+
+/// Whether the kernel's working set proves the 64 KiB page at `at`
+/// committed: one question for its 16 kernel pages.
+fn working_set_whole(at: usize) -> bool {
+    use windows_sys::Win32::System::ProcessStatus::PSAPI_WORKING_SET_EX_INFORMATION;
+    let first = at / KERNEL_PAGE;
+    // SAFETY: plain data.
+    let mut entries: [PSAPI_WORKING_SET_EX_INFORMATION; KERNEL_PAGES] = unsafe { std::mem::zeroed() };
+    for (i, entry) in entries.iter_mut().enumerate() {
+        entry.VirtualAddress = ((first + i) * KERNEL_PAGE) as *mut _;
+    }
+    let asked = ask_working_set(&mut entries);
+    // SAFETY: plain data the query filled in (or left zeroed when it failed).
+    let flags = entries.map(|entry| unsafe { entry.VirtualAttributes.Flags });
+    working_set_proves(asked, &flags)
+}
+
+/// Whether the 64 KiB page at `page` is committed. Two tables that answer
+/// without touching the page are asked first, and Windows only for the rest:
+///
+/// - the runtime's views of physical pages ([`shown_commits`]): the pages it
+///   shows are committed before it shows them, and a view's pages may have
+///   been trimmed since (the runtime's page table is the authority, as
+///   `um::resident` is upstream);
+/// - the kernel's working set ([`working_set_whole`]): a page whose 16 kernel
+///   pages are all physically present is committed, and no byte of it is read
+///   to find out.
+///
+/// [`crate::texture::committed`] is what is left: it reads one byte of each
+/// kernel page the working set cannot vouch for. `Memory::land` asks this
+/// question for every address the structure builder is given, 133 times a
+/// frame on the submitting thread and under the memory lock, so the cost of
+/// that read is paid where the page is not in the working set. The upstream
+/// tree fixed the same probe the same way (`xmem` commit `76eddb8`, "landing
+/// a structure asks our table whether its page is on the card": 56 us a call,
+/// `copies run_ms 8.3-8.7 -> 0.45-0.48` with ray tracing).
+fn page_there(page: u64) -> bool {
+    let at = (page * PAGE) as usize;
+    let len = PAGE as usize;
+    if by_views() && shown_commits(crate::inplace::shown_bytes(at, len), len) {
+        return true;
+    }
+    working_set_whole(at) || crate::texture::committed(at as *const u8, len)
 }
 
 /// A list with this key ([`HostList::used`]) asks the builder for sizes.
@@ -1854,5 +1939,67 @@ mod tests {
         assert_eq!(gone, [2]);
         assert_eq!(held.len(), 1);
         assert!(held.live.contains(&5));
+    }
+
+    /// The decision table of the two tables `land` asks before `committed`
+    /// (page states -> probe result). What they cannot prove falls through to
+    /// Windows; what they prove is answered without reading the page.
+    #[test]
+    fn the_page_tables_answer_only_what_they_prove() {
+        // Working set: all 16 kernel pages physically present -> committed
+        // (only bit 0 is looked at).
+        assert!(working_set_proves(true, &[1, 1, 1, 1]));
+        assert!(working_set_proves(true, &[0b1, 0b11, 0b101, 0b1]));
+        // One trimmed: a committed page may be trimmed, and a reserved one
+        // looks the same, so nothing is proved and `committed` is asked.
+        assert!(!working_set_proves(true, &[0b1, 0b10]));
+        // The query failed: the buffer is not evidence.
+        assert!(!working_set_proves(false, &[0b1, 0b1]));
+        // No pages: nothing proved.
+        assert!(!working_set_proves(true, &[]));
+        // Views: a page shown whole by views of physical pages is committed
+        // there; a hole, no view, or no bytes proves nothing.
+        assert!(shown_commits(Some(PAGE), PAGE as usize));
+        assert!(!shown_commits(Some(PAGE - KERNEL_PAGE as u64), PAGE as usize));
+        assert!(!shown_commits(None, PAGE as usize));
+        assert!(!shown_commits(Some(PAGE), 0));
+    }
+
+    /// Real page states: a committed page whose kernel pages were touched is
+    /// there without a byte being read to find out; a reserved one is not,
+    /// and neither is a decommitted one. The decommitted page stays inside
+    /// the test's reservation: a released address could be allocated by a
+    /// parallel test between the free and the assert (the allocator is
+    /// process-wide and the tests run in parallel), and a range still
+    /// reserved cannot.
+    #[test]
+    fn a_committed_page_is_there_and_a_reserved_one_is_not() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        // One reservation of two 64 KiB pages (VirtualAlloc's granularity):
+        // the first committed and made resident, the second left reserved.
+        // SAFETY: our own reservation of two pages.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 2 * PAGE as usize, MEM_RESERVE, PAGE_READWRITE) } as *mut u8;
+        assert!(!base.is_null());
+        // SAFETY: committing the first page of our reservation.
+        assert_eq!(unsafe { VirtualAlloc(base.cast(), PAGE as usize, MEM_COMMIT, PAGE_READWRITE) } as *mut u8, base);
+        let committed = base;
+        // SAFETY: the second page of our reservation, still reserved.
+        let reserved = unsafe { base.add(PAGE as usize) };
+        for i in 0..KERNEL_PAGES {
+            // SAFETY: inside our committed page.
+            unsafe { committed.add(i * KERNEL_PAGE).write_volatile(1) };
+        }
+        let there = |at: *mut u8| page_there(at as usize as u64 / PAGE);
+        assert!(there(committed));
+        assert!(!there(reserved));
+        // Decommitted inside the reservation: not there, and no parallel
+        // allocation can take its address while the reservation lives.
+        // SAFETY: our own committed page, whole.
+        assert_ne!(unsafe { VirtualFree(committed.cast(), PAGE as usize, MEM_DECOMMIT) }, 0);
+        assert!(!there(committed));
+        // SAFETY: our own reservation, released whole.
+        assert_ne!(unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) }, 0);
     }
 }

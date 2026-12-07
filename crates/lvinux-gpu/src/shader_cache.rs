@@ -64,7 +64,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `LVINUX_HDR_CLAMP=0`, `LVINUX_SAMPLED_MARKS=1` or `LVINUX_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 56] = [
+const KEYED: [&str; 64] = [
     "LVINUX_WAVE_WIDE",
     "LVINUX_WATER_VOLUME_PORTALS",
     "LVINUX_WAVE_DEEP_SKIPS",
@@ -96,6 +96,7 @@ const KEYED: [&str; 56] = [
     "LVINUX_QUAD_DIVERGENT",
     "LVINUX_THREAD_TICKET",
     "LVINUX_LDS_LOOP_ATOMICS",
+    "LVINUX_HOST_FLOAT",
     "LVINUX_LDS_BOUNDS",
     "LVINUX_LDS_BOUNDS_EXEMPT",
     "LVINUX_LDS_MESH_FREE",
@@ -117,6 +118,11 @@ const KEYED: [&str; 56] = [
     "LVINUX_MED3_CLAMP",
     "LVINUX_VMEM_ALIGN4",
     "LVINUX_GATHER_ORDER",
+    "LVINUX_QUARTET_REORDER",
+    // The uniform-mask phi join (`structure.rs`) and the joined first-lane exchange
+    // (`lower.rs`): both change the masks or the exchanges of a translation.
+    "LVINUX_MASK_PHI_SAME",
+    "LVINUX_EXCHANGE_JOIN",
     // The translator's late additions (Darner `de329bf`): the legacy multiply's forms and
     // finiteness proof, constant-row hoisting out of loops, the M0 waterfall, and the
     // per-program loop limit. Each changes what a translation stores, so each value joins
@@ -126,6 +132,16 @@ const KEYED: [&str; 56] = [
     "LVINUX_LICM_CBUF",
     "LVINUX_MOVREL_WATERFALL",
     "LVINUX_SHADER_LOOP_LIMIT_OF",
+    // The fast-math flags on general FP ALU and the entry's f32 denormal mode:
+    // each changes the code and the attributes a translation writes.
+    "LVINUX_FAST_MATH",
+    "LVINUX_F32_DENORM",
+    // The larp structural passes (ca64b8f): empty edge blocks left out of the module
+    // (`bitcode::Module::skip_empty_edges`) and a counted loop's limit leaving through
+    // the loop's own exit for every stage (`emit::lower`'s `find_exit_caps`). Each
+    // changes the form of a translation, so each value joins the key.
+    "LVINUX_JOIN_EDGES",
+    "LVINUX_LOOP_EXIT",
 ];
 
 /// What identifies a translation beside its container: the translator

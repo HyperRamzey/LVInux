@@ -10,12 +10,18 @@
 //! nothing had written (run rw1, `LVINUX_READ_WATCH=1`: about 30 places in
 //! the title read those two kinds), and boats sank.
 //!
+//! Inland water is the same: a 64x64 R8G8_UINT flow map (DXGI format 50) the
+//! title's code reads to steer the player and boats; without the copy-back
+//! they drift and drown. (The fork's default: darner `texback.rs` and
+//! revictory-rdna3 `texback.rs:37`.)
+//!
 //! For textures of the kinds in `LVINUX_TEXTURE_BACK` (comma-separated
-//! `<width>x<height>f<format>`; unset or `1`: the four water formats found by
-//! the upstream trace; `0`: none), a list in which shaders write one copies it
-//! into a read-back buffer of ours when it closes, and once the list has run
-//! the texels are tiled into the texture's title memory in the console's
-//! layout, as the console's GPU would have left them.
+//! `<width>x<height>f<format>`; unset or `1`: the ocean formats found by the
+//! upstream trace and the inland flow map; `0`: none), a list in which
+//! shaders write one copies it into a read-back buffer of ours when it
+//! closes, and once the list has run the texels are tiled into the texture's
+//! title memory in the console's layout, as the console's GPU would have
+//! left them.
 //!
 //! shortcut: by kind, not by texture: textures of those kinds the title never
 //! reads are copied back too (about a megabyte per such list). The copy shows
@@ -264,6 +270,33 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+/// The kinds copied back when `LVINUX_TEXTURE_BACK` names none: the ocean
+/// formats the upstream trace found, and inland water's flow map.
+const DEFAULT_KINDS: &str = "256x256f41,256x256f16,64x64f16,128x128f36,64x64f50";
+
+/// The kinds a comma-separated `<width>x<height>f<format>` list names (a
+/// piece that does not parse is left out).
+fn parse_kinds(list: &str) -> Vec<(u64, u32, u32)> {
+    list.split(',')
+        .filter_map(|k| {
+            let (size, format) = k.trim().split_once('f')?;
+            let (w, h) = size.split_once('x')?;
+            Some((w.parse().ok()?, h.parse().ok()?, format.parse().ok()?))
+        })
+        .collect()
+}
+
+/// The kinds a `LVINUX_TEXTURE_BACK` value names: unset or `1` is the
+/// default list, any other value the list it gives. Pure, so a test can ask
+/// the decision the environment reader makes without touching the
+/// environment.
+fn kinds_for(found: Option<&str>) -> Vec<(u64, u32, u32)> {
+    match found {
+        None | Some("1") => parse_kinds(DEFAULT_KINDS),
+        Some(spec) => parse_kinds(spec),
+    }
+}
+
 /// The kinds copied back: (width, height, format).
 fn kinds() -> &'static [(u64, u32, u32)] {
     #[cfg(test)]
@@ -272,19 +305,7 @@ fn kinds() -> &'static [(u64, u32, u32)] {
     }
     static KINDS: OnceLock<Vec<(u64, u32, u32)>> = OnceLock::new();
     KINDS.get_or_init(|| {
-        const DEFAULT: &str = "256x256f41,256x256f16,64x64f16,128x128f36";
-        let list = match std::env::var("LVINUX_TEXTURE_BACK").as_deref() {
-            Ok("1") | Err(_) => DEFAULT.to_owned(),
-            Ok(spec) => spec.to_owned(),
-        };
-        let kinds: Vec<(u64, u32, u32)> = list
-            .split(',')
-            .filter_map(|k| {
-                let (size, format) = k.trim().split_once('f')?;
-                let (w, h) = size.split_once('x')?;
-                Some((w.parse().ok()?, h.parse().ok()?, format.parse().ok()?))
-            })
-            .collect();
+        let kinds = kinds_for(std::env::var("LVINUX_TEXTURE_BACK").ok().as_deref());
         if !kinds.is_empty() {
             tracing::info!(?kinds, "textures of these kinds that shaders write are copied back into title memory (LVINUX_TEXTURE_BACK)");
         }
@@ -292,11 +313,16 @@ fn kinds() -> &'static [(u64, u32, u32)] {
     })
 }
 
+/// Whether a texture of `kind` (width, height, format) is copied back:
+/// membership in the list [`kinds`] names, the decision [`wanted`] takes for
+/// a resource.
+fn wanted_kind(kinds: &[(u64, u32, u32)], kind: (u64, u32, u32)) -> bool {
+    kinds.contains(&kind)
+}
+
 /// Whether title texture `resource` is of a kind copied back.
 pub(crate) fn wanted(resource: This) -> bool {
-    let kinds = kinds();
-    !kinds.is_empty()
-        && crate::resource::texture_kind(resource).is_some_and(|k| kinds.contains(&k))
+    crate::resource::texture_kind(resource).is_some_and(|k| wanted_kind(kinds(), k))
 }
 
 /// An outstanding write to a specific allocation. Mapping and resource
@@ -729,6 +755,37 @@ mod tests {
             let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
             String::from_utf16_lossy(&desc.Description[..end])
         }
+    }
+
+    /// The inland-water flow map is copied back by default, and the spec
+    /// string path takes it too.
+    ///
+    /// The behavioural asserts come first and go through the real decision —
+    /// the value selection ([`kinds_for`] as the environment reader calls
+    /// it) and the predicate [`wanted`] uses — so removing the flow map from
+    /// `DEFAULT_KINDS` turns them red. The exact list is pinned after them as
+    /// a secondary check.
+    #[test]
+    fn the_default_kinds_include_the_inland_water_flow_map() {
+        let default = kinds_for(None);
+        assert!(
+            wanted_kind(&default, (64, 64, 50)),
+            "the inland water flow map (64x64 R8G8_UINT, DXGI format 50) is copied back by default"
+        );
+        assert!(
+            !wanted_kind(&default, (64, 64, 28)),
+            "a kind the default list does not name is not copied back"
+        );
+        assert_eq!(kinds_for(Some("1")), default, "`=1` names the default kinds");
+        assert_eq!(
+            kinds_for(Some("256x256f41, 64x64f50")),
+            vec![(256, 256, 41), (64, 64, 50)],
+            "an explicit list replaces the default"
+        );
+        assert_eq!(
+            parse_kinds(DEFAULT_KINDS),
+            vec![(256, 256, 41), (256, 256, 16), (64, 64, 16), (128, 128, 36), (64, 64, 50)]
+        );
     }
 
     #[test]

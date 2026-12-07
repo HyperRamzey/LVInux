@@ -642,12 +642,38 @@ pub fn structure_wide_host(
             return Err(TOO_LARGE);
         }
         if wrong.is_empty() && new_derived.is_empty() {
+            if same_phis() && l.alias_same_phis() {
+                // (another round with the joins that join the same masks as one)
+                l.reset();
+                continue;
+            }
             return l.finish(&execs, &cond);
         }
         l.unresolved.extend(wrong);
         l.derived_phis.extend(new_derived);
         l.reset();
     }
+}
+
+/// `LVINUX_MASK_PHI_SAME=1`: lane-mask joins of one block that join the same masks on
+/// every edge are one mask ([`Lanes::alias_same_phis`]). Off unless asked: it changes the
+/// masks of every program that has such joins, which proves more of them (waterfall loops
+/// over per-lane descriptors that keep the lanes still to do in EXEC and in an SGPR pair,
+/// above all in console wave64 programs on 32-lane hosts) and so changes their translation.
+/// Part of the translation: the shader cache keys on it.
+pub fn same_phis() -> bool {
+    #[cfg(test)]
+    if let Some(on) = SAME_PHIS_TEST.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LVINUX_MASK_PHI_SAME").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`same_phis`] on or off on this thread, whatever the variable says.
+    pub(crate) static SAME_PHIS_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// A lane mask by the values of its low and high dword (both the low one in
@@ -670,6 +696,12 @@ struct Lanes<'a> {
     /// Phi ids whose joins depend on EXEC or VALU results (including along
     /// back edges), carried across resets so their joins stay in `masks`.
     derived_phis: HashSet<Value>,
+    /// With [`same_phis`]: [`Atom::Phi`] joins taken as another join of the same block
+    /// (its id and key), with their own block and incoming keys, carried across resets
+    /// ([`Self::alias_same_phis`]).
+    phi_alias: Map<Value, (Value, Key, usize, Vec<Key>)>,
+    /// Pairs (join, the join it was taken as) found to differ on some edge: never again.
+    phi_apart: HashSet<(Value, Value)>,
     b: Bools,
     /// Masks derived from EXEC and VALU results.
     masks: Map<Key, Bool>,
@@ -720,6 +752,7 @@ struct Join {
 struct PhiJoin {
     block: usize,
     id: Value,
+    key: Key,
     derived: bool,
     args: Vec<Key>,
 }
@@ -768,6 +801,8 @@ impl<'a> Lanes<'a> {
             phis,
             unresolved: HashSet::new(),
             derived_phis: HashSet::new(),
+            phi_alias: Map::default(),
+            phi_apart: HashSet::new(),
             b: Bools::new(),
             masks: Map::default(),
             other: Map::default(),
@@ -929,6 +964,68 @@ impl<'a> Lanes<'a> {
             }
         }
         (wrong, new_derived)
+    }
+
+    /// [`same_phis`]: after a round that settled, the [`Atom::Phi`] joins of one block whose
+    /// incoming masks are the same on every edge are taken as one (the first of them by
+    /// value), and the joins taken so earlier that now differ on some edge are let go again.
+    /// Whether anything changed (then the round is made again).
+    ///
+    /// Why it is exact: two joins of one block that take the same mask on every edge into
+    /// it hold the same lanes on every arrival, whatever the masks on the edges are made
+    /// of, the two joins themselves included (the same function of the same values). This
+    /// is how LLVM's waterfall loops keep the lanes still to do twice: in EXEC and in the
+    /// SGPR pair `s_andn2_wrexec` narrows (`s_mov_b64 s[32:33], exec` before the loop),
+    /// two phis at the loop's top that the round above gives atoms of their own, so the
+    /// loop's retry could not be shown to keep the lanes still waiting (`resource`'s
+    /// waterfall proof) and every such loop of a wave64 program in two host waves went
+    /// round with group barriers in it.
+    fn alias_same_phis(&mut self) -> bool {
+        let mut changed = false;
+        // the joins taken as another before: still the same on every edge?
+        let held: Vec<(Value, Value, usize, Vec<Key>)> = self
+            .phi_alias
+            .iter()
+            .map(|(&b, (a, _, block, args))| (b, *a, *block, args.clone()))
+            .collect();
+        let of_a: Map<Value, Vec<Key>> =
+            self.phi_joins.iter().map(|pj| (pj.id, pj.args.clone())).collect();
+        for (b, a, _, args) in held {
+            let same = of_a.get(&a).is_some_and(|aa| {
+                aa.len() == args.len()
+                    && aa.clone().into_iter().zip(args.clone()).all(|(x, y)| self.mask(x).0 == self.mask(y).0)
+            });
+            if !same {
+                self.phi_alias.remove(&b);
+                self.phi_apart.insert((b, a));
+                changed = true;
+            }
+        }
+        // new ones: by block and the masks on its edges, the first join of each
+        let mut first: HashMap<(usize, Vec<Bool>), (Value, Key)> = HashMap::new();
+        let mut joins: Vec<(usize, Value, Key, Vec<Key>)> = self
+            .phi_joins
+            .iter()
+            .map(|pj| (pj.block, pj.id, pj.key, pj.args.clone()))
+            .collect();
+        joins.sort_by_key(|j| (j.0, j.1));
+        for (block, id, key, args) in joins {
+            if self.phi_alias.contains_key(&id) {
+                continue;
+            }
+            let masks: Vec<Bool> = args.iter().map(|&a| self.mask(a).0).collect();
+            match first.get(&(block, masks.clone())) {
+                Some(&(a, akey)) if a != id && !self.phi_apart.contains(&(id, a)) => {
+                    self.phi_alias.insert(id, (a, akey, block, args));
+                    changed = true;
+                }
+                Some(_) => {}
+                None => {
+                    first.insert((block, masks), (id, key));
+                }
+            }
+        }
+        changed
     }
 
     fn finish(
@@ -1164,6 +1261,10 @@ impl<'a> Lanes<'a> {
             .map(|n| (arg(lo, k.0, n), arg(hi, k.1, n)))
             .collect();
         let id = lo.map_or(k.1, |_| k.0);
+        if let Some(&(_, key, _, _)) = self.phi_alias.get(&id) {
+            // the same masks on every edge as that join: the same mask
+            return self.join(key);
+        }
         let mut derived = self.derived_phis.contains(&id);
         // (edge condition, mask) per forward edge; back edges come later.
         let mut forward = Vec::new();
@@ -1208,6 +1309,7 @@ impl<'a> Lanes<'a> {
             self.phi_joins.push(PhiJoin {
                 block,
                 id,
+                key: k,
                 derived,
                 args,
             });
@@ -2122,6 +2224,64 @@ mod tests {
                 .iter()
                 .any(|&e| matches!(s.bools.support(e)[..], [Atom::Lane(_)])),
             "{edges:?}"
+        );
+    }
+
+    #[test]
+    fn mask_phis_joining_the_same_masks_are_one_mask() {
+        let cnd = |mask: u32| 258 | (259 << 9) | (mask << 18);
+        let p = build(
+            &[
+                0xD4C2_0002,
+                0x0002_0080, // 0: v_cmp_eq_u32 s2, 0, v0
+                0xBF06_0100, // 8: s_cmp_eq_u32 s0, s1
+                0xBF85_0002, // 12: s_cbranch_scc1 -> 24
+                0xBE83_0302, // 16: s_mov_b32 s3, s2
+                0xBF82_0003, // 20: s_branch -> 36
+                0xBE82_0380, // 24: s_mov_b32 s2, 0
+                0xBE83_0380, // 28: s_mov_b32 s3, 0
+                0xBF80_0000, // 32: s_nop 0
+                0xD501_0001,
+                cnd(2), // 36: v_cndmask_b32 v1, v2, v3, s2
+                0xD501_0001,
+                cnd(3), // 40: v_cndmask_b32 v4, v2, v3, s3
+                S_ENDPGM, // 44
+            ],
+            false,
+        );
+        let phi = |reg| {
+            p.blocks
+                .iter()
+                .flat_map(|b| &b.phis)
+                .find(|phi| phi.reg == reg)
+                .unwrap_or_else(|| panic!("mask phi for {reg:?}"))
+                .value
+        };
+        // The two phis of the join block take the same masks on both edges:
+        // the compare's lane mask from the entry, zero from the other path.
+        let (two, three) = (phi(Reg::S(2)), phi(Reg::S(3)));
+        let atom = |s: &Structured, v| s.masks.get(&v).and_then(|&m| s.bools.node(m));
+
+        SAME_PHIS_TEST.with(|t| t.set(Some(false)));
+        let apart = structure(&p).unwrap();
+        assert_ne!(
+            atom(&apart, two),
+            atom(&apart, three),
+            "without the switch each join is an atom of its own"
+        );
+
+        SAME_PHIS_TEST.with(|t| t.set(Some(true)));
+        let same = structure(&p).unwrap();
+        SAME_PHIS_TEST.with(|t| t.set(None));
+        assert_eq!(
+            atom(&same, two),
+            atom(&same, three),
+            "joins with the same mask on every edge are one"
+        );
+        assert!(
+            matches!(atom(&same, two), Some((Atom::Phi(v), _, _)) if v == two || v == three),
+            "{:?}",
+            atom(&same, two)
         );
     }
 

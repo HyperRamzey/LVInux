@@ -609,6 +609,112 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     Ok(())
 }
 
+/// Translates every shader container the pipeline book recorded under
+/// `pipelines` (`known-shaders.bin`: the containers the title created
+/// pipelines from in earlier sessions), including ones inside the title's
+/// packed archives that [`precompile`]'s folder walk cannot see. `shaders` is
+/// the translation cache `precompile` opens. Returns how many distinct
+/// containers the record held.
+///
+/// `lvinux preload --max` (`LVINUX_PRELOAD_MAX=1`) runs this after the folder
+/// walk, then warms every known pipeline. The translation key includes
+/// `LVINUX_HW_RT`, so a preload for a run with hardware ray tracing must carry
+/// that switch too; play's preload inherits it. The title's ray tracing makes
+/// no separate state objects: its ray-tracing work is compute and graphics
+/// pipelines whose traversal loops the translator lifts to `RayQuery`, and
+/// they are recorded and warmed like every other pipeline.
+///
+/// Returns (distinct containers in the record, translated, do not translate).
+#[cfg(windows)]
+pub fn precompile_recorded(pipelines: &Path, shaders: &Path, jobs: Option<usize>) -> Result<(usize, usize, usize)> {
+    lvinux_hle::modules::d3d12x::use_shader_cache(shaders.to_path_buf());
+    let threads = jobs
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()))
+        .max(1);
+    let started = std::time::Instant::now();
+    let done = AtomicUsize::new(0);
+    let failed = Mutex::new(BTreeMap::<String, (usize, String)>::new());
+    // Bounded: the record is read one container at a time and handed to the
+    // translators, so a record of gigabytes is never held in memory at once.
+    let (send, recv) = std::sync::mpsc::sync_channel::<([u8; 32], Vec<u8>)>(threads.saturating_mul(4));
+    let recv = std::sync::Arc::new(Mutex::new(recv));
+    let total = std::thread::scope(|s| {
+        for _ in 0..threads {
+            let recv = recv.clone();
+            let (done, failed) = (&done, &failed);
+            s.spawn(move || {
+                loop {
+                    // The lock is let go before translating: one worker waits
+                    // on the channel, the others translate.
+                    let next = recv.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                    let Ok((hash, bytes)) = next else { break };
+                    match contain_panic(|| lvinux_hle::modules::d3d12x::precompile(&bytes)) {
+                        Ok(_) => {
+                            done.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(why) => {
+                            let example = hash[..8].iter().map(|b| format!("{b:02x}")).collect();
+                            let mut failed = lock(failed);
+                            failed.entry(why).or_insert_with(|| (0, example)).0 += 1;
+                        }
+                    }
+                }
+            });
+        }
+        let total = lvinux_hle::known_pipelines::each_shader(pipelines, |_, hash, bytes| {
+            let _ = send.send((hash, bytes.to_vec()));
+        });
+        drop(send);
+        total
+    });
+    let failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());
+    let translated = done.load(Ordering::Relaxed);
+    let refused = failed.values().map(|f| f.0).sum::<usize>();
+    if total == 0 {
+        println!("No recorded shader containers: a session with LVINUX_PIPELINE_BOOK=1 (play sets it) or LVINUX_RECORD=1 writes them down.");
+        return Ok((0, 0, 0));
+    }
+    println!(
+        "{total} shader containers in the record, {translated} translated, {refused} do not translate, {:.0} s",
+        started.elapsed().as_secs_f64()
+    );
+    for (why, (n, hash)) in failed {
+        println!("  {n:>5}  {why}  (e.g. {hash})");
+    }
+    Ok((total, translated, refused))
+}
+
+/// The record→precompile round trip: a synthetic `known-shaders.bin` names two
+/// distinct containers, one of them twice; each reaches the translator once.
+/// The containers are synthetic bytes, not the title's, and neither is DXIL,
+/// so both are counted as refused rather than silently skipped.
+#[cfg(windows)]
+#[test]
+fn precompile_recorded_hands_each_recorded_container_to_the_translator() {
+    let base = tempfile::tempdir().expect("a temporary folder");
+    let pipelines = base.path().join("pipelines");
+    std::fs::create_dir_all(&pipelines).expect("the pipelines folder");
+    let a = b"synthetic record container a";
+    let b = b"synthetic record container b";
+    let mut record = Vec::new();
+    for (stage, container) in [(5u8, &a[..]), (1u8, &b[..]), (5u8, &a[..])] {
+        record.push(stage);
+        record.extend(blake3::hash(container).as_bytes());
+        record.extend((container.len() as u32).to_le_bytes());
+        record.extend(container);
+    }
+    std::fs::write(pipelines.join("known-shaders.bin"), &record).expect("the record");
+    let shaders = base.path().join("shaders");
+    let (total, translated, refused) =
+        precompile_recorded(&pipelines, &shaders, Some(2)).expect("the record is read");
+    assert_eq!(total, 2, "the duplicate is one container");
+    assert_eq!(
+        (translated, refused),
+        (0, 2),
+        "neither synthetic container is DXIL: both are attempted and counted"
+    );
+}
+
 fn translate(
     source: &Source,
     path: &Path,

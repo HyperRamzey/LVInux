@@ -3,12 +3,29 @@
 //! second (the interface) over the first (the scene). The game presents two
 //! planes on Series S; a title with a dynamic resolution presents part of
 //! its texture (`D3D12XBOX_PRESENT_PLANE_PARAMETERS::pSrcViewRects`).
+//!
+//! It also holds the live exposure pass (fidelity plan F3): an EV offset
+//! over the upscaled scene, recorded into the title's list right after DLSS
+//! produced that scene and before the title's interface composite. The
+//! transfer functions are the standard sRGB and PQ curves (public); the
+//! pass follows `crates/larp-gpu/src/planes.rs` of larp (GPL-3.0-or-later,
+//! `bb5ca5b`) in structure, at `LVINUX_EXPOSURE` in place of its
+//! `LARP_EXPOSURE`.
 
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::core::Interface;
 
 use crate::host::Host;
+
+/// Logs its message the first time its call site runs (as `streamline.rs`).
+macro_rules! once {
+    ($level:ident, $($arg:tt)*) => {{
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::$level!($($arg)*));
+    }};
+}
 
 /// Display-space lift of dark scene pixels, before the interface is blended.
 /// Zero preserves the title's output; the largest accepted lift is 0.3.
@@ -19,6 +36,25 @@ pub(crate) fn shadow_lift() -> f32 {
         .filter(|v| v.is_finite())
         .unwrap_or(0.0)
         .clamp(0.0, 0.3)
+}
+
+/// Live exposure offset in EV (`LVINUX_EXPOSURE`): read at each call, so the
+/// F1 menu's generic live write takes effect on the next frame. 0 = off; the
+/// largest accepted offset is ±2 EV, and a non-finite value is off.
+pub(crate) fn exposure_ev() -> f32 {
+    std::env::var("LVINUX_EXPOSURE")
+        .ok()
+        .and_then(|s| s.parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0)
+        .clamp(-2.0, 2.0)
+}
+
+/// Whether [`exposure_ev`] asks for the pass at all. The smallest offset the
+/// menu offers is 0.25 EV, far above the dead band; values inside it are
+/// float noise from a launcher and mean off.
+pub(crate) fn exposure_on() -> bool {
+    exposure_ev().abs() > 1e-4
 }
 
 /// Where a plane is shown: its source rectangle (pixels of its texture,
@@ -450,6 +486,386 @@ impl Composer {
     }
 }
 
+/// Root constants of the exposure pass: the multiplier, the HDR flag, the
+/// size (`{mul, hdr, w, h}`).
+const EXPOSURE_CONSTANTS: u32 = 4;
+
+/// The exposure pass: one texel per thread, from the copy of the scene into
+/// the scene itself. SDR decodes sRGB, multiplies, encodes and saturates;
+/// HDR decodes PQ and encodes it again with no output clamp (the scene is
+/// scene-referred, 1.0 = 10,000 nits, so only the multiplier bounds it).
+/// Alpha is carried through untouched. The root signature is made in code,
+/// not declared here, for the reason [`compile`] gives.
+const EXPOSURE_SOURCE: &str = r#"
+Texture2D<float4> src : register(t0);
+RWTexture2D<float4> dst : register(u0);
+cbuffer Exposure : register(b0) {
+    float mul;
+    uint hdr;
+    uint width;
+    uint height;
+};
+float3 srgb_to_linear(float3 c) {
+    float3 low = c / 12.92;
+    float3 high = pow((c + 0.055) / 1.055, 2.4);
+    return lerp(high, low, step(c, 0.04045));
+}
+float3 linear_to_srgb(float3 c) {
+    c = saturate(c);
+    float3 low = c * 12.92;
+    float3 high = 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+    return lerp(high, low, step(c, 0.0031308));
+}
+float3 pq_to_linear(float3 pq) {
+    float3 p = pow(max(pq, 0.0), 1.0 / 78.84375);
+    float3 num = max(p - 0.8359375, 0.0);
+    float3 den = max(18.8515625 - 18.6875 * p, 1e-6);
+    return pow(num / den, 1.0 / 0.1593017578125);
+}
+float3 linear_to_pq(float3 linear_) {
+    float3 y = saturate(linear_);
+    float3 p = pow(y, 0.1593017578125);
+    return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
+}
+[numthreads(8, 8, 1)]
+void cs(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= width || id.y >= height) return;
+    float4 c = src.Load(int3(id.xy, 0));
+    float3 v;
+    if (hdr != 0) {
+        v = linear_to_pq(pq_to_linear(c.rgb) * mul);
+    } else {
+        v = linear_to_srgb(srgb_to_linear(saturate(c.rgb)) * mul);
+    }
+    dst[id.xy] = float4(v, c.a);
+}
+"#;
+
+/// Recordings of the pass at once: a slot's two views are written again only
+/// after this many more, long after the frame that read them has run.
+const EXPOSURE_VIEWS: u32 = 32;
+
+struct ExposurePass {
+    /// The device it was made on: one per process in play, and one per test.
+    device: usize,
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+    views: ID3D12DescriptorHeap,
+    step: u32,
+    next: u32,
+}
+// SAFETY: D3D12 objects are free-threaded; `next` is behind the mutex.
+unsafe impl Send for ExposurePass {}
+
+static EXPOSURE_PASS: std::sync::Mutex<Option<ExposurePass>> = std::sync::Mutex::new(None);
+
+/// The copy the pass reads: always left in the copy-destination state, so a
+/// list recorded and never submitted cannot leave its state wrong for the
+/// next one (a discarded list's commands never run).
+struct ExposureTemp {
+    device: usize,
+    texture: ID3D12Resource,
+    width: u64,
+    height: u32,
+    format: DXGI_FORMAT,
+}
+// SAFETY: a D3D12 resource is free-threaded.
+unsafe impl Send for ExposureTemp {}
+
+static EXPOSURE_TEMP: std::sync::Mutex<Option<ExposureTemp>> = std::sync::Mutex::new(None);
+
+fn compile_exposure() -> windows::core::Result<Vec<u8>> {
+    crate::hlsl::compile_for("exposure", EXPOSURE_SOURCE, "cs", "cs_5_1")
+}
+
+/// The exposure pass's root signature: the four constants above at `b0`,
+/// `t0` as one descriptor table, `u0` as another, all stages.
+fn exposure_root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSignature> {
+    let srv = root_range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0, 1, 0);
+    let uav = root_range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 0, 1, 0);
+    let params = [
+        root_constants(0, EXPOSURE_CONSTANTS),
+        root_table(&srv, D3D12_SHADER_VISIBILITY_ALL),
+        root_table(&uav, D3D12_SHADER_VISIBILITY_ALL),
+    ];
+    let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+        Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+        Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+            Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                NumParameters: params.len() as u32,
+                pParameters: params.as_ptr(),
+                NumStaticSamplers: 0,
+                pStaticSamplers: std::ptr::null(),
+                Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+            },
+        },
+    };
+    let mut blob: Option<ID3DBlob> = None;
+    let mut error: Option<ID3DBlob> = None;
+    // SAFETY: the description points at the live ranges and parameters; the
+    // blobs are read in full before they are released.
+    unsafe {
+        if let Err(e) = D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error)) {
+            if let Some(error) = error {
+                let text = std::slice::from_raw_parts(
+                    error.GetBufferPointer().cast::<u8>(),
+                    error.GetBufferSize(),
+                );
+                tracing::warn!("exposure root signature: {}", String::from_utf8_lossy(text).trim_end_matches('\0'));
+            }
+            return Err(e);
+        }
+        let blob = blob.ok_or_else(windows::core::Error::empty)?;
+        let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        device.CreateRootSignature(0, bytes)
+    }
+}
+
+impl ExposurePass {
+    fn new(device: &ID3D12Device) -> windows::core::Result<ExposurePass> {
+        let cs = compile_exposure()?;
+        let root = exposure_root_signature(device)?;
+        // SAFETY: the code bytes live through the calls; plain creation.
+        unsafe {
+            let bytes = cs.as_slice();
+            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: bytes.as_ptr().cast(),
+                    BytecodeLength: bytes.len(),
+                },
+                ..Default::default()
+            };
+            let pso = device.CreateComputePipelineState(&desc)?;
+            let views = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 2 * EXPOSURE_VIEWS,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })?;
+            let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            Ok(ExposurePass { device: device.as_raw() as usize, root, pso, views, step, next: 0 })
+        }
+    }
+}
+
+/// The typed format the scene is read and written as: its own, or its
+/// typeless family's, among those a compute shader can store to. `None` for
+/// others (and sRGB, which takes no unordered access view).
+fn exposure_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+    Some(match format.0 {
+        1 | 2 => DXGI_FORMAT_R32G32B32A32_FLOAT,
+        9 | 10 => DXGI_FORMAT_R16G16B16A16_FLOAT,
+        23 | 24 => DXGI_FORMAT_R10G10B10A2_UNORM,
+        26 => DXGI_FORMAT_R11G11B10_FLOAT,
+        27 | 28 => DXGI_FORMAT_R8G8B8A8_UNORM,
+        _ => return None,
+    })
+}
+
+fn exposure_temp_texture(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> windows::core::Result<ID3D12Resource> {
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: desc.Width,
+        Height: desc.Height,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: desc.Format,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        Flags: D3D12_RESOURCE_FLAG_NONE,
+        ..Default::default()
+    };
+    let mut texture = None;
+    // SAFETY: plain creation; an out pointer of ours.
+    unsafe {
+        device.CreateCommittedResource(
+            &D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            },
+            D3D12_HEAP_FLAG_NONE,
+            &desc,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            None,
+            &mut texture,
+        )?;
+    }
+    texture.ok_or_else(windows::core::Error::empty)
+}
+
+/// Records `resource` from `from` to `to`, if they differ, through the
+/// list's counted barrier helper.
+fn exposure_move(list: &ID3D12GraphicsCommandList, resource: &ID3D12Resource, from: u32, to: u32) {
+    if from == to {
+        return;
+    }
+    let barrier = crate::host::transition(
+        resource,
+        D3D12_RESOURCE_STATES(from as i32),
+        D3D12_RESOURCE_STATES(to as i32),
+    );
+    // SAFETY: an open list and a live texture.
+    unsafe { crate::barstat::rb(list, &[barrier]) };
+}
+
+/// The live exposure pass: `LVINUX_EXPOSURE` EV over the upscaled scene, in
+/// `list`, the list the upscaler recorded into. `output` is the scene, in
+/// `state` (the state the upscaler left it in); it is left in `state` again.
+/// `hdr`: the scene is PQ-encoded rather than sRGB. Whether anything was
+/// recorded: off, no device, or a format without a shader store is a strict
+/// no-op (no copy, no dispatch, no transition).
+pub(crate) fn expose(
+    list: &ID3D12GraphicsCommandList,
+    output: &ID3D12Resource,
+    state: u32,
+    hdr: bool,
+) -> bool {
+    // The switch promises a strict no-op when off: before any use of the card.
+    if !exposure_on() {
+        return false;
+    }
+    let Some(host) = crate::host::host() else {
+        once!(warn, "live exposure: LVINUX_EXPOSURE is set but there is no D3D12 device; it is not applied");
+        return false;
+    };
+    expose_recorded(&host.device, list, output, state, hdr, exposure_ev())
+}
+
+/// [`expose`] with the multiplier's EV given: the recording, and whether it
+/// was recorded.
+fn expose_recorded(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    output: &ID3D12Resource,
+    state: u32,
+    hdr: bool,
+    ev: f32,
+) -> bool {
+    // SAFETY: a live resource.
+    let desc = unsafe { output.GetDesc() };
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || desc.DepthOrArraySize != 1
+        || desc.SampleDesc.Count != 1
+        || desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS != D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+    {
+        once!(
+            warn,
+            format = desc.Format.0,
+            "live exposure: the upscaled scene is not a texture a shader can write; EV is not applied"
+        );
+        return false;
+    }
+    let Some(format) = exposure_format(desc.Format) else {
+        once!(warn, format = desc.Format.0, "live exposure: the upscaled scene's format has no shader store; EV is not applied");
+        return false;
+    };
+    let Ok(width) = u32::try_from(desc.Width) else {
+        once!(warn, "live exposure: the upscaled scene is wider than the pass's coordinates; EV is not applied");
+        return false;
+    };
+    let height = desc.Height;
+    let device_at = device.as_raw() as usize;
+    let mut pass = EXPOSURE_PASS.lock().unwrap_or_else(|e| e.into_inner());
+    if pass.as_ref().is_none_or(|p| p.device != device_at) {
+        match ExposurePass::new(device) {
+            Ok(made) => *pass = Some(made),
+            Err(e) => {
+                once!(warn, error = %e, "live exposure: the pass was not made; EV is not applied");
+                return false;
+            }
+        }
+    }
+    let Some(pass) = pass.as_mut() else { return false };
+    let mut temp = EXPOSURE_TEMP.lock().unwrap_or_else(|e| e.into_inner());
+    if temp.as_ref().is_none_or(|t| {
+        t.device != device_at || t.width != desc.Width || t.height != desc.Height || t.format != desc.Format
+    }) {
+        if let Some(old) = temp.take() {
+            // The frame in flight may still read it (`LVINUX_BURY_LAG`).
+            crate::host::retire_resource(old.texture);
+        }
+        let texture = match exposure_temp_texture(device, &desc) {
+            Ok(texture) => texture,
+            Err(e) => {
+                once!(warn, error = %e, "live exposure: the scene's copy was not made; EV is not applied");
+                return false;
+            }
+        };
+        #[cfg(feature = "diagnostics")]
+        {
+            crate::book::made(&texture, || format!("live exposure copy {}x{}", width, height));
+        }
+        *temp = Some(ExposureTemp {
+            device: device_at,
+            texture,
+            width: desc.Width,
+            height: desc.Height,
+            format: desc.Format,
+        });
+    }
+    let Some(copy) = temp.as_ref() else { return false };
+    let slot = pass.next % EXPOSURE_VIEWS;
+    pass.next = pass.next.wrapping_add(1);
+    let constants = [ev.exp2().to_bits(), u32::from(hdr), width, height];
+    // SAFETY: an open list, live resources, a slot no frame in flight reads;
+    // every transition below returns the resource to a state its tracker
+    // already assumes.
+    unsafe {
+        let cpu = pass.views.GetCPUDescriptorHandleForHeapStart();
+        let gpu = pass.views.GetGPUDescriptorHandleForHeapStart();
+        let at = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: cpu.ptr + ((2 * slot + i) * pass.step) as usize,
+        };
+        let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+            },
+        };
+        device.CreateShaderResourceView(&copy.texture, Some(&srv), at(0));
+        let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_UAV::default(),
+            },
+        };
+        device.CreateUnorderedAccessView(output, None, Some(&uav), at(1));
+        // The scene out to the copy, both in the states the views need.
+        let unordered = D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32;
+        let copy_dest = D3D12_RESOURCE_STATE_COPY_DEST.0 as u32;
+        let copy_source = D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32;
+        let shader_read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32;
+        exposure_move(list, output, state, copy_source);
+        // The copy is always left in the copy-destination state, where it is made.
+        list.CopyResource(&copy.texture, output);
+        exposure_move(list, &copy.texture, copy_dest, shader_read);
+        exposure_move(list, output, copy_source, unordered);
+        list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        list.SetComputeRootSignature(&pass.root);
+        list.SetPipelineState(&pass.pso);
+        list.SetComputeRoot32BitConstants(0, EXPOSURE_CONSTANTS, constants.as_ptr().cast(), 0);
+        list.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE {
+            ptr: gpu.ptr + u64::from(2 * slot * pass.step),
+        });
+        list.SetComputeRootDescriptorTable(2, D3D12_GPU_DESCRIPTOR_HANDLE {
+            ptr: gpu.ptr + u64::from((2 * slot + 1) * pass.step),
+        });
+        list.Dispatch(width.div_ceil(8), height.div_ceil(8), 1);
+        // What reads the scene next sees all of it; then its own state back.
+        crate::barstat::rb(list, &[crate::host::uav_barrier(output)]);
+        exposure_move(list, output, unordered, state);
+        exposure_move(list, &copy.texture, shader_read, copy_dest);
+    }
+    true
+}
+
 /// Select a legal float-sampled view of a display plane, preserving a typed
 /// resource's format. Typeless resources use the corresponding display type.
 /// sRGB planes are read as plain UNORM: the bytes go to the screen as they
@@ -689,6 +1105,200 @@ mod tests {
                 }
                 eprintln!("shadow lift {lift}: WARP RGBA {actual:?}");
             }
+        }
+    }
+
+    /// The exposure pass on the software adapter: sRGB decode→multiply→
+    /// encode for an 8-bit scene, PQ decode→multiply→encode for a 16-bit
+    /// float one, each at +1 and −1 EV. The copy, the dispatch and every
+    /// transition are the recording's own, as in play. Sabotage: replace
+    /// `* mul` with `* 1.0` in the HLSL and the +1 EV cases read more than a
+    /// code off (red).
+    #[test]
+    fn exposure_multiplies_the_scene_on_warp() {
+        use crate::indirect::tests::WarpHarness;
+        let Some(mut gpu) = WarpHarness::new() else {
+            eprintln!("skipping live exposure: no D3D12 WARP adapter");
+            return;
+        };
+        for (format, hdr, values) in [
+            (DXGI_FORMAT_R8G8B8A8_UNORM, false, [0.0f32, 0.25, 0.6, 1.0]),
+            (DXGI_FORMAT_R16G16B16A16_FLOAT, true, [0.0, 0.25, 0.5, 1.0]),
+        ] {
+            for ev in [1.0f32, -1.0] {
+                check_exposure(&mut gpu, format, hdr, values, ev);
+            }
+        }
+    }
+
+    fn exposure_test_texture(
+        device: &ID3D12Device,
+        format: DXGI_FORMAT,
+        flags: D3D12_RESOURCE_FLAGS,
+        state: D3D12_RESOURCE_STATES,
+        width: u64,
+    ) -> ID3D12Resource {
+        let mut texture = None;
+        // SAFETY: plain creation; an out pointer of ours.
+        unsafe {
+            device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_DEFAULT,
+                        ..Default::default()
+                    },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                        Width: width,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        Format: format,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Flags: flags,
+                        ..Default::default()
+                    },
+                    state,
+                    None,
+                    &mut texture,
+                )
+                .unwrap();
+        }
+        texture.unwrap()
+    }
+
+    fn check_exposure(
+        gpu: &mut crate::indirect::tests::WarpHarness,
+        format: DXGI_FORMAT,
+        hdr: bool,
+        values: [f32; 4],
+        ev: f32,
+    ) {
+        let unordered = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        // The scene, cleared a texel at a time to the values above.
+        let scene = exposure_test_texture(
+            &gpu.device,
+            format,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+            4,
+        );
+        // SAFETY: plain creation and clears; live resources on an open list.
+        unsafe {
+            let rtvs: ID3D12DescriptorHeap = gpu
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                    NumDescriptors: 1,
+                    ..Default::default()
+                })
+                .unwrap();
+            let rtv = rtvs.GetCPUDescriptorHandleForHeapStart();
+            gpu.device.CreateRenderTargetView(&scene, None, rtv);
+            for (x, value) in values.iter().enumerate() {
+                let rect = windows::Win32::Foundation::RECT {
+                    left: x as i32,
+                    right: x as i32 + 1,
+                    top: 0,
+                    bottom: 1,
+                };
+                gpu.list.ClearRenderTargetView(rtv, &[*value, *value, *value, 1.0], Some(&[rect]));
+            }
+        }
+        let output = exposure_test_texture(
+            &gpu.device,
+            format,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            unordered,
+            4,
+        );
+        assert!(
+            expose_recorded(&gpu.device, &gpu.list, &output, unordered.0 as u32, hdr, ev),
+            "{format:?}, {ev} EV: not recorded"
+        );
+        // SAFETY: an open list, live resources; the readback buffer stays
+        // alive (and mapped) until the submission that filled it has run.
+        unsafe {
+            // What the title's next reader finds: the scene in the state it had.
+            crate::barstat::rb(&gpu.list, &[crate::host::transition(
+                &output,
+                unordered,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            let (buffer, footprint) = crate::capture::read_back(&gpu.device, &gpu.list, &output).unwrap();
+            gpu.submit_and_wait();
+            let mut mapped = std::ptr::null_mut();
+            buffer.Map(0, None, Some(&mut mapped)).unwrap();
+            let start = mapped.cast::<u8>().add(footprint.Offset as usize);
+            let mul = ev.exp2();
+            if hdr {
+                // 16-bit floats: the PQ of the multiplied scene, ±half's precision.
+                let words = std::slice::from_raw_parts(start.cast::<u16>(), 16);
+                for x in 0..4 {
+                    let expected = pq_encode(pq_to_linear(values[x]) * mul);
+                    let actual = half(words[x * 4]) as f32;
+                    assert!(
+                        (actual - expected).abs() <= 0.002,
+                        "{ev} EV, texel {x}: {actual}, expected {expected}"
+                    );
+                    assert_eq!(half(words[x * 4 + 3]), 1.0);
+                }
+                eprintln!("exposure {ev} EV (PQ): halves {:?}", &words[..16]);
+            } else {
+                let bytes = std::slice::from_raw_parts(start, 16);
+                for x in 0..4 {
+                    let source = (values[x].clamp(0.0, 1.0) * 255.0).round() / 255.0;
+                    let expected = (srgb_encode(srgb_decode(source) * mul) * 255.0).round() as u8;
+                    assert!(
+                        bytes[x * 4].abs_diff(expected) <= 1,
+                        "{ev} EV, texel {x}: {}, expected {expected}",
+                        bytes[x * 4]
+                    );
+                    assert_eq!(bytes[x * 4 + 3], 255);
+                }
+                eprintln!("exposure {ev} EV (sRGB): RGBA {bytes:?}");
+            }
+            buffer.Unmap(0, None);
+        }
+    }
+
+    /// The HLSL's transfer functions, for the readback's expected values.
+    fn srgb_decode(c: f32) -> f32 {
+        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    }
+
+    fn srgb_encode(c: f32) -> f32 {
+        let c = c.clamp(0.0, 1.0);
+        if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
+    }
+
+    fn pq_to_linear(pq: f32) -> f32 {
+        let p = pq.max(0.0).powf(1.0 / 78.84375);
+        let num = (p - 0.8359375).max(0.0);
+        let den = (18.851_563 - 18.6875 * p).max(1e-6);
+        (num / den).powf(1.0 / 0.159_301_76)
+    }
+
+    fn pq_encode(linear: f32) -> f32 {
+        let y = linear.clamp(0.0, 1.0);
+        let p = y.powf(0.159_301_76);
+        ((0.8359375 + 18.851_563 * p) / (1.0 + 18.6875 * p)).powf(78.84375)
+    }
+
+    /// An IEEE half as f32: what a float target's readback gives.
+    fn half(bits: u16) -> f32 {
+        let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+        let exponent = (bits >> 10) & 0x1f;
+        let fraction = f32::from(bits & 0x3ff);
+        match exponent {
+            0 => sign * fraction * 2f32.powi(-24),
+            31 if fraction == 0.0 => sign * f32::INFINITY,
+            31 => f32::NAN,
+            _ => sign * (1.0 + fraction / 1024.0) * 2f32.powi(i32::from(exponent) - 15),
         }
     }
 
@@ -1010,5 +1620,134 @@ mod signature_tests {
             assert_eq!(sampler.RegisterSpace, 0);
             assert_eq!(sampler.ShaderVisibility, D3D12_SHADER_VISIBILITY_ALL);
         });
+    }
+
+    /// The exposure pass's own signature: the four constants at b0, then
+    /// one SRV table at t0 and one UAV table at u0, every stage. A missing
+    /// range binds the copy as garbage, and a wrong constant count shifts
+    /// the multiplier.
+    #[test]
+    fn the_exposure_signature_is_four_constants_and_two_tables() {
+        // The description is made inside `exposure_root_signature`, which
+        // needs a device only at CreateRootSignature; this checks the same
+        // layout from the helpers it uses.
+        let srv = root_range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0, 1, 0);
+        let uav = root_range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 0, 1, 0);
+        let constants = root_constants(0, EXPOSURE_CONSTANTS);
+        assert_eq!(EXPOSURE_CONSTANTS, 4);
+        assert_eq!(constants.ParameterType, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS);
+        // SAFETY: the parameter is 32-bit constants, asserted above.
+        let values = unsafe { &constants.Anonymous.Constants };
+        assert_eq!((values.ShaderRegister, values.Num32BitValues), (0, 4));
+        assert_eq!(srv.RangeType, D3D12_DESCRIPTOR_RANGE_TYPE_SRV);
+        assert_eq!((srv.BaseShaderRegister, srv.NumDescriptors), (0, 1));
+        assert_eq!(uav.RangeType, D3D12_DESCRIPTOR_RANGE_TYPE_UAV);
+        assert_eq!((uav.BaseShaderRegister, uav.NumDescriptors), (0, 1));
+        // The UAV range is volatile data: it is written every recording.
+        assert_eq!(uav.Flags, D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE);
+    }
+
+    /// The formats the pass decodes: 8- and 10-bit SDR and the 16-bit float
+    /// HDR scene. Others (sRGB, which takes no UAV) are refused.
+    #[test]
+    fn exposure_takes_the_upscalers_store_formats() {
+        for (given, wanted) in [
+            (DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM),
+            (DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM),
+            (DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM),
+            (DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT),
+            (DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_FORMAT_R16G16B16A16_FLOAT),
+        ] {
+            assert_eq!(exposure_format(given), Some(wanted), "{given:?}");
+        }
+        assert_eq!(exposure_format(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB), None);
+        assert_eq!(exposure_format(DXGI_FORMAT_B8G8R8A8_UNORM), None);
+    }
+}
+
+#[cfg(test)]
+mod exposure_tests {
+    use super::{exposure_ev, exposure_on};
+    use std::ffi::OsString;
+    use std::sync::Mutex;
+
+    /// The tests here change one process-wide variable: one at a time.
+    static TURN: Mutex<()> = Mutex::new(());
+
+    struct Restore(Option<OsString>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            // SAFETY: the test still holds `TURN`, and Windows serializes
+            // environment access of its own as well.
+            unsafe {
+                match &self.0 {
+                    Some(value) => std::env::set_var("LVINUX_EXPOSURE", value),
+                    None => std::env::remove_var("LVINUX_EXPOSURE"),
+                }
+            }
+        }
+    }
+
+    fn set(value: Option<&str>) {
+        // SAFETY: every writer holds `TURN`.
+        unsafe {
+            match value {
+                Some(value) => std::env::set_var("LVINUX_EXPOSURE", value),
+                None => std::env::remove_var("LVINUX_EXPOSURE"),
+            }
+        }
+    }
+
+    /// Read at each call (the menu's live write needs that), clamped to
+    /// ±2 EV, and a value no f32 can use is off. Sabotage: widen the clamp
+    /// and `2.5` reads 2.5, or drop the finite filter and `nan` reads NaN.
+    #[test]
+    fn exposure_is_read_each_call_and_clamped_to_two_ev() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = Restore(std::env::var_os("LVINUX_EXPOSURE"));
+        for (value, expected) in [
+            (None, 0.0),
+            (Some("0"), 0.0),
+            (Some("0.5"), 0.5),
+            (Some("-1.5"), -1.5),
+            (Some("2.5"), 2.0),
+            (Some("-9"), -2.0),
+            (Some("nan"), 0.0),
+            (Some("inf"), 0.0),
+            (Some("-inf"), 0.0),
+            (Some("half a stop"), 0.0),
+        ] {
+            set(value);
+            assert_eq!(exposure_ev(), expected, "{value:?}");
+            if expected == 0.0 {
+                assert!(!exposure_on(), "{value:?}");
+            } else {
+                assert!(exposure_on(), "{value:?}");
+            }
+        }
+    }
+
+    /// Exactly 0 (and the dead band around it) is the strict no-op: the
+    /// switch the pass checks first. Sabotage: flip the comparison in
+    /// `exposure_on` and this fails.
+    #[test]
+    fn exposure_at_zero_is_the_strict_no_op() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = Restore(std::env::var_os("LVINUX_EXPOSURE"));
+        set(Some("0"));
+        assert_eq!(exposure_ev(), 0.0);
+        assert!(!exposure_on());
+        set(Some("-0.00005"));
+        assert!(!exposure_on());
+        set(Some("0.00005"));
+        assert!(!exposure_on());
+        // A change made now is seen by the next call: live.
+        set(Some("0.25"));
+        assert!(exposure_on());
+        assert_eq!(exposure_ev(), 0.25);
+        set(Some("-2"));
+        assert!(exposure_on());
+        set(None);
+        assert!(!exposure_on());
     }
 }

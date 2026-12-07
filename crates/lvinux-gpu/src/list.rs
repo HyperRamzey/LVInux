@@ -513,6 +513,44 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     }
 }
 
+/// For the test in `host.rs`: calls made to give the heap worker's upload
+/// lists back, however many lists each held. A landing gives them back once
+/// per flight; a sabotage that drops the call leaves this at zero.
+#[cfg(all(windows, test))]
+pub(crate) static RECYCLE_HOSTS_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The heap worker's upload lists (`crate::host::aside::heap_worker`), whose
+/// submission has run: reset and kept for the next list to record into, as
+/// [`recycle`] keeps a title's host list, or dropped when the pool is off.
+/// The worker never reopens a list once it has closed it, so every list here
+/// was submitted exactly once.
+#[cfg(windows)]
+pub(crate) fn recycle_hosts(lists: Vec<crate::host::HostList>) {
+    #[cfg(test)]
+    RECYCLE_HOSTS_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    for host in lists {
+        if !pools() {
+            host.recycle_read_backs();
+            continue;
+        }
+        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+            // Its submission has run: its prelude and read-backs serve another list.
+            host.give_prelude();
+            host.recycle_read_backs();
+            continue;
+        }
+        // As the title's reset does: what the list kept for its commands
+        // goes, its allocators stay.
+        host.reset();
+        let bytes = host.scratch_kept();
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+            idle.0.push(Idle(host, bytes, crate::host::now_ms()));
+            idle.1 += bytes;
+        }
+    }
+}
+
 /// A wait for a memory value recorded into list `this`, with waits cut
 /// into lists (`crate::queue::cuts`). On the console the queue runs the
 /// list up to the wait, stands there until the value is in memory, and

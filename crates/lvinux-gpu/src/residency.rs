@@ -1,7 +1,19 @@
 //! Host-memory admission for speculative texture work and reusable upload storage, and the
 //! placement ledger: which heap class the API reports for the host buffers the layer creates, and
 //! which copies had to stay in system memory.
-use std::sync::OnceLock;
+//!
+//! The pressure trims back off after a reclaim that gave nothing back. A sweep whose trims raise
+//! free commit by less than [`FUTILE_RECLAIM_BYTES`] is nearly always a PC whose commit has
+//! settled at the pressure line; trimming again a second later frees almost nothing more and
+//! stalls the frame. For the next [`FUTILE_BACKOFF_MS`], low commit alone — above
+//! [`FLOOR_COMMIT_BYTES`], with physical RAM clear of its own thresholds — is then not pressure.
+//! Ported from eikkapine's ecd57c1 (2026-11-29), where a 32 GB PC settling near 2.5 GB free
+//! commit ran 10.5 -> 24.4 fps once its reclaim stopped running every 250 ms. It is on by
+//! default because only the sweep's spare-pool trims are held back: the 1.5 GiB allocation guard
+//! ([`critical_commit`]), the upload refusal and the admission rules all read a live sample, not
+//! this flag, and below the floor or with little free RAM the backoff never engages.
+//! `LVINUX_RECLAIM_BACKOFF=0` turns it off.
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
@@ -307,13 +319,147 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
     }
 }
 
+/// Below this much free commit a reclaim is wanted even right after one that
+/// gave nothing back.
+const FLOOR_COMMIT_BYTES: u64 = 1024 * MIB;
+/// A commit reclaim that gave back less than this was for nothing.
+const FUTILE_RECLAIM_BYTES: u64 = 128 * MIB;
+/// For this long after a futile reclaim, low commit alone (above the floor,
+/// with physical RAM clear) is not pressure. From eikkapine ecd57c1.
+const FUTILE_BACKOFF_MS: u64 = 10_000;
+
+/// Whether the futile-reclaim backoff is on: `LVINUX_RECLAIM_BACKOFF=0` turns it off.
+fn backoff_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| backoff_setting(std::env::var_os("LVINUX_RECLAIM_BACKOFF").as_deref()))
+}
+
+/// [`backoff_on`] with the switch a parameter, so a test can replay it.
+fn backoff_setting(found: Option<&std::ffi::OsStr>) -> bool {
+    found.is_none_or(|v| v != "0")
+}
+
+/// The futile-reclaim state: when the backoff ends, and the counter of what
+/// reclaims have given back (the debug line prints both).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReclaimBackoff {
+    /// The moment ([`crate::host::coarse_ms`]) the backoff ends; 0: none running.
+    until: u64,
+    /// Reclaims measured since the start.
+    reclaims: u64,
+    /// What they gave back, in bytes.
+    yielded: u64,
+}
+
+impl ReclaimBackoff {
+    const fn new() -> Self {
+        Self { until: 0, reclaims: 0, yielded: 0 }
+    }
+
+    /// One reclaim measured between free commit `before` and `after` at `now`
+    /// (ms): counts it and arms, extends or clears the backoff. A reclaim that
+    /// gave back less than [`FUTILE_RECLAIM_BYTES`] arms it for
+    /// [`FUTILE_BACKOFF_MS`] from `now`; a productive one clears it.
+    fn note(&mut self, before: u64, after: u64, now: u64) -> Measured {
+        let yielded = after.saturating_sub(before);
+        self.reclaims += 1;
+        self.yielded += yielded;
+        let entered = !self.active(now);
+        let futile = yielded < FUTILE_RECLAIM_BYTES;
+        if futile {
+            self.until = now.saturating_add(FUTILE_BACKOFF_MS);
+        } else {
+            self.until = 0;
+        }
+        Measured { mib: yielded >> 20, futile, entered }
+    }
+
+    /// Whether a futile reclaim still keeps low commit from counting as pressure at `now`.
+    fn active(&self, now: u64) -> bool {
+        now < self.until
+    }
+}
+
+/// What [`ReclaimBackoff::note`] measured, for the log line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Measured {
+    /// What the reclaim gave back, in MiB.
+    mib: u64,
+    /// It gave back less than [`FUTILE_RECLAIM_BYTES`]: the backoff runs.
+    futile: bool,
+    /// No backoff was running before this reclaim armed it.
+    entered: bool,
+}
+
+static BACKOFF: Mutex<ReclaimBackoff> = Mutex::new(ReclaimBackoff::new());
+
+/// Whether a futile reclaim still keeps low commit from counting as pressure now.
+fn backing_off() -> bool {
+    backoff_on()
+        && BACKOFF.lock().unwrap_or_else(|e| e.into_inner()).active(crate::host::coarse_ms())
+}
+
+/// Free commit now, sampled fresh (not [`sample_commit`]'s 32 ms cache), for
+/// measuring what a reclaim gave back. `u64::MAX`: Windows did not say.
+pub(crate) fn available_commit_now() -> u64 {
+    memory_status().map_or(u64::MAX, |s| available_commit(&s))
+}
+
+/// One pressure reclaim is over: `commit_before` is [`available_commit_now`]
+/// taken before the trims. Measures what they gave back (the debug line and
+/// the counter) and arms the futile-reclaim backoff if it was almost nothing.
+/// Called by the once-a-second sweep (`crate::host::sweep_pass`). The title
+/// keeps allocating while the trims run, so the delta can understate what was
+/// freed; that only arms the backoff sooner, and the floor still wins.
+pub(crate) fn note_reclaim(commit_before: u64) {
+    if commit_before == u64::MAX {
+        return;
+    }
+    let Some(status) = memory_status() else { return };
+    let after = available_commit(&status);
+    let now = crate::host::coarse_ms();
+    let mut state = BACKOFF.lock().unwrap_or_else(|e| e.into_inner());
+    let measured = state.note(commit_before, after, now);
+    tracing::debug!(
+        yielded_mib = measured.mib,
+        commit_before_mib = commit_before >> 20,
+        commit_after_mib = after >> 20,
+        reclaims = state.reclaims,
+        yielded_total_mib = state.yielded >> 20,
+        futile = measured.futile,
+        "commit reclaim measured"
+    );
+    if measured.futile && measured.entered {
+        tracing::info!(
+            yielded_mib = measured.mib,
+            commit_after_mib = after >> 20,
+            "commit reclaim gave nothing back: low commit alone is no pressure for 10 s (LVINUX_RECLAIM_BACKOFF=0: reclaim as before)"
+        );
+    }
+}
+
+/// `pressure`, with a commit-only emergency lowered while a futile reclaim's
+/// backoff runs: free commit above [`FLOOR_COMMIT_BYTES`] and physical RAM
+/// above the pressure thresholds' leaving edge, so nothing but commit asks
+/// for a reclaim. eikkapine's `soften_futile` lowers the same case from
+/// emergency to elevated; this tree's pressure is one flag, so it clears.
+fn soften_futile(pressure: bool, physical: u64, commit: u64, futile: bool) -> bool {
+    if pressure && futile && commit >= FLOOR_COMMIT_BYTES && physical >= 5 * GIB {
+        false
+    } else {
+        pressure
+    }
+}
+
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
 pub(crate) fn refresh() {
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, available_commit(&status));
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
-    let was = pressured();
-    let pressure = next_pressure(was, physical, commit);
+    // The measurement's own state, not [`pressured`]'s report: the forced
+    // switch must not move the hysteresis or the futile-reclaim trims.
+    let was = PRESSURED.load(Ordering::Relaxed);
+    let pressure = soften_futile(next_pressure(was, physical, commit), physical, commit, backing_off());
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
         if pressure {
@@ -344,8 +490,44 @@ pub(crate) fn physical_free() -> u64 {
     memory_status().map_or(0, |s| s.ullAvailPhys)
 }
 
+/// `LVINUX_FORCE_PRESSURE=1`: report host memory pressure from the first
+/// frame — texture prefetch limited, idle upload storage given back — instead
+/// of waiting for a measured sample to cross the line ([`refresh`]). Read
+/// once; only exactly `1` turns it on, as Arbor reads it.
+///
+/// Ported from Arbor fddcfab, `crates/victory-gpu/src/residency.rs:285-296`,
+/// whose measured play profile sets it (`apps/victory/src/play.rs:124`; their
+/// README: "texture prefetch held back from the start"). Their reason, [F] —
+/// foreign evidence from their 16 GB RTX 5070 Ti (the scope report, pick 2),
+/// not measured on this tree's 12 GB RTX 5070: with the limit left to the
+/// sample, free RAM just above the 3 GiB line keeps prefetch over-subscribing
+/// the card, which then "overflows into shared memory and the frame time
+/// doubles". The A/B on the heavy frame is the arbiter for our adapter, so
+/// the switch is off by default: Arbor's value is a play-profile choice, not
+/// a threshold this tree has measured. The measured state machine is
+/// unchanged either way — [`refresh`] reads [`PRESSURED`] itself, so the
+/// hysteresis and the futile-reclaim trims do not see this switch; only what
+/// [`pressured`] reports to its callers does.
+fn forced_pressure() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| forced_pressure_from(std::env::var("LVINUX_FORCE_PRESSURE").ok().as_deref()))
+}
+
+/// [`forced_pressure`]'s mapping of the switch's value, pure so a test can
+/// replay both branches: on only when it is exactly `1`, as Arbor reads it.
+/// The environment reader above is a one-line shell over this.
+fn forced_pressure_from(found: Option<&str>) -> bool {
+    found == Some("1")
+}
+
+/// [`pressured`] from its two inputs — the forced switch and the measured
+/// flag — so a test can replay every combination.
+fn pressure_reported(forced: bool, measured: bool) -> bool {
+    forced || measured
+}
+
 pub(crate) fn pressured() -> bool {
-    PRESSURED.load(Ordering::Relaxed)
+    pressure_reported(forced_pressure(), PRESSURED.load(Ordering::Relaxed))
 }
 
 /// How long host copies of placed textures whose title memory is no longer
@@ -883,6 +1065,91 @@ mod tests {
     }
 
     #[test]
+    fn a_futile_reclaim_arms_ten_seconds_and_expires() {
+        let mut backoff = ReclaimBackoff::new();
+        assert!(!backoff.active(0));
+        let measured = backoff.note(4 * GIB, 4 * GIB + 64 * MIB, 1_000);
+        assert_eq!(measured.mib, 64, "the debug line says the MiB given back");
+        assert!(measured.futile, "64 MiB is less than 128");
+        assert!(measured.entered, "none ran before this one");
+        assert!(backoff.active(1_000));
+        assert!(backoff.active(1_000 + FUTILE_BACKOFF_MS - 1));
+        assert!(!backoff.active(1_000 + FUTILE_BACKOFF_MS));
+    }
+
+    #[test]
+    fn a_reclaim_giving_128_mib_or_more_clears_the_backoff() {
+        let mut backoff = ReclaimBackoff::new();
+        backoff.note(4 * GIB, 4 * GIB + 8 * MIB, 1_000);
+        assert!(backoff.active(2_000));
+        let measured = backoff.note(4 * GIB, 4 * GIB + FUTILE_RECLAIM_BYTES, 2_000);
+        assert_eq!(measured.mib, 128);
+        assert!(!measured.futile, "exactly 128 MiB is not futile");
+        assert!(!measured.entered);
+        assert!(!backoff.active(2_000), "a productive reclaim clears it at once");
+        // And a futile one after that arms it again.
+        let measured = backoff.note(4 * GIB, 4 * GIB + 4 * MIB, 3_000);
+        assert!(measured.futile && measured.entered);
+        assert!(backoff.active(3_001));
+    }
+
+    #[test]
+    fn a_futile_reclaim_after_expiry_re_arms_the_backoff() {
+        let mut backoff = ReclaimBackoff::new();
+        backoff.note(4 * GIB, 4 * GIB, 1_000);
+        let expired = 1_000 + FUTILE_BACKOFF_MS;
+        assert!(!backoff.active(expired));
+        let measured = backoff.note(4 * GIB, 4 * GIB + MIB, expired);
+        assert!(measured.futile && measured.entered, "the expired one was not running");
+        assert!(backoff.active(expired + FUTILE_BACKOFF_MS - 1));
+        assert!(!backoff.active(expired + FUTILE_BACKOFF_MS));
+    }
+
+    #[test]
+    fn a_futile_reclaim_extends_a_running_backoff() {
+        let mut backoff = ReclaimBackoff::new();
+        backoff.note(4 * GIB, 4 * GIB, 1_000);
+        let measured = backoff.note(4 * GIB, 4 * GIB + 16 * MIB, 2_000);
+        assert!(measured.futile && !measured.entered);
+        // Ten seconds from the second reclaim, not the first.
+        assert!(backoff.active(2_000 + FUTILE_BACKOFF_MS - 1));
+        assert!(!backoff.active(2_000 + FUTILE_BACKOFF_MS));
+    }
+
+    #[test]
+    fn every_reclaim_is_counted_with_what_it_gave_back() {
+        let mut backoff = ReclaimBackoff::new();
+        assert_eq!((backoff.reclaims, backoff.yielded), (0, 0));
+        backoff.note(4 * GIB, 4 * GIB + 3 * MIB, 1_000);
+        backoff.note(8 * GIB, 8 * GIB + 200 * MIB, 2_000);
+        assert_eq!(backoff.reclaims, 2);
+        assert_eq!(backoff.yielded, 203 * MIB);
+    }
+
+    #[test]
+    fn futile_reclaim_softens_commit_only_pressure_above_the_floor() {
+        // Commit alone, above the floor, physical RAM clear: no pressure.
+        assert!(!soften_futile(true, 16 * GIB, 3 * GIB, true));
+        // No futile reclaim: pressure as before.
+        assert!(soften_futile(true, 16 * GIB, 3 * GIB, false));
+        // Below the floor a reclaim is still wanted.
+        assert!(soften_futile(true, 16 * GIB, GIB / 2, true));
+        // Physical RAM is low itself: not softened.
+        assert!(soften_futile(true, 4 * GIB, 3 * GIB, true));
+        // Nothing to soften.
+        assert!(!soften_futile(false, 16 * GIB, 8 * GIB, true));
+    }
+
+    #[test]
+    fn the_backoff_switch_is_on_unless_exactly_zero() {
+        use std::ffi::OsStr;
+        assert!(backoff_setting(None));
+        assert!(backoff_setting(Some(OsStr::new("1"))));
+        assert!(backoff_setting(Some(OsStr::new(""))));
+        assert!(!backoff_setting(Some(OsStr::new("0"))));
+    }
+
+    #[test]
     fn prefetch_respects_existing_budgets_and_resumes_after_recovery() {
         assert_eq!(prefetch_limit(512 << 20, false, false, true, GIB), 64 << 20);
         assert_eq!(prefetch_limit(512 << 20, false, false, true, GIB - 1), 512 << 20);
@@ -915,5 +1182,32 @@ mod tests {
         // bigger machines.
         assert_eq!(scaled_default_with(true, None, 128, 1024), 128);
         assert_eq!(scaled_default_with(false, None, 128, 1024), 1024);
+    }
+
+    /// The switch's pure mapping, both branches: exactly `1` is on; unset,
+    /// a falsey value and every other spelling are off. Sabotage: invert the
+    /// true branch (`found != Some("1")`), and the `Some("1")` assertion
+    /// goes red. (The environment reader is a `OnceLock` shell over this one
+    /// line; a test cannot set the process environment under its parallel
+    /// neighbours to exercise the shell itself.)
+    #[test]
+    fn the_force_pressure_switch_is_on_only_at_exactly_one() {
+        assert!(!forced_pressure_from(None), "unset: the measurement alone decides");
+        assert!(!forced_pressure_from(Some("0")));
+        assert!(forced_pressure_from(Some("1")));
+        // Documented as `=1`, as Arbor reads it: any other value is off.
+        for value in ["", "true", "01", "2", " 1", "1 "] {
+            assert!(!forced_pressure_from(Some(value)), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn forced_pressure_reports_even_when_the_measurement_says_none() {
+        // Unset: exactly the measured flag, as before this switch.
+        assert!(!pressure_reported(false, false));
+        assert!(pressure_reported(false, true));
+        // `=1`: pressure from the first frame, measured or not.
+        assert!(pressure_reported(true, false));
+        assert!(pressure_reported(true, true));
     }
 }

@@ -1198,7 +1198,11 @@ impl Shader {
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
+        // (`LVINUX_JOIN_EDGES`: empty edge blocks left out before the latches are made one,
+        // so a loop whose exits all lead to one join has one exit block as DXC writes them)
+        self.m.maybe_skip_empty_edges();
         self.m.single_latches();
+        self.m.f32_denorm = super::f32_denorm();
         let bitcode = self.m.write();
         super::bitcode::census::note(&self.m, &bitcode);
         let mut dxil = Vec::with_capacity(24 + bitcode.len());

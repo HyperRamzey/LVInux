@@ -230,6 +230,39 @@ fn mirror_slots(heap: &Heap, slots: impl IntoIterator<Item = (u32, u64)>) {
     }
 }
 
+/// As [`mirror`], for the title's create of a view of placed memory. A
+/// placed view's record names its shape and the address it reads, not the
+/// texture there ([`normal_placed`], [`words_for`]), so the record the
+/// title creates can be the very one its slot was made from when a texture
+/// of the same shape is placed where another sat. A slot taken for
+/// unchanged then keeps the first texture's copy, which that texture's
+/// release nulls (black squares at load-in). The slot is made again
+/// whenever it stands made from this record; a slot made from another (a
+/// streaming texture's view, more mips each time some arrive) mirrors as
+/// usual, keeping what it shows until the new view is made.
+#[cfg(windows)]
+fn mirror_placed(handle: u64) {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let Some(&(_, _, at)) = heaps
+        .iter()
+        .find(|&&(start, end, _)| (start..end).contains(&handle))
+    else {
+        return;
+    };
+    // SAFETY: registered heaps stay alive until `Heap::drop`, which takes
+    // the `SHADER_HEAPS` lock the caller holds shared here.
+    let heap = unsafe { &*(at as *const Heap) };
+    let Some(index) = heap.index(handle) else {
+        return;
+    };
+    if let Some(Some(host)) = heap.host.get()
+        && host.texture_slot_made_from(index, handle)
+    {
+        host.make_again(index);
+    }
+    mirror_slots(heap, [(index, handle)]);
+}
+
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap. Keeps `SHADER_HEAPS` locked for the duration
 /// so `Heap::drop` cannot free the heap concurrently.
@@ -2429,7 +2462,8 @@ pub(crate) fn sampled_again(at: usize, index: u32) {
     }
 }
 
-fn record(handle: u64, view: View) {
+/// Writes `view`'s record at `handle` (the tag, its index and generation).
+fn write_record(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
@@ -2451,8 +2485,21 @@ fn record(handle: u64, view: View) {
         // SAFETY: the handle is a descriptor slot, at least 16 bytes.
         unsafe { (handle as *mut [u32; 3]).write_unaligned(words) };
     }
+}
+
+fn record(handle: u64, view: View) {
+    write_record(handle, view);
     #[cfg(windows)]
     mirror(handle);
+}
+
+/// The title's create of a view of placed memory ([`create_placed_srv`],
+/// [`create_placed_uav`]): the record is written and its host slot made as
+/// [`mirror_placed`] says.
+fn record_placed(handle: u64, view: View) {
+    write_record(handle, view);
+    #[cfg(windows)]
+    mirror_placed(handle);
 }
 
 /// The title released `resource`: the views naming it go stale.
@@ -2711,7 +2758,7 @@ pub(crate) extern "system" fn create_placed_srv(
         #[cfg(feature = "diagnostics")]
         off16::placed(false, &resource, &desc);
         let (resource, desc) = normal_placed(false, resource, desc);
-        record(handle, View::Placed(false, resource, desc));
+        record_placed(handle, View::Placed(false, resource, desc));
     }
 }
 
@@ -2725,7 +2772,7 @@ pub(crate) extern "system" fn create_placed_uav(
         #[cfg(feature = "diagnostics")]
         off16::placed(true, &resource, &desc);
         let (resource, desc) = normal_placed(true, resource, desc);
-        record(handle, View::Placed(true, resource, desc));
+        record_placed(handle, View::Placed(true, resource, desc));
     }
 }
 
@@ -4007,4 +4054,84 @@ pub(crate) fn test_view_heap(count: u32) -> (This, u64) {
 #[cfg(all(test, windows))]
 pub(crate) fn test_release_heap(h: This) {
     release(h);
+}
+
+/// A placed view's record names its shape and the address it reads, not the
+/// texture there ([`normal_placed`], [`words_for`]). Two textures of one
+/// shape placed where each other sat get one record; a host slot made from
+/// the first must be made again at the second's create, or it keeps the
+/// first texture's copy, which that texture's release then nulls (black
+/// squares at load-in). Sabotage: make `record_placed` mirror as `record`
+/// does and the slot is taken for unchanged.
+#[cfg(all(test, windows))]
+mod placed_create_tests {
+    use super::*;
+
+    /// A 4x4 R8G8B8A8 2D texture at `address`, its description's layout
+    /// padding (`filler`: resource words 1 and 13, view words 3 and 8-9)
+    /// holding what the title's stack had there.
+    fn texture_at(address: u64, filler: u32) -> ([u32; 14], [u32; 16]) {
+        let mut resource = [0u32; 14];
+        resource[0] = 3; // D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        resource[1] = filler; // layout padding (normalised away)
+        resource[4] = 4; // width, 64 bits: low word
+        resource[6] = 4; // height
+        resource[7] = 0x0001_0001; // depth or array size 1, one mip
+        resource[8] = 28; // DXGI_FORMAT_R8G8B8A8_UNORM
+        resource[9] = 1; // sample count
+        resource[13] = filler; // layout padding
+        let mut desc = [0u32; 16];
+        desc[0] = 28; // format
+        desc[1] = 4; // D3D12_SRV_DIMENSION_TEXTURE2D
+        desc[2] = 5768; // D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
+        desc[3] = filler; // padding (normalised away)
+        desc[5] = 1; // MipLevels
+        desc[8] = filler; // union words past Texture2D's (normalised away)
+        desc[9] = filler;
+        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+        (resource, desc)
+    }
+
+    /// The title's create of a placed view always makes its slot, even when
+    /// the record is the one the slot was made from: the record cannot say
+    /// which texture is at the address.
+    #[test]
+    fn a_placed_create_of_the_record_the_slot_was_made_from_makes_it_again() {
+        let (h, start) = test_view_heap(4);
+        let Some(host) = heap(h).host() else {
+            test_release_heap(h);
+            return; // no host GPU
+        };
+        // The title memory the texture is placed in: only its address is
+        // used, and it lies in a buffer of ours.
+        let mut memory = vec![0u8; 1 << 20];
+        let address = (memory.as_mut_ptr() as u64).next_multiple_of(4096);
+
+        let (resource_a, desc_a) = texture_at(address, 0x1111_1111);
+        let (resource_b, desc_b) = texture_at(address, 0x2222_2222);
+        assert_ne!(
+            (resource_a, desc_a),
+            (resource_b, desc_b),
+            "two creates, two raw descriptions"
+        );
+        assert_eq!(
+            normal_placed(false, resource_a, desc_a),
+            normal_placed(false, resource_b, desc_b),
+            "one normalised view, so the two textures' records are one record"
+        );
+
+        let handle = start; // title descriptor slot 0
+        create_placed_srv(std::ptr::null(), &resource_a, &desc_a, handle);
+        let first = record_at(handle).expect("the first texture's record");
+        assert!(host.mirror(0, handle, true).is_some(), "a draw makes the slot from it");
+        assert!(host.made(0), "the slot stands made from the first texture's record");
+
+        create_placed_srv(std::ptr::null(), &resource_b, &desc_b, handle);
+        assert_eq!(record_at(handle), Some(first), "the second texture gets the first's record");
+        assert!(
+            !host.made(0),
+            "the slot made from the first texture is not taken for unchanged at the second create"
+        );
+        test_release_heap(h);
+    }
 }

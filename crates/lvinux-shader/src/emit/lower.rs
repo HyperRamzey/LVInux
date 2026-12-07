@@ -572,6 +572,9 @@ struct Lower<'a> {
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
     exchange: Option<(u32, bool, Vec<bool>)>,
+    /// With `exchange`: four dwords a console wave ([`exchange_join`]), two otherwise: the
+    /// layout [`Self::exchange_pair`] places each console wave's words by.
+    joined: bool,
     /// Extra group-shared dwords used by static half-wave exchange sites.
     private_exchange_dwords: u32,
     /// With `exchange`: nothing is exchanged, each host wave acts as a wave
@@ -1128,7 +1131,7 @@ pub fn sampled_marks_on() -> bool {
 /// wave, the view heap's limit, where the raw twins of its views start, and
 /// what it writes for the console's own hardware.
 pub fn host_settings() -> [u32; 4] {
-    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna()]
+    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_key()]
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1152,6 +1155,48 @@ pub(super) fn host_rdna() -> u32 {
         return bits;
     }
     if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) { super::rdna_float() } else { 0 }
+}
+
+static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator that the host's shaders run on NVIDIA hardware
+/// ([`super::host_float`]: its forms were checked on such cards only).
+pub fn set_host_nvidia(on: bool) {
+    HOST_NVIDIA.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`float_forms`] alone (the wave code still sees
+    /// [`host_rdna`]), for its thread only.
+    pub(super) static TEST_FORMS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Which of [`super::rdna`]'s float forms are written on this host: an RDNA
+/// host's ([`host_rdna`]), else on an NVIDIA host those `LVINUX_HOST_FLOAT`
+/// asks for ([`super::host_float`]), else none. Only the float instructions
+/// ask this; the wave code asks [`host_rdna`] whether the host is RDNA.
+pub(super) fn float_forms() -> u32 {
+    #[cfg(test)]
+    if let Some(bits) = TEST_FORMS.get() {
+        return bits;
+    }
+    let rdna = host_rdna();
+    if rdna != 0 {
+        rdna
+    } else if HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed) {
+        super::host_float()
+    } else {
+        0
+    }
+}
+
+/// What the cache keys on of the host's float forms: an RDNA host's bits as
+/// before, NVIDIA's [`super::host_float`] bits above them (0 when off, so a
+/// cache made without them still serves).
+pub(super) fn host_key() -> u32 {
+    let rdna = host_rdna();
+    if rdna != 0 { rdna } else { float_forms() << 8 }
 }
 
 /// `LVINUX_LEGACY_FINITE`: the values a legacy multiply takes as numbers and no infinities
@@ -1192,6 +1237,38 @@ pub(super) fn with_first_half_pairs<R>(translate: impl FnOnce() -> R) -> R {
 /// threads from a group counter (`ticket`). `LVINUX_THREAD_TICKET=0`: as before.
 fn ticket_on() -> bool {
     std::env::var_os("LVINUX_THREAD_TICKET").is_none_or(|v| v != "0")
+}
+
+/// `LVINUX_EXCHANGE_JOIN=1`: a console wave in two host waves that exchange (group
+/// barriers, [`Lower::exchange_halves`]) gives both words of a first-lane read (whether the
+/// half has a lane, and its first lane's value) in one exchange: two group barriers, not
+/// four. Each console wave gets four exchange dwords instead of two. The same words are
+/// read, so the results are the same. Off unless asked; part of the translation (the
+/// shader cache keys on it).
+pub(super) fn exchange_join() -> bool {
+    #[cfg(test)]
+    if let Some(on) = EXCHANGE_JOIN_TEST.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LVINUX_EXCHANGE_JOIN").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`exchange_join`] on or off on this thread, whatever the variable says.
+    pub(super) static EXCHANGE_JOIN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with [`exchange_join`] on or off on this thread (tests only; puts the previous
+/// answer back also when `f` panics).
+#[cfg(test)]
+pub(super) fn with_exchange_join<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let was = EXCHANGE_JOIN_TEST.replace(Some(on));
+    let _restore = Restore {
+        put_back: Some(|| EXCHANGE_JOIN_TEST.set(was)),
+    };
+    f()
 }
 
 pub(super) fn host_max_wave() -> u32 {
@@ -1572,6 +1649,8 @@ impl<'a> Lower<'a> {
         let mut lds_meet: Option<(Vec<bool>, Vec<(bool, bool)>)> = None;
         // a console wave64 program in two host waves of 32 (`exchange`)
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
+        // (with `exchange`: four dwords a console wave, [`exchange_join`])
+        let mut joined = false;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
         // console lanes in a group of several host waves: the LDS dword of `wave_base`'s counter
@@ -1710,9 +1789,14 @@ impl<'a> Lower<'a> {
                             split_lds = s.lds_dwords > 0 && group > 32;
                             if crosses {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
-                                // numbers go through two exchange dwords past the program's LDS
+                                // numbers go through exchange dwords past the program's LDS
                                 exchange = Some((s.lds_dwords, group <= 32, all));
-                                s.lds_dwords += 2 * group.div_ceil(64);
+                                // (four with joined exchanges: two words at once, where the
+                                // host's 32 KiB have room for them)
+                                joined = exchange_join()
+                                    && s.lds_dwords + 4 * group.div_ceil(64) < HOST_LDS_DWORDS;
+                                let per_wave = if joined { 4 } else { 2 };
+                                s.lds_dwords += per_wave * group.div_ceil(64);
                             }
                         }
                         // `LVINUX_WAVE_WHY=1`: why a program keeps 64-lane waves (one line per reason)
@@ -1996,6 +2080,7 @@ impl<'a> Lower<'a> {
                 _ => Default::default(),
             },
             exchange,
+            joined,
             private_exchange_dwords: 0,
             clane: None,
             every_lane: if FOLDED.get() { all_lane_blocks(x.st) } else { None },
@@ -2780,7 +2865,13 @@ impl<'a> Lower<'a> {
             }
         }
         self.find_trips();
-        if self.s.mesh.is_some() {
+        // Mesh loops already leave through an exit at the limit: a `ret` inside a mesh loop,
+        // even one never taken, lost the group's shared memory and triangles on NVIDIA
+        // (`find_exit_caps`). `LVINUX_LOOP_EXIT=1` gives every stage's counted loops that
+        // exit, as larp ca64b8f did (256 VGPRs and spills -> 144 on an RX 7900 XT). Off by
+        // default: a lane stopped by the cap then goes on after the loop instead of
+        // returning (a pixel lane is no longer discarded there); the A/B is the arbiter.
+        if self.s.mesh.is_some() || super::loop_exit() {
             self.find_exit_caps(&order);
         }
         self.cur = self.s.entry;
@@ -4802,7 +4893,7 @@ impl<'a> Lower<'a> {
     fn fract(&mut self, a: V, threshold: f32, below_one: f32) -> V {
         let c = self.cur;
         let r = self.unary(22, a);
-        if host_rdna() & super::rdna::FRACT != 0 && below_one == f32::from_bits(0x3F7F_FFFF) {
+        if float_forms() & super::rdna::FRACT != 0 && below_one == f32::from_bits(0x3F7F_FFFF) {
             return r;
         }
         let limit = self.s.m.f32(threshold.to_bits());
@@ -4854,7 +4945,8 @@ impl<'a> Lower<'a> {
     /// `0 × anything = 0`, as in D3D9.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
-        if host_rdna() & super::rdna::LEGACY != 0 {
+        let bits = float_forms();
+        if bits & super::rdna::LEGACY != 0 {
             let m = self.s.m.bin(c, Bin::Mul, a, b);
             let zero = self.s.m.f32(0);
             // A product is not 0 only where one factor is 0 and the other an
@@ -4864,12 +4956,21 @@ impl<'a> Lower<'a> {
             let (fa, fb) = (self.s.m.assumed_finite(a, k, 8), self.s.m.assumed_finite(b, k, 8));
             let same = self.s.m.bitcast_source(a) == self.s.m.bitcast_source(b);
             let not_zero = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
-            if same || fa && fb || not_zero(self, a) || not_zero(self, b) {
+            // With the hardware's zero kept (`ZERO_SIGN`, NVIDIA's forms,
+            // `LVINUX_HOST_FLOAT`): +0 exactly where a factor is 0, asked of
+            // the factors and not of the product (a product of two numbers
+            // that are not 0 may round to -0, and stays -0 as on the console);
+            // so no plain product of two finite factors (0 times -1 is -0).
+            // A value times itself is never -0. (HUAXIANs/VIctory-RTX 7ef45ba4.)
+            let exact = bits & super::rdna::ZERO_SIGN != 0;
+            if same || !exact && (fa && fb || not_zero(self, a) || not_zero(self, b)) {
                 return m;
             }
             let asked = match (fa, fb) {
-                (true, _) => a,
-                (_, true) => b,
+                _ if exact && not_zero(self, a) => b,
+                _ if exact && not_zero(self, b) => a,
+                (true, _) if !exact => a,
+                (_, true) if !exact => b,
                 _ => {
                     let (a, b) = (self.unary(6, a), self.unary(6, b));
                     self.binary(36, a, b)
@@ -4883,7 +4984,11 @@ impl<'a> Lower<'a> {
         let constant = self.s.m.float_k(a).or_else(|| self.s.m.float_k(b));
         let same = self.s.m.bitcast_source(a) == self.s.m.bitcast_source(b);
         match super::cost::legacy_mul_form(super::cost::on(super::cost::Rewrite::LegacyMulForms), same, constant) {
-            super::cost::LegacyForm::Plain => return m,
+            super::cost::LegacyForm::Plain => {
+                // No zero test to keep: the product may take the fast-math flags.
+                self.s.m.set_flags(m, super::fast_math());
+                return m;
+            }
             super::cost::LegacyForm::PlusZero => return self.s.m.bin(c, Bin::Add, m, zero),
             super::cost::LegacyForm::Tested => {}
         }
@@ -5577,6 +5682,45 @@ impl<'a> Lower<'a> {
         Ok((lo, hi))
     }
 
+    /// [`Self::exchange_halves`] of two words at once ([`exchange_join`]): one store each,
+    /// one meeting, four loads, and the meeting after the reads. Only in the plain form of
+    /// the exchange (two host waves meeting at group barriers); the other forms take the two
+    /// words one after the other, as before.
+    fn exchange_halves_two(&mut self, at: usize, a: V, b: V) -> Result<((V, V), (V, V)), Why> {
+        let plain = self.joined
+            && self.exchange.as_ref().is_some_and(|e| !e.1)
+            && !self.local
+            && self.pairs.is_none();
+        if !plain {
+            let x = self.exchange_halves(at, a)?;
+            let c = self.cur;
+            let y = self.exchange_halves(c, b)?;
+            return Ok((x, y));
+        }
+        self.sync_block = at;
+        let slot = self.exchange.as_ref().map(|e| e.0).expect("plain");
+        let (lds, pair) = self.exchange_storage(at, slot, 4);
+        let cl = self.console_lane();
+        let five = self.s.m.i32(5);
+        let half = self.s.m.bin(at, Bin::LShr, cl, five);
+        let two = self.s.m.i32(2);
+        let ia = self.s.m.bin(at, Bin::Add, pair, half);
+        let ib = self.s.m.bin(at, Bin::Add, ia, two);
+        let (pa, pb) = (self.s.m.element(at, lds, ia), self.s.m.element(at, lds, ib));
+        self.s.m.store(at, pa, a);
+        self.s.m.store(at, pb, b);
+        let at = self.order_waves(at, self.reached_by_group());
+        let (one, three) = (self.s.m.i32(1), self.s.m.i32(3));
+        let k1 = self.s.m.bin(at, Bin::Add, pair, one);
+        let k2 = self.s.m.bin(at, Bin::Add, pair, two);
+        let k3 = self.s.m.bin(at, Bin::Add, pair, three);
+        let ptrs = [pair, k1, k2, k3].map(|k| self.s.m.element(at, lds, k));
+        let [a_lo, a_hi, b_lo, b_hi] = ptrs.map(|p| self.s.m.load(at, p));
+        // the slots are written again only after every thread read them
+        let _at = self.order_waves(at, self.reached_by_group());
+        Ok(((a_lo, a_hi), (b_lo, b_hi)))
+    }
+
     /// Keep lane reads and reductions at distinct static sites from overwriting one another.
     /// A lane broadcast needs one word per console wave, a pair of partial results needs two.
     fn exchange_storage(&mut self, at: usize, slot: u32, words_per_wave: u32) -> (V, V) {
@@ -5590,16 +5734,20 @@ impl<'a> Lower<'a> {
         let lds = self.s.m.global(&format!("wave_exchange_{}", self.private_exchange_dwords), ty, 3);
         self.private_exchange_dwords += words;
         let base = self.s.m.i32(slot);
-        let mut index = self.s.m.bin(at, Bin::Sub, pair, base);
-        if words_per_wave == 1 {
-            let one = self.s.m.i32(1);
-            index = self.s.m.bin(at, Bin::LShr, index, one);
+        let by_pair = self.s.m.bin(at, Bin::Sub, pair, base);
+        // The pair places a console wave two dwords apart (four when joined); this site's
+        // own array holds `words_per_wave` a wave, from zero.
+        let layout = self.s.m.i32(if self.joined { 2 } else { 1 });
+        let mut index = self.s.m.bin(at, Bin::LShr, by_pair, layout);
+        if words_per_wave > 1 {
+            let shift = self.s.m.i32(words_per_wave.trailing_zeros());
+            index = self.s.m.bin(at, Bin::Shl, index, shift);
         }
         (lds, index)
     }
 
-    /// The first of the two exchange dwords of this thread's console wave (made in the entry
-    /// block): a group of several console waves has a pair for each.
+    /// The first exchange dword of this thread's console wave (made in the entry block): a
+    /// group of several console waves has a run of two or four dwords for each.
     fn exchange_pair(&mut self, slot: u32) -> V {
         if let Some(v) = self.pair {
             return v;
@@ -5608,10 +5756,10 @@ impl<'a> Lower<'a> {
         let thread = self.console_thread();
         let six = self.s.m.i32(6);
         let wave = self.s.m.bin(e, Bin::LShr, thread, six);
-        let one = self.s.m.i32(1);
-        let twice = self.s.m.bin(e, Bin::Shl, wave, one);
+        let shift = self.s.m.i32(if self.joined { 2 } else { 1 });
+        let at = self.s.m.bin(e, Bin::Shl, wave, shift);
         let base = self.s.m.i32(slot);
-        let v = self.s.m.bin(e, Bin::Add, base, twice);
+        let v = self.s.m.bin(e, Bin::Add, base, at);
         self.pair = Some(v);
         v
     }
@@ -5921,7 +6069,7 @@ impl<'a> Lower<'a> {
             k => {
                 let factor = [1.0f32, 2.0, 4.0, 0.5][usize::from(k)];
                 let c = self.s.m.f32(factor.to_bits());
-                f = self.s.m.bin(self.cur, Bin::Mul, f, c);
+                f = self.s.m.bin_flags(self.cur, Bin::Mul, f, c, super::fast_math());
             }
         }
         if v.clamp {
@@ -10216,11 +10364,12 @@ impl<'a> Lower<'a> {
             "v_add_f32" | "v_sub_f32" | "v_subrev_f32" | "v_mul_f32" | "v_mul_legacy_f32"
             | "v_max_f32" | "v_min_f32" => {
                 let (a, bb) = (f(self, 0)?, f(self, 1)?);
+                let fm = super::fast_math();
                 let r = match name {
-                    "v_add_f32" => self.s.m.bin(c, Bin::Add, a, bb),
-                    "v_sub_f32" => self.s.m.bin(c, Bin::Sub, a, bb),
-                    "v_subrev_f32" => self.s.m.bin(c, Bin::Sub, bb, a),
-                    "v_mul_f32" => self.s.m.bin(c, Bin::Mul, a, bb),
+                    "v_add_f32" => self.s.m.bin_flags(c, Bin::Add, a, bb, fm),
+                    "v_sub_f32" => self.s.m.bin_flags(c, Bin::Sub, a, bb, fm),
+                    "v_subrev_f32" => self.s.m.bin_flags(c, Bin::Sub, bb, a, fm),
+                    "v_mul_f32" => self.s.m.bin_flags(c, Bin::Mul, a, bb, fm),
                     "v_mul_legacy_f32" => self.legacy_mul(a, bb),
                     "v_max_f32" => self.max_min(true, a, bb),
                     _ => self.max_min(false, a, bb),
@@ -10402,27 +10551,33 @@ impl<'a> Lower<'a> {
                     let z = self.s.m.f32(0x8000_0000);
                     acc = self.s.m.bin(c, Bin::Sub, z, acc);
                 }
+                let fm = super::fast_math();
                 let r = match name {
                     "v_fmac_f32" => self.fmad(a, bb, acc),
                     "v_mac_f32" => {
-                        let m = self.s.m.bin(c, Bin::Mul, a, bb);
-                        self.s.m.bin(c, Bin::Add, m, acc)
+                        let m = self.s.m.bin_flags(c, Bin::Mul, a, bb, fm);
+                        self.s.m.bin_flags(c, Bin::Add, m, acc, fm)
                     }
                     _ => {
                         let m = self.legacy_mul(a, bb);
-                        self.s.m.bin(c, Bin::Add, m, acc)
+                        self.s.m.bin_flags(c, Bin::Add, m, acc, fm)
                     }
                 };
                 float(self, r)
             }
             "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_mad_legacy_f32" => {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
-                let m = if name == "v_mad_legacy_f32" {
-                    self.legacy_mul(a, bb)
+                let fm = super::fast_math();
+                let r = if name == "v_mad_legacy_f32" {
+                    let m = self.legacy_mul(a, bb);
+                    self.s.m.bin_flags(c, Bin::Add, m, cc, fm)
+                } else if fm & 0x01 != 0 {
+                    // Full fast: the driver may fuse the product and the sum.
+                    self.fmad(a, bb, cc)
                 } else {
-                    self.s.m.bin(c, Bin::Mul, a, bb)
+                    let m = self.s.m.bin_flags(c, Bin::Mul, a, bb, fm);
+                    self.s.m.bin_flags(c, Bin::Add, m, cc, fm)
                 };
-                let r = self.s.m.bin(c, Bin::Add, m, cc);
                 float(self, r)
             }
             "v_max3_f32" | "v_min3_f32" | "v_med3_f32" => {
@@ -10441,10 +10596,11 @@ impl<'a> Lower<'a> {
                 float(self, r)
             }
             "v_rcp_f32" | "v_rcp_iflag_f32" => {
-                // shortcut: the hardware reciprocal is approximate (1 ULP); this divides.
+                // shortcut: the hardware reciprocal is approximate (1 ULP); this divides
+                // (with `nsz | arcp`, LLVM turns it into the hardware's one instruction).
                 let a = f(self, 0)?;
                 let one = self.s.m.f32(1.0f32.to_bits());
-                let r = self.s.m.bin(c, Bin::SDiv, one, a);
+                let r = self.s.m.bin_flags(c, Bin::SDiv, one, a, super::fast_math());
                 float(self, r)
             }
             "v_rsq_f32" | "v_sqrt_f32" | "v_log_f32" | "v_exp_f32" | "v_fract_f32"
@@ -11000,9 +11156,8 @@ impl<'a> Lower<'a> {
                             let both = self.exchange_pairs(&[has, mine]);
                             (both[0], both[1])
                         } else {
-                            let has = self.exchange_halves(c, has)?;
-                            let c = self.cur;
-                            (has, self.exchange_halves(c, mine)?)
+                            // (`LVINUX_EXCHANGE_JOIN=1`: both in one exchange)
+                            self.exchange_halves_two(c, has, mine)?
                         };
                         let c = self.cur;
                         let z = self.s.m.i32(0);
@@ -15073,13 +15228,16 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// Mesh loops that leave through an exit at the limit
-    /// ([`Self::exit_caps`]). A latch jumping back unconditionally would
-    /// otherwise leave the program from [`Self::abort_block`]; a `ret` in a
-    /// mesh loop, even one never taken, lost the group's shared memory and
-    /// triangles on NVIDIA (RTX 5080, "grid through shared memory" in
-    /// `diff_tests`; WARP drew them). The exit is a branch out of the loop
-    /// on every path to every such latch, so every iteration meets it.
+    /// Loops that leave through an exit at the limit ([`Self::exit_caps`]). A
+    /// latch jumping back unconditionally would otherwise leave the program
+    /// from [`Self::abort_block`]: a `ret` in a mesh loop, even one never
+    /// taken, lost the group's shared memory and triangles on NVIDIA (RTX
+    /// 5080, "grid through shared memory" in `diff_tests`; WARP drew them),
+    /// so a mesh loop always leaves through the exit; `LVINUX_LOOP_EXIT=1`
+    /// ([`super::loop_exit`]) gives every stage's counted loops the same exit,
+    /// as larp ca64b8f did (256 VGPRs and spills -> 144 on an RX 7900 XT). The
+    /// exit is a branch out of the loop on every path to every such latch, so
+    /// every iteration meets it.
     fn find_exit_caps(&mut self, order: &[usize]) {
         let p = self.x.p;
         let idom = crate::ir::idoms(&p.blocks, order, &self.rpo);
@@ -15533,5 +15691,171 @@ mod code_table_tests {
     #[test]
     fn instructions_past_the_code_end_keep_the_lowest_offset() {
         assert_eq!(code_table_first(68, 64, 4, false), 4);
+    }
+}
+
+/// The translated bytes of two programs, pinned before the structural passes
+/// (`LVINUX_JOIN_EDGES`, `LVINUX_LOOP_EXIT`) existed: with both switches unset
+/// the translation must not move. The fixtures are the lowering tests' own
+/// (`lower/tests.rs`): the store program of `lower_valu`, and a counted loop
+/// whose latch is a block of its own.
+#[cfg(test)]
+mod golden_tests {
+    use super::super::{TEST_JOIN_EDGES, TEST_LOOP_EXIT};
+    use super::tests::{S_ENDPGM, lower_with};
+    use crate::native::{ResourceType, RootParam, RootType, UsedResource};
+
+    /// FNV-1a of a translation's bytes.
+    fn fnv(bytes: &[u8]) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+
+    /// The words of `lower_valu`'s fixture: four root constants copied into
+    /// v1..v4, then v0 stored through a descriptor table.
+    fn store_words() -> Vec<u32> {
+        let mut words = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0
+            0xFA00_0000,
+        ];
+        words.extend((0..4u32).map(|i| 0x7E00_0200 | (i + 1) << 17 | i));
+        words.extend_from_slice(&[
+            0xE070_0000, // buffer_store_dword v0, off, s[8:11], 0
+            0x8002_0000,
+            S_ENDPGM,
+        ]);
+        words
+    }
+
+    /// A counted loop whose latch is a block of its own: `s0` goes 1..4, the
+    /// header leaves through `s_endpgm` when it reaches 4, and the latch
+    /// jumps back unconditionally.
+    fn loop_words() -> [u32; 6] {
+        [
+            0xBE80_0380, // s_mov_b32 s0, 0
+            0x8000_8100, // header: s_add_u32 s0, s0, 1
+            0xBF07_8400, // s_cmp_lg_u32 s0, 4
+            0xBF84_0001, // s_cbranch_scc0 +1: s0 == 4 leaves the loop
+            0xBF82_FFFC, // latch: s_branch -4, back to the header
+            S_ENDPGM,
+        ]
+    }
+
+    #[test]
+    fn an_unset_translation_keeps_its_golden_bytes() {
+        // Both switches at their default (off), for this test's thread only.
+        let was_join = TEST_JOIN_EDGES.with(|c| c.replace(Some(false)));
+        let was_loop = TEST_LOOP_EXIT.with(|c| c.replace(Some(false)));
+        let constants = RootParam {
+            root: RootType::Constants,
+            table_offset_dwords: 0,
+            sgprs: 4,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        };
+        let table = RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 4,
+            slot: 1,
+        };
+        let buffer = UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        };
+        let stored = lower_with(&store_words(), vec![constants, table], vec![buffer]).unwrap();
+        assert_eq!(
+            (stored.dxil.len(), fnv(&stored.dxil)),
+            (2036usize, 0xf6fd_39e7_f8e9_d1d9u64),
+            "the store program's bytes"
+        );
+        let looped = lower_with(&loop_words(), vec![], vec![]).unwrap();
+        assert_eq!(
+            (looped.dxil.len(), fnv(&looped.dxil)),
+            (1320usize, 0x6393_34be_c56a_6155u64),
+            "the counted loop's bytes"
+        );
+        TEST_JOIN_EDGES.with(|c| c.set(was_join));
+        TEST_LOOP_EXIT.with(|c| c.set(was_loop));
+    }
+}
+
+/// `LVINUX_LOOP_EXIT`: a counted loop whose latch is a block of its own
+/// (`golden_tests::loop_words`) leaves through its own exit at the limit,
+/// not by returning from the latch.
+#[cfg(test)]
+mod loop_exit_tests {
+    use super::super::TEST_LOOP_EXIT;
+    use super::super::bitcode::Term;
+    use super::tests::{INSPECT_OFFSETS, S_ENDPGM, lower_with};
+
+    /// `s0` goes 1..4; the header leaves through `s_endpgm` at 4, and the
+    /// latch (`s_branch`) jumps back to the header unconditionally.
+    const LOOP_WORDS: [u32; 6] = [
+        0xBE80_0380, // s_mov_b32 s0, 0
+        0x8000_8100, // header: s_add_u32 s0, s0, 1
+        0xBF07_8400, // s_cmp_lg_u32 s0, 4
+        0xBF84_0001, // s_cbranch_scc0 +1: s0 == 4 leaves the loop
+        0xBF82_FFFC, // latch: s_branch -4, back to the header
+        S_ENDPGM,
+    ];
+
+    /// The shapes of the lowered module: `(unconditional branches back to the
+    /// header, returns)`.
+    fn shape(m: &super::super::bitcode::Module) -> (usize, usize) {
+        let terms = m.block_terms();
+        let rets = terms.iter().filter(|t| matches!(t, Some(Term::Ret))).count();
+        let Some(Term::Br(header)) = terms[0] else {
+            panic!("the entry does not branch to the header: {:?}", terms[0]);
+        };
+        let backs = terms
+            .iter()
+            .enumerate()
+            .filter(|&(b, t)| b != 0 && matches!(t, Some(Term::Br(h)) if *h == header))
+            .count();
+        (backs, rets)
+    }
+
+    /// With the switch on, the latch keeps one unconditional branch back to
+    /// the header and the one return is the program's exit: the limit left
+    /// through the loop's own exit.
+    fn expect_loop_exit(m: &super::super::bitcode::Module) {
+        assert_eq!(shape(m), (1, 1));
+    }
+
+    /// With it off, the latch tests the limit itself and the abort block is
+    /// the second return, as the lowering made it before the pass.
+    fn expect_abort(m: &super::super::bitcode::Module) {
+        assert_eq!(shape(m), (0, 2));
+    }
+
+    /// Lowers the loop with the switch at `on` and checks the lowered module.
+    fn check(on: bool) {
+        let was = TEST_LOOP_EXIT.with(|c| c.replace(Some(on)));
+        INSPECT_OFFSETS.set(Some(if on { expect_loop_exit } else { expect_abort }));
+        let lowered = lower_with(&LOOP_WORDS, vec![], vec![]);
+        TEST_LOOP_EXIT.with(|c| c.set(was));
+        assert!(INSPECT_OFFSETS.get().is_none(), "the inspection hook did not fire");
+        lowered.expect("the loop fixture lowers");
+    }
+
+    #[test]
+    fn the_loop_exit_switch_moves_the_limit_to_the_loops_own_exit() {
+        check(false);
+        check(true);
     }
 }

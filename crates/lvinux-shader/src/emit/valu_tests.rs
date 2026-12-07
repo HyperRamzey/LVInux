@@ -2337,6 +2337,20 @@ fn rdna_card() -> bool {
     }
 }
 
+/// Whether the hardware adapter is an NVIDIA card's: the forms the translator
+/// writes for one ([`super::host_float`]) hold there.
+fn nvidia_card() -> bool {
+    use windows::Win32::Graphics::Dxgi::*;
+    let Ok(host) = Host::new(false) else { return false };
+    // SAFETY: plain DXGI queries on a live device.
+    unsafe {
+        CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(host.device.GetAdapterLuid()))
+            .and_then(|a| a.GetDesc1())
+            .is_ok_and(|d| d.VendorId == 0x10DE)
+    }
+}
+
 /// The forms written for the console's own kind of hardware give, on such a
 /// card, what the ones spelled out for every host give; a legacy product's
 /// zero may have the other sign.
@@ -2394,6 +2408,132 @@ fn rdna_forms_give_what_the_spelled_out_ones_give() {
             assert!(same, "{name} of {:?}: {x} ({was:#x}), now {y} ({is:#x})", case.map(f32::from_bits));
         }
     }
+}
+
+/// On an NVIDIA card, each of [`super::host_float`]'s forms gives, to the
+/// bit, what the ones spelled out for every host give (NaNs: any NaN). A
+/// form's operands cover zero of both signs, denormals (a normal number's,
+/// the smallest), a normal number, infinities and NaN. Uses the card: run it
+/// on its own (`--ignored`), never while the game is measured.
+#[test]
+#[ignore = "on the card: an NVIDIA hardware adapter"]
+fn nvidia_forms_give_what_the_spelled_out_ones_give() {
+    if !nvidia_card() {
+        eprintln!("not an NVIDIA card; skipped");
+        return;
+    }
+    use super::rdna::{LEGACY, MAX_MIN, MED3, ZERO_SIGN};
+    const ONE: u16 = 242;
+    const MINUS_ONE: u16 = 243;
+    let (a, b, c) = (vgpr(1), vgpr(2), vgpr(3));
+    let saturated = vop3_mod(0x110, 5, vgpr(1), vgpr(1), 0, 0, 0, 0, true);
+    let two = |x: [u32; 2], y: [u32; 2]| [x, y].concat();
+    let legacy = LEGACY | ZERO_SIGN;
+    let bodies: [(&str, Vec<u32>, u32); 13] = [
+        ("max", vop3(0x110, 0, a, b, 0).to_vec(), MAX_MIN),
+        ("min", vop3(0x10F, 0, a, b, 0).to_vec(), MAX_MIN),
+        ("max3", vop3(0x154, 0, a, b, c).to_vec(), MAX_MIN),
+        ("min3", vop3(0x151, 0, a, b, c).to_vec(), MAX_MIN),
+        ("med3 0 1", vop3(0x157, 0, a, 128, ONE).to_vec(), MED3),
+        ("med3 1 0", vop3(0x157, 0, ONE, a, 128).to_vec(), MED3),
+        ("med3 1 -1", vop3(0x157, 0, ONE, MINUS_ONE, a).to_vec(), MED3),
+        ("mul_legacy", vop3(0x107, 0, a, b, 0).to_vec(), legacy),
+        ("mul_legacy by itself", vop3(0x107, 0, a, a, 0).to_vec(), legacy),
+        ("mul_legacy by a constant", vop3(0x107, 0, a, MINUS_ONE, 0).to_vec(), legacy),
+        ("mul_legacy of a saturated", two(saturated, vop3(0x107, 0, vgpr(5), b, 0)), legacy),
+        ("mad_legacy", vop3(0x140, 0, a, b, c).to_vec(), legacy),
+        ("max of a mul_legacy", two(vop3(0x107, 5, a, b, 0), vop3(0x110, 0, vgpr(5), c, 0)), legacy | MAX_MIN),
+    ];
+    let numbers = [
+        0.0f32, -0.0, 1.0, -1.0, 0.3, -2.5e-7, 3e38, 1e-30, -1e-30, 1e-40, -1e-40, f32::MIN_POSITIVE,
+        f32::INFINITY, f32::NEG_INFINITY, f32::NAN,
+    ];
+    let mut cases = Vec::new();
+    for (i, x) in numbers.iter().enumerate() {
+        for (j, y) in numbers.iter().enumerate() {
+            let z = numbers[(3 * i + j) % numbers.len()];
+            cases.push([x.to_bits(), y.to_bits(), z.to_bits(), 0]);
+        }
+    }
+    let (mut wrong, mut compared, mut nans, mut rewritten) = (Vec::new(), 0, 0, 0);
+    let count = bodies.len();
+    for (name, body, bits) in bodies {
+        let mut got: Vec<Vec<u32>> = Vec::new();
+        let mut written = Vec::new();
+        for bits in [0, bits] {
+            lower::TEST_FORMS.set(Some(bits));
+            let shader = build_valu_cs(&body);
+            lower::TEST_FORMS.set(None);
+            written.push(shader.dxil.clone());
+            let mut all = Vec::new();
+            run_cases_on(&shader, &cases, &[("hardware", false)], |_, _, _, r| all.push(r));
+            got.push(all);
+        }
+        if got[0].is_empty() {
+            eprintln!("no hardware device; skipped");
+            return;
+        }
+        assert_eq!((got[0].len(), got[1].len()), (cases.len(), cases.len()), "{name}: every case ran");
+        // (A form may be the spelled-out one, as `mul_legacy by a constant` may.)
+        rewritten += usize::from(written[0] != written[1]);
+        for (case, (&was, &is)) in cases.iter().zip(got[0].iter().zip(&got[1])) {
+            let (x, y) = (f32::from_bits(was), f32::from_bits(is));
+            compared += 1;
+            nans += usize::from(was != is && x.is_nan() && y.is_nan());
+            if !(was == is || x.is_nan() && y.is_nan()) {
+                wrong.push(format!(
+                    "{name} (bits {bits}) of {:?}: {x} ({was:#x}), now {y} ({is:#x})",
+                    case.map(f32::from_bits)
+                ));
+            }
+        }
+    }
+    eprintln!(
+        "{count} bodies ({rewritten} written differently), {} cases each: {compared} results compared, {} differ, {nans} NaNs of other bits",
+        cases.len(),
+        wrong.len()
+    );
+    assert!(wrong.is_empty(), "{} cases differ:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// On a host that is not RDNA's, [`super::HOST_FLOAT_ALL`]'s bits write the
+/// console's float instructions as the host's own operation: a maximum, a
+/// median of a value between two ordered constants, or a legacy product
+/// compiles to different DXIL with its bit, shorter for the first two; a bit
+/// the program uses nowhere changes nothing. (The hardware test above skips
+/// when the form is not written, so it cannot catch a selection that stops
+/// selecting: `minmax.rs`'s early returns are sabotaged against this.)
+#[test]
+fn host_float_forms_write_the_host_op() {
+    use super::rdna::{LEGACY, MAX_MIN, MED3, ZERO_SIGN};
+    let write = |body: &[u32], bits: u32| {
+        lower::TEST_FORMS.set(Some(bits));
+        let shader = build_valu_cs(body);
+        lower::TEST_FORMS.set(None);
+        shader.dxil
+    };
+    let max = vop3(0x110, 0, vgpr(1), vgpr(2), 0).to_vec();
+    let med3 = vop3(0x157, 0, vgpr(1), 128, 242).to_vec();
+    let mul = vop3(0x107, 0, vgpr(1), vgpr(2), 0).to_vec();
+    let bodies: [(&str, &[u32], u32); 3] =
+        [("max", &max, MAX_MIN), ("med3", &med3, MED3), ("mul_legacy", &mul, LEGACY | ZERO_SIGN)];
+    for (name, body, bits) in bodies {
+        let plain = write(body, 0);
+        let host = write(body, bits);
+        assert_ne!(plain, host, "{name}: the host form is not written");
+        if name != "mul_legacy" {
+            assert!(
+                host.len() < plain.len(),
+                "{name}: {} bytes with the bit, {} without",
+                host.len(),
+                plain.len()
+            );
+        }
+    }
+    // A bit no instruction of the program uses writes the same bytes.
+    assert_eq!(write(&max, MED3), write(&max, 0), "MED3 of a max only");
+    assert_eq!(write(&max, ZERO_SIGN), write(&max, 0), "ZERO_SIGN of a max only");
+    assert_eq!(write(&mul, MAX_MIN), write(&mul, 0), "MAX_MIN of a product only");
 }
 
 /// MUBUF `op vdata, vaddr, s[srsrc:srsrc+3], 0 idxen`.
@@ -4065,4 +4205,38 @@ fn global_loads_keep_each_lanes_offset_after_exec_is_restored() {
         ran += 1;
     }
     assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
+}
+
+/// `LVINUX_FAST_MATH=1` (`0x18`): a general f32 operation carries the flags in
+/// the written module, the one division a reciprocal lowers to carries them
+/// too (LLVM then makes it the hardware reciprocal), and the division a
+/// `v_div_scale_f32` spells out keeps `flags = 0`; unset writes no flag.
+#[test]
+fn fast_math_flags_general_float_operations_and_never_a_division() {
+    use super::bitcode::{Bin, take_written_records};
+    let flags = |body: &[u32], fm: u8| {
+        let _ = take_written_records();
+        let _shader = super::with_fast_math(fm, || build_valu_cs(body));
+        take_written_records().1
+    };
+    // v_add_f32 v0, v1, v2 (VOP2 0x03).
+    let add = vop2(0x03, 0, vgpr(1), 2);
+    let written = flags(&[add], 0);
+    assert!(written.iter().all(|&(_, f, _)| f == 0), "unset: no fast-math flags");
+    let written = flags(&[add], 0x18);
+    assert!(
+        written.iter().any(|&(op, f, _)| op == Bin::Add as u64 && f == 0x18),
+        "the add carries 0x18: {written:?}"
+    );
+    // v_rcp_f32 v0, v1 (VOP1 0x02a): one sdiv, flagged so the driver makes it a reciprocal.
+    let rcp = vop1(0x02a, 0, vgpr(1));
+    let written = flags(&[rcp], 0x18);
+    assert!(
+        written.iter().any(|&(op, f, _)| op == Bin::SDiv as u64 && f == 0x18),
+        "the reciprocal's division carries 0x18: {written:?}"
+    );
+    // v_div_scale_f32 v0, v1, v2, v3 (VOP3 0x16d): strict, never flagged.
+    let div = vop3(0x16d, 0, vgpr(1), vgpr(2), vgpr(3));
+    let written = flags(&div, 0x18);
+    assert!(written.iter().all(|&(_, f, _)| f == 0), "a strict division keeps flags 0: {written:?}");
 }

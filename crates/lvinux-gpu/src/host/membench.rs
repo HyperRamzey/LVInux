@@ -502,7 +502,7 @@ fn census() -> Vec<Item> {
     let (idle, idle_bytes) = crate::list::idle();
     let (landed, landed_scratch) = {
         let line = line();
-        let lists = line.landed.iter().flat_map(|(l, _)| l.iter());
+        let lists = line.landed.iter().flat_map(|(l, _, _)| l.iter());
         let scratch = lists.clone().map(|l| l.host().scratch_kept()).sum::<u64>();
         (lists.count() as u64, scratch)
     };

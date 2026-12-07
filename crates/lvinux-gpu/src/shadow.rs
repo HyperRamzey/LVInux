@@ -14,6 +14,35 @@
 //! date (vertex and index buffer views, constant buffers in tables, root
 //! descriptors, buffer views in tables); buffers read through directly
 //! indexed heaps keep what their first use copied.
+//!
+//! GPU-only copyback (`gpu_only`, `LVINUX_GPU_COPYBACK`, off by default;
+//! mode 2 is the recommended form): a copy in the card's memory whose 64 KiB
+//! pieces come back with
+//! GPU bytes for `gpu_only`'s consecutive writebacks and no CPU upload has
+//! those pieces *promoted* — the compare's spans are trimmed, the gathers
+//! return nothing for them and their merges are skipped, so no fetch waits
+//! and no landing runs. The bytes stay on the card, where the shaders that
+//! write them read them next time; a `PAGE_NOACCESS` tripwire over title
+//! memory catches the first host read or write of a promoted piece, restores
+//! the page and demotes the run, and the first compare after that fetches the
+//! bytes back (promoted pieces were never merged, so `Card::before`'s hash is
+//! older than the card's bytes). Ported from xbygone's
+//! `victory-gpu/src/shadow.rs` (GPL-3.0). What it attacks is our 56.6 ms/
+//! frame `copying back` block (run 7: ~44.8 ms waiting for flights, ~53.2 ms
+//! landing, `docs/optimizations.md`), but the reference records no A/B
+//! numbers in its tree and this port has not yet been A/B'd under Proton:
+//! treat the win as expected, not measured. The trade is the reference's: a
+//! host read that races a promotion may see bytes as old as the last merge
+//! (one read), and a buffer the CPU still feeds never stays promoted.
+//!
+//! Windows outside buffers can take the card's memory tile by tile
+//! ([`sparse`], `LVINUX_WINDOWS_SPARSE=1`, off by default): their card side
+//! is a reserved buffer and its 64 KiB tiles are mapped from a pooled 64 MiB
+//! heap when a send first brings non-zero bytes, and unmapped when a send
+//! brings the whole tile as zeros. The CPU's side, the refreshes, the dirty
+//! lists and the sends are unchanged; only the card-visible buffer and what
+//! is sent into it differ. Ported from `0xA110C/VIctory-fork-Reupload`
+//! @77a41ca.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -23,6 +52,9 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
+
+mod gpu_only;
+mod sparse;
 
 /// Number of page-stripes for [`Shadow::merging`]. Must be a power of two <= 64.
 const MERGE_STRIPES: usize = 64;
@@ -135,6 +167,10 @@ pub(crate) struct Shadow {
     /// With [`cards`], for a big title buffer: `buffer` is in the card's
     /// own memory, and this is the rest of the copy.
     card: Option<Card>,
+    /// Made tile by tile with [`sparse`] (`LVINUX_WINDOWS_SPARSE=1`): a
+    /// window whose card side is a reserved buffer, its 64 KiB tiles given
+    /// and taken by [`sparse::plan_entry`].
+    sparse: Option<sparse::Tiles>,
     /// A window of title memory outside buffers, not a title buffer's copy.
     window: bool,
     /// Of a copy with two sides: only the dwords the title changed go up,
@@ -166,6 +202,13 @@ pub(crate) struct Shadow {
     before_me: Mutex<Vec<std::sync::Weak<Shadow>>>,
     /// With [`grow`]: a longer window took this one's place ([`TAKEN_OVER`]).
     taken_over: std::sync::atomic::AtomicBool,
+    /// With `gpu_only`: 0 observing, 1 the whole buffer is promoted (mode 1),
+    /// 2 demoted for good.
+    gpu_only_state: AtomicU8,
+    /// With `gpu_only`: how many 64 KiB pieces are promoted (mode 2).
+    gpu_only_promoted_pieces: AtomicUsize,
+    /// With `gpu_only`: how many 64 KiB pieces the copy has.
+    gpu_only_total: usize,
 }
 
 /// From crossducking/RAZDA4A-XEN 76b58130 via vix0e0e/LVInux-LITE e66dcc25
@@ -301,6 +344,12 @@ struct Card {
     /// Whether this is [`by_address`]'s copy of an arena, and where its card side lies: the bytes
     /// of those on the card are [`ARENA_CARD_BYTES`], not the windows' [`WINDOW_CARD_BYTES`].
     arena: Arena,
+    /// With `gpu_only`: per-piece writeback counters, promoted and demoted
+    /// bits and active runs. Locked for updates; the compare, gather and merge
+    /// paths read the lock-free [`Card::gpu_only_bitmap`] instead.
+    gpu_only: Mutex<gpu_only::Tracker>,
+    /// The promoted pieces, a bit each, read without a lock on the hot paths.
+    gpu_only_bitmap: Vec<AtomicU64>,
 }
 
 /// What a [`Card`] is of the ray-tracing arenas of title memory by address.
@@ -583,6 +632,9 @@ pub(crate) fn card_stats() -> [u64; 10] {
         + ARENA_CARD_BYTES.load(Ordering::Relaxed)
         + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
     out[9] = CARD_BYTES[1].load(Ordering::Relaxed);
+    // (Nothing while no window is made tile by tile; at most one line in
+    // five seconds, though the frame line asks every frame.)
+    sparse::line();
     out
 }
 
@@ -863,6 +915,16 @@ fn window_admission(size: u64) -> Result<(), crate::residency::Fallback> {
 
 /// Bytes alive of windows' card sides ([`window_card_most`]).
 static WINDOW_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Tiles of windows made tile by tile ([`sparse`]) took `bytes` of the
+/// card's memory, or gave them back: counted with the windows' card sides.
+pub(crate) fn window_card_moved(bytes: u64, taken: bool) {
+    if taken {
+        WINDOW_CARD_BYTES.fetch_add(bytes, Ordering::Relaxed);
+    } else {
+        WINDOW_CARD_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+    }
+}
 
 /// Bytes alive of the card sides of ray-tracing arenas of title memory by address
 /// ([`by_address`]), held to their own most, not to [`window_card_most`]: they once were added to
@@ -1152,6 +1214,8 @@ fn card_late_windows() {
             me: std::sync::OnceLock::new(),
             size: len,
             arena: Arena::No,
+            gpu_only: Mutex::new(gpu_only::Tracker::default()),
+            gpu_only_bitmap: gpu_only::bitmap_for(start, len),
         });
         for (to, from) in [
             (&shadow.used, &old.used),
@@ -1286,8 +1350,15 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, DirtyRanges)> {
             .as_ref()
             .filter(|c| c.touched.swap(false, Ordering::AcqRel))
             .map(|c| {
-                let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                let ranges = Arc::new(joined(std::mem::take(&mut *dirty)));
+                let taken = {
+                    let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
+                    joined(std::mem::take(&mut *dirty))
+                };
+                // A window made tile by tile (`crate::shadow::sparse`): the
+                // plan cuts these ranges by tile and maps or unmaps tiles,
+                // here, on the thread that prepares the submission, before
+                // the list that copies them.
+                let ranges = Arc::new(crate::shadow::sparse::plan_entry(&shadow, taken));
                 if relay() {
                     let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
                     sent.forget(fetched);
@@ -1298,9 +1369,21 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, DirtyRanges)> {
         if let Some(ranges) = ranges
             && !ranges.is_empty()
         {
+            // A CPU upload: promoted pieces it touches are demoted before the
+            // card takes the bytes (`gpu_only`).
+            gpu_only::note_upload(&shadow, &ranges);
             // The card's side is about to take these bytes: what it shows changes.
             shadow.bump_revision();
             out.push((shadow, ranges));
+        }
+    }
+    // The windows whose tiles shaders may write and have none yet, not
+    // touched by a send of this submission: their tiles are given here, and
+    // the whole tiles (zeros beside what the ranges hold) go up with them,
+    // ahead of the submission that declared the writes.
+    for (shadow, ranges) in crate::shadow::sparse::wanting() {
+        if !out.iter().any(|(s, _)| Arc::ptr_eq(s, &shadow)) {
+            out.push((shadow, Arc::new(ranges)));
         }
     }
     out
@@ -1877,6 +1960,17 @@ impl Flights {
 /// read, could undo that write. (The merge of a waited-for submission
 /// stores every byte of a differing stretch back into the copy.)
 fn merge_piece(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the processor has AVX2 (just detected).
+        return unsafe { merge_piece_avx2(now, held, title) };
+    }
+    merge_piece_scalar(now, held, title)
+}
+
+/// [`merge_piece`] in the plain form: the contract, byte by byte. Also the
+/// fallback where the processor has no AVX2.
+fn merge_piece_scalar(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
     let mut differs = 0u8;
     for ((n, h), t) in now.iter().zip(held.iter_mut()).zip(title.iter_mut()) {
         let wrote = if *n != *h { 0xffu8 } else { 0 };
@@ -1886,6 +1980,77 @@ fn merge_piece(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
         *h = (*h & !wrote) | (*n & wrote);
     }
     differs != 0
+}
+
+/// [`merge_piece`] on AVX2 (the reference's word-run shape): 256-byte blocks
+/// are compared 32 bytes at a time as dwords (`_mm256_cmpeq_epi32` +
+/// `_mm256_movemask_ps`), which yields a 64-bit mask of the dwords that
+/// differ, eight bytes of block per vector. Differing dword runs are taken
+/// from the mask (`trailing_zeros`/`trailing_ones`; adjacent runs are one run)
+/// and merged byte by byte, so a byte the card did not change keeps the
+/// title's value — dword runs are *not* bridged across equal dwords the way
+/// the reference's gap coalescing does, because that would write bytes this
+/// contract leaves alone. The last `n % 256` bytes are the scalar tail.
+/// `held`, `title` and the return value are exactly
+/// [`merge_piece_scalar`]'s.
+///
+/// # Safety
+/// The processor must have AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn merge_piece_avx2(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
+    use std::arch::x86_64::*;
+    let n = now.len().min(held.len()).min(title.len());
+    let mut changed = false;
+    let mut i = 0;
+    while i + 256 <= n {
+        let mut differ = 0u64;
+        for k in 0..8 {
+            let at = i + 32 * k;
+            // SAFETY: inside all three slices (`i + 256 <= n`); unaligned
+            // loads, as every start above is arbitrary.
+            let same = unsafe {
+                _mm256_cmpeq_epi32(
+                    _mm256_loadu_si256(now.as_ptr().add(at).cast()),
+                    _mm256_loadu_si256(held.as_ptr().add(at).cast()),
+                )
+            };
+            differ |= u64::from(!_mm256_movemask_ps(_mm256_castsi256_ps(same)) as u8) << (8 * k);
+        }
+        while differ != 0 {
+            let first = differ.trailing_zeros() as usize;
+            let count = (differ >> first).trailing_ones() as usize;
+            let lo = i + 4 * first;
+            let hi = lo + 4 * count;
+            for at in lo..hi {
+                let byte = now[at];
+                if byte != held[at] {
+                    if title[at] != byte {
+                        changed = true;
+                    }
+                    title[at] = byte;
+                    held[at] = byte;
+                }
+            }
+            if first + count >= 64 {
+                break;
+            }
+            differ &= u64::MAX << (first + count);
+        }
+        i += 256;
+    }
+    while i < n {
+        let byte = now[i];
+        if byte != held[i] {
+            if title[i] != byte {
+                changed = true;
+            }
+            title[i] = byte;
+            held[i] = byte;
+        }
+        i += 1;
+    }
+    changed
 }
 
 /// `[from, to)` without the ranges of `skip`, in order.
@@ -1945,7 +2110,7 @@ fn push_dirty_runs(dirty: &mut Vec<(usize, usize)>, runs: impl IntoIterator<Item
 
 #[cfg(test)]
 mod relay_tests {
-    use super::{Flights, changed_runs, joined, merge_piece, outside, outside_sorted_into, push_dirty_runs};
+    use super::{Flights, changed_runs, joined, merge_piece, merge_piece_scalar, outside, outside_sorted_into, push_dirty_runs};
 
     #[test]
     fn outside_sorted_into_matches_outside() {
@@ -2181,6 +2346,154 @@ mod relay_tests {
         let mut wrong_cpu = cpu.clone();
         merge_piece(&fetched, &mut wrong_cpu, &mut wrong_title);
         assert_eq!(wrong_title[30], base[30]);
+    }
+
+    /// Bytes from a tiny LCG, so every run is the same on every machine.
+    fn noise(state: &mut u64, out: &mut [u8]) {
+        for byte in out {
+            *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *byte = (*state >> 33) as u8;
+        }
+    }
+
+    /// The AVX2 merge is forced (not the dispatcher) and must reproduce the
+    /// scalar merge byte for byte: every length to 1 KiB, the 255/256/257 and
+    /// 64 KiB boundaries, unaligned slice starts, sparse card differences
+    /// over unrelated title writes, and unequal slice lengths (zip semantics).
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn the_avx2_merge_matches_the_scalar_merge() {
+        // A runner without AVX2 cannot force the AVX2 merge; only the scalar
+        // path exists there, so this comparison would be red for want of the
+        // feature, not for a bug in the merge (repo rule: a test needing a
+        // feature returns early when it is absent).
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut state = 0x0123_4567_89ab_cdefu64;
+        let mut case = |len: usize, offset: usize| {
+            let mut held0 = vec![0u8; len];
+            noise(&mut state, &mut held0);
+            // Sparse card differences: every 64th byte, plus a few runs, so
+            // the vectors mostly find equal dwords with short runs between.
+            let mut now = held0.clone();
+            for at in (0..len).step_by(64) {
+                now[at] = now[at].wrapping_add(1);
+            }
+            for at in (0..len.saturating_sub(3)).step_by(1000) {
+                now[at + 1] ^= 0x80;
+                now[at + 2] ^= 0x40;
+            }
+            let mut title0 = vec![0u8; len];
+            noise(&mut state, &mut title0);
+            // The slice starts at an arbitrary alignment: a copy's piece need
+            // not be 32-byte (or 4-byte) aligned in memory.
+            let mut backing = |bytes: &[u8]| {
+                let mut buf = vec![0u8; offset + len + 8];
+                noise(&mut state, &mut buf);
+                buf[offset..offset + len].copy_from_slice(bytes);
+                buf
+            };
+            let now_buf = backing(&now);
+            let mut held_s = backing(&held0);
+            let mut title_s = backing(&title0);
+            let mut held_a = held_s.clone();
+            let mut title_a = title_s.clone();
+            let range = offset..offset + len;
+            let scalar = merge_piece_scalar(&now_buf[range.clone()], &mut held_s[range.clone()], &mut title_s[range.clone()]);
+            // SAFETY: AVX2 was detected above.
+            let avx2 = unsafe {
+                super::merge_piece_avx2(&now_buf[range.clone()], &mut held_a[range.clone()], &mut title_a[range.clone()])
+            };
+            assert_eq!(scalar, avx2, "return at len {len}, offset {offset}");
+            assert_eq!(held_s, held_a, "held at len {len}, offset {offset}");
+            assert_eq!(title_s, title_a, "title at len {len}, offset {offset}");
+        };
+        for len in 0..=1024 {
+            for offset in [0usize, 1, 3, 7, 31] {
+                case(len, offset);
+            }
+        }
+        for len in [255usize, 256, 257, 4095, 4096, 4097, 64 << 10, (64 << 10) + 3] {
+            for offset in [0usize, 1, 3, 7, 31] {
+                case(len, offset);
+            }
+        }
+        // zip semantics: the shortest of the three slices decides.
+        for (nlen, hlen, tlen) in [(300usize, 256, 320), (300, 290, 320), (256, 300, 290)] {
+            let held0: Vec<u8> = (0..hlen).map(|i| i as u8).collect();
+            let mut now: Vec<u8> = held0.clone();
+            for at in (0..nlen.min(hlen)).step_by(7) {
+                now[at] ^= 0xa5;
+            }
+            now.resize(nlen, 0x5a);
+            let title0: Vec<u8> = (0..tlen).map(|i| (i * 3) as u8).collect();
+            let mut held_s = held0.clone();
+            let mut title_s = title0.clone();
+            let mut held_a = held0.clone();
+            let mut title_a = title0.clone();
+            let scalar = merge_piece_scalar(&now, &mut held_s, &mut title_s);
+            // SAFETY: AVX2 was detected above.
+            let avx2 = unsafe { super::merge_piece_avx2(&now, &mut held_a, &mut title_a) };
+            assert_eq!(scalar, avx2, "return at lengths {nlen}/{hlen}/{tlen}");
+            assert_eq!(held_s, held_a, "held at lengths {nlen}/{hlen}/{tlen}");
+            assert_eq!(title_s, title_a, "title at lengths {nlen}/{hlen}/{tlen}");
+        }
+    }
+
+    /// A measurement, not a check: scalar vs AVX2 over 64 MiB of held bytes
+    /// with a 4-byte difference every 256 bytes (1/64 of the bytes).
+    /// Measured on the **dev profile** under Wine 11.23 (2026-12-06): scalar
+    /// 673.6 ms (0.10 GB/s), AVX2 98.7 ms (0.68 GB/s), 6.83x. That is a
+    /// dev-profile figure, not a shipping one; a release-profile number is
+    /// still owed before this is quoted as a win.
+    /// `cargo test -p lvinux-gpu the_avx2_merge_is_faster -- --ignored --nocapture`
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn the_avx2_merge_is_faster_than_scalar_on_sparse_differences() {
+        // As above: a benchmark of a path this processor does not have is
+        // nothing to run, not a failure.
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        const LEN: usize = 64 << 20;
+        let mut state = 0xdead_beef_cafe_f00du64;
+        let mut held = vec![0u8; LEN];
+        noise(&mut state, &mut held);
+        let mut now = held.clone();
+        for at in (0..LEN).step_by(256) {
+            for k in 0..4 {
+                now[at + k] ^= 0x5a;
+            }
+        }
+        let mut title = vec![0u8; LEN];
+        noise(&mut state, &mut title);
+        let time = |run: &dyn Fn(&[u8], &mut [u8], &mut [u8]) -> bool| {
+            let mut best = f64::MAX;
+            for _ in 0..3 {
+                let mut h = held.clone();
+                let mut t = title.clone();
+                let start = std::time::Instant::now();
+                let changed = run(&now, &mut h, &mut t);
+                best = best.min(start.elapsed().as_secs_f64());
+                assert!(changed);
+                std::hint::black_box((h, t));
+            }
+            best
+        };
+        let scalar = time(&merge_piece_scalar);
+        // SAFETY: AVX2 was detected above.
+        let avx2 = time(&|now, h, t| unsafe { super::merge_piece_avx2(now, h, t) });
+        let gb = LEN as f64 / 1e9;
+        println!(
+            "merge_piece over 64 MiB, 4 changed bytes per 256: scalar {:.1} ms ({:.2} GB/s), avx2 {:.1} ms ({:.2} GB/s), {:.2}x",
+            scalar * 1e3,
+            gb / scalar,
+            avx2 * 1e3,
+            gb / avx2,
+            scalar / avx2
+        );
     }
 }
 
@@ -3463,6 +3776,7 @@ static BACK_CLASS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 /// where the card does the search (`LVINUX_CARD_BUFFERS_MIN_MB`); a
 /// window outside buffers cannot as the code stands.
 pub(crate) fn back_line(frames: f64) {
+    gpu_only::log(frames);
     let c: Vec<f64> = BACK_CLASS.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     if c.iter().all(|&v| v == 0.0) {
         return;
@@ -5186,6 +5500,8 @@ impl Drop for Shadow {
             crate::residency::direct_freed(self.window, self.len);
             return;
         }
+        // A promoted copy going must never leave title memory no-access.
+        gpu_only::disarm_all(self);
         crate::residency::fallback_freed(self.fallback.0, self.fallback.1);
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
@@ -5204,6 +5520,13 @@ impl Drop for Shadow {
                 ARENA_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
             } else if card.arena == Arena::Spilled {
                 ARENA_SPILLED_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+            } else if window && self.sparse.is_some() {
+                // Made tile by tile: the reserved buffer took no memory; the
+                // windows' budget counted the tiles it holds, which go back
+                // with it (`crate::shadow::sparse`). They add up to what was
+                // counted while it lived.
+                let held = self.sparse.as_ref().map_or(0, sparse::Tiles::given_bytes);
+                WINDOW_CARD_BYTES.fetch_sub(held, Ordering::Relaxed);
             } else if window && self.fallback.0 == 0 {
                 // Only a device-local side is charged to the windows' budget: a window whose
                 // second side is system memory is in the placement ledger instead.
@@ -6032,6 +6355,7 @@ impl Shadow {
 
     fn new(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {
         let pages = (start + len).div_ceil(PAGE as u64) - start / PAGE as u64;
+        let gpu_only_total = if len == 0 { 0 } else { pieces_of(start as usize, 0, len as usize).end };
         LIVE[0].fetch_add(1, Ordering::Relaxed);
         LIVE[1].fetch_add(len, Ordering::Relaxed);
         Shadow {
@@ -6068,6 +6392,7 @@ impl Shadow {
             },
             revision: AtomicU64::new(next_revision()),
             card: None,
+            sparse: None,
             window: false,
             changes_only: Default::default(),
             wc: AtomicU8::new(0),
@@ -6077,6 +6402,9 @@ impl Shadow {
             fallback: (0, crate::residency::Fallback::ViewCopy),
             before_me: Mutex::default(),
             taken_over: Default::default(),
+            gpu_only_state: AtomicU8::new(gpu_only::OBSERVING),
+            gpu_only_promoted_pieces: AtomicUsize::new(0),
+            gpu_only_total,
         }
     }
 
@@ -6310,6 +6638,15 @@ impl Shadow {
     pub(crate) fn writing(&self, address: usize, len: usize) {
         if self.place.is_some() {
             return;
+        }
+        // A window made tile by tile (`crate::shadow::sparse`): the tiles
+        // its shaders may write must have memory before this submission
+        // runs, and keep it (a store into a tile without memory is dropped).
+        if let Some(tiles) = &self.sparse
+            && let Some(me) = self.card.as_ref().and_then(|c| c.me.get()).and_then(std::sync::Weak::upgrade)
+        {
+            let (from, to) = self.inside(address, len);
+            tiles.want(&me, from, to);
         }
         let range = (address, address + len);
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -7881,6 +8218,11 @@ impl Shadow {
         self.card.is_some()
     }
 
+    /// The tiles of a window made tile by tile ([`sparse`]), if it is.
+    pub(crate) fn sparse(&self) -> Option<&sparse::Tiles> {
+        self.sparse.as_ref()
+    }
+
     /// Shaders store in it what is not declared: from here on only the dwords
     /// the title changes go up ([`by_address`]).
     pub(crate) fn keep_stores(&self) {
@@ -8033,10 +8375,42 @@ impl Shadow {
     }
 
     /// The declared range `[address, end)` as the compare on the card
-    /// takes it; `None` if none of it lies in the copy.
+    /// takes it; `None` if none of it lies in the copy, or the whole copy is
+    /// promoted and no compare of it runs (`gpu_only`). Promoted pieces at
+    /// the span's ends are trimmed off; a promoted run inside a longer span
+    /// is still compared (its pieces are dropped at the gather,
+    /// [`Shadow::card_piece`]).
     pub(crate) fn card_span(&self, address: usize, end: usize) -> Option<CardSpan> {
-        let (from, to) = self.inside(address, end.saturating_sub(address));
-        (from < to).then(|| card_span_of(self.start as usize, from, to))
+        if gpu_only::skip(self) {
+            return None;
+        }
+        let (mut from, mut to) = self.inside(address, end.saturating_sub(address));
+        if from >= to {
+            return None;
+        }
+        if gpu_only::any_piece(self) {
+            let range = self.pieces(from, to);
+            let (mut first, mut last) = (range.start, range.end);
+            while first < last && gpu_only::piece_is_gpu_only(self, first) {
+                first += 1;
+            }
+            while last > first && gpu_only::piece_is_gpu_only(self, last - 1) {
+                last -= 1;
+            }
+            if first >= last {
+                return None;
+            }
+            if first > range.start {
+                from = from.max(self.piece(first).0);
+            }
+            if last < range.end {
+                to = to.min(self.piece(last - 1).1);
+            }
+            if from >= to {
+                return None;
+            }
+        }
+        Some(card_span_of(self.start as usize, from, to))
     }
 
     /// The pieces that hold offsets `[from, to)` of the copy (cut to it),
@@ -8051,8 +8425,15 @@ impl Shadow {
         card_piece_runs_of(self.start as usize, self.len as usize, ranges)
     }
 
-    /// The offsets of piece `i` of `span` that lie in the span.
+    /// The offsets of piece `i` of `span` that lie in the span. A promoted
+    /// piece (`gpu_only`) is addressed but empty — `(lo, lo)` — so every
+    /// gather loop's `lo < hi` drops it before a fetch; callers that use the
+    /// first offset (the picked and lazy paths) still get the right address.
     pub(crate) fn card_piece(&self, span: &CardSpan, i: u32) -> (usize, usize) {
+        if gpu_only::piece_is_gpu_only(self, (span.first + i) as usize) {
+            let (lo, _) = card_piece_of(self.start as usize, self.len as usize, span, i);
+            return (lo, lo);
+        }
         card_piece_of(self.start as usize, self.len as usize, span, i)
     }
 
@@ -8129,6 +8510,11 @@ impl Shadow {
     /// sends it up before the next submission. `title` is scratch memory.
     /// Returns the bytes written to title memory.
     pub(crate) fn card_merge(&self, at: usize, gpu: &[u8], title: &mut Vec<u8>) -> usize {
+        if gpu_only::skip(self) || gpu_only::range_all(self, at, at + gpu.len()) {
+            // A promoted piece: no host read, no merge (`gpu_only`).
+            gpu_only::note_skip(gpu.len() as u64);
+            return 0;
+        }
         let start = self.start as usize;
         if self.card.is_none() || at + gpu.len() > self.len as usize {
             return 0;
@@ -8137,6 +8523,9 @@ impl Shadow {
         // thread writes it.
         let old = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), gpu.len()) };
         let Some(first) = first_difference(gpu, old) else {
+            // Fetched, nothing to put in: it still came back from the card
+            // (`gpu_only` counts writebacks before the merge).
+            gpu_only::note_fetched(self, &[(at, at + gpu.len())]);
             return 0;
         };
         #[cfg(feature = "diagnostics")]
@@ -8176,6 +8565,7 @@ impl Shadow {
         self.bump_revision();
         // The card's side and its "before" take the result.
         self.card_changed(at, at + n);
+        gpu_only::note_fetched(self, &[(at, at + n)]);
         written
     }
 
@@ -8198,6 +8588,11 @@ impl Shadow {
     /// `title` is scratch memory. Returns the bytes written to title
     /// memory.
     pub(crate) fn card_merge_relay(&self, at: usize, gpu: &[u8], fetched_after: u64, title: &mut Vec<u8>) -> usize {
+        if gpu_only::skip(self) || gpu_only::range_all(self, at, at + gpu.len()) {
+            // A promoted piece: no host read, no merge (`gpu_only`).
+            gpu_only::note_skip(gpu.len() as u64);
+            return 0;
+        }
         let start = self.start as usize;
         let Some(card) = &self.card else {
             return 0;
@@ -8212,6 +8607,10 @@ impl Shadow {
         // holds the lock held here.
         let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), gpu.len()) };
         let Some(first) = first_difference(gpu, held) else {
+            // Fetched, nothing to put in. The CPU side's lock is let go
+            // before the GPU-only bookkeeping takes it (`gpu_only`).
+            drop(_side);
+            gpu_only::note_fetched(self, &[(at, at + gpu.len())]);
             return 0;
         };
         #[cfg(feature = "diagnostics")]
@@ -8241,13 +8640,17 @@ impl Shadow {
         // mapped whether or not the title's own bytes move (`merge_piece` puts the
         // card's byte back into it either way): the copy changed.
         self.bump_revision();
-        if !mapped || !changed {
-            return 0;
-        }
-        let put = put_changed(start + at, &was, title);
-        if put > 0 {
-            self.check_gpu_ro_merge(start + at, n, "card_merge_relay");
-        }
+        let put = if !mapped || !changed {
+            0
+        } else {
+            let put = put_changed(start + at, &was, title);
+            if put > 0 {
+                self.check_gpu_ro_merge(start + at, n, "card_merge_relay");
+            }
+            put
+        };
+        drop(_side);
+        gpu_only::note_fetched(self, &[(at, at + n)]);
         put
     }
 }
@@ -8272,6 +8675,8 @@ impl Shadow {
                 me: std::sync::OnceLock::new(),
                 size: len.next_multiple_of(PIECE as u64),
                 arena: Arena::No,
+                gpu_only: Mutex::new(gpu_only::Tracker::default()),
+                gpu_only_bitmap: gpu_only::bitmap_for(start, len),
             });
         }
         let shadow = Arc::new(shadow);
@@ -8333,6 +8738,11 @@ impl Shadow {
         if pieces.is_empty() {
             return 0;
         }
+        if gpu_only::skip(self) {
+            // The whole copy is promoted: nothing is fetched back (`gpu_only`).
+            gpu_only::note_skip(pieces.iter().map(|piece| piece.1.saturating_sub(piece.0) as u64).sum());
+            return 0;
+        }
         let (from, to) = pieces.iter().fold((usize::MAX, 0), |(a, b), p| (a.min(p.0), b.max(p.1)));
         let waiting = std::time::Instant::now();
         let _merging = self.merge_read_pages(
@@ -8349,11 +8759,19 @@ impl Shadow {
         };
         let skip = if skip.is_empty() { skip } else { joined(skip) };
         let mut parts: Vec<(usize, usize)> = Vec::new();
+        let mut fetched: Vec<(usize, usize)> = Vec::new();
         let mut put = 0;
         for &(lo, hi, now) in pieces {
             if lo >= hi || hi > self.len as usize {
                 continue;
             }
+            if gpu_only::piece_is_gpu_only(self, self.card_piece_of(lo) as usize) {
+                // A promoted piece is never read back, even if a stale fetch
+                // plan still names it (`gpu_only`).
+                gpu_only::note_skip((hi - lo) as u64);
+                continue;
+            }
+            fetched.push((lo, hi));
             let slice: &[(usize, usize)] = if skip.is_empty() {
                 &[(0, hi - lo)]
             } else {
@@ -8374,6 +8792,11 @@ impl Shadow {
             }
             put += merged;
         }
+        // Promotion is booked after this batch's landings, with the stripes let
+        // go: the tripwire armed for a run must never cover the merge that
+        // promoted it (`gpu_only`).
+        drop(_merging);
+        gpu_only::note_fetched(self, &fetched);
         // Card bytes were landed in the CPU side above (even where title memory is not
         // mapped to tell how much reached it): the copy moved.
         self.bump_revision();
@@ -8511,6 +8934,8 @@ mod land_tests {
                 me: std::sync::OnceLock::new(),
             size: len as u64,
             arena: super::Arena::No,
+            gpu_only: Mutex::new(super::gpu_only::Tracker::default()),
+            gpu_only_bitmap: super::gpu_only::bitmap_for(title as u64, len as u64),
         });
         Some(shadow)
     }
@@ -9250,6 +9675,8 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
                 me: std::sync::OnceLock::new(),
                 size,
                 arena: Arena::No,
+                gpu_only: Mutex::new(gpu_only::Tracker::default()),
+                gpu_only_bitmap: gpu_only::bitmap_for(key.0, len),
             }
         });
         if card.is_none() { crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0)); }
@@ -9665,6 +10092,8 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         me: std::sync::OnceLock::new(),
         size: len,
         arena,
+        gpu_only: Mutex::new(gpu_only::Tracker::default()),
+        gpu_only_bitmap: gpu_only::bitmap_for(start, len),
     });
     let shadow = Arc::new(shadow);
     carded(&shadow);
@@ -9774,6 +10203,19 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
         remember_placed(&shadow);
         return Some(shadow);
     }
+    // Tile by tile (`crate::shadow::sparse`, `LVINUX_WINDOWS_SPARSE=1`): a
+    // reserved buffer costs none of the card's memory, and a 64 KiB tile is
+    // given memory only when a send first brings it bytes that are not
+    // zero. Not for a window `card_late` holds back, and not after a place
+    // (above): tile mappings and an address-opened heap must not meet.
+    if !card_late_blocked
+        && cards()
+        && host().is_some_and(|host| host.card_ready())
+        && crate::shadow::sparse::on()
+        && let Some(shadow) = made_tiled_window(start, len)
+    {
+        return Some(shadow);
+    }
     let card_side: fn(u64) -> Option<ID3D12Resource> =
         |len| if card_late() > 0 && !windows_own() { None } else { window_card_for(len) };
     let (buffer, data, cpu) = buffer_sides(len, card_side, &WINDOW_CARD_BYTES)?;
@@ -9792,6 +10234,8 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
             me: std::sync::OnceLock::new(),
             size: len,
             arena: Arena::No,
+            gpu_only: Mutex::new(gpu_only::Tracker::default()),
+            gpu_only_bitmap: gpu_only::bitmap_for(start, len),
         }
     });
     if card.is_none() { crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}")); }
@@ -9815,6 +10259,40 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     if shadow.card.is_some() {
         carded(&shadow);
     }
+    Some(shadow)
+}
+
+/// A window made tile by tile ([`sparse`]): the CPU's side as in
+/// [`made_window`], the card's a reserved buffer of the same size without
+/// memory. `None` if the CPU's side or the reserved buffer cannot be made;
+/// the caller then makes the window as before.
+fn made_tiled_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
+    let (staging, data) = CardCpu::allocate(len)?;
+    let buffer = sparse::card_for(len)?;
+    crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} on the card, tile by tile"));
+    if let Some(cpu) = staging.shared() {
+        crate::host::name(cpu, || format!("title memory {start:#x}+{len:#x}"));
+    }
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+    shadow.window = true;
+    shadow.sparse = Some(sparse::Tiles::new(len));
+    shadow.card = Some(Card {
+        staging,
+        before: std::sync::OnceLock::new(),
+        before_lock: Mutex::new(()),
+        dirty: Mutex::default(),
+        sent: Mutex::default(),
+        touched: Default::default(),
+        me: std::sync::OnceLock::new(),
+        size: len,
+        arena: Arena::No,
+        gpu_only: Mutex::new(gpu_only::Tracker::default()),
+        gpu_only_bitmap: gpu_only::bitmap_for(start, len),
+    });
+    let shadow = Arc::new(shadow);
+    carded(&shadow);
     Some(shadow)
 }
 

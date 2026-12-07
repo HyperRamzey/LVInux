@@ -508,6 +508,19 @@ enum Command {
         /// Warm every known pipeline, even when a used-pipeline list exists.
         #[arg(long)]
         all: bool,
+        /// Max precompile: also translate the shader containers the record
+        /// holds (every container an earlier session created a pipeline
+        /// from, including ones inside the title's packed archives that the
+        /// folder walk cannot see), and warm every known pipeline.
+        /// `LVINUX_PRELOAD_MAX=1` asks for the same; in `play`, save it with
+        /// `--set LVINUX_PRELOAD_MAX=1`, whose preload then inherits it.
+        /// A session records with `LVINUX_PIPELINE_BOOK=1` (`play` sets it)
+        /// or `LVINUX_RECORD=1`;
+        /// hardware ray tracing (`LVINUX_HW_RT=1`) is compute and graphics
+        /// pipelines here, recorded and warmed like the rest, but the
+        /// preload must run with the switch the session used.
+        #[arg(long, conflicts_with = "used")]
+        max: bool,
     },
     /// Delete the shaders and pipelines made so far from the cache (the F1
     /// menu's "CLEAR SHADER CACHE" has the launcher do this before the title
@@ -742,7 +755,7 @@ fn main() -> Result<()> {
             warm::run(jobs, limit, again, used, these)
         }
         #[cfg(windows)]
-        Command::Preload { paths, jobs, used, all } => {
+        Command::Preload { paths, jobs, used, all, max } => {
             // The launcher and the F1 menu's restart pass it as a switch. Zero is
             // refused, as `translate`/`shaders` refuse it, rather than silently
             // falling back to the default count.
@@ -758,13 +771,25 @@ fn main() -> Result<()> {
                 println!("Preloading on {n} threads at a time (LVINUX_PRELOAD_JOBS / --jobs).");
             }
             crate::host_from_env();
+            // `--max` (or the saved switch) is the record→precompile round
+            // trip: the folder walk above never sees a container packed inside
+            // an archive, and the record holds every container a session
+            // created a pipeline from.
+            let max = max || std::env::var_os("LVINUX_PRELOAD_MAX").is_some_and(|v| v == "1");
             play::explain_preload();
             translate::precompile(paths, jobs)?;
+            if max {
+                let cfg = lvinux_core::Config::load()?;
+                let shaders = cfg.cache_subdir("shaders")?;
+                translate::precompile_recorded(&shaders.with_file_name("pipelines"), &shaders, jobs)?;
+            }
             let recorded = warm::used_pipelines_recorded()?;
-            let used = preload_used(used, all, recorded);
+            let used = !max && preload_used(used, all, recorded);
             println!(
                 "Pipeline warm-up: {}",
-                if used {
+                if max {
+                    "every known pipeline (--max: the record's containers and the hardware ray tracing pipelines included)"
+                } else if used {
                     "only pipelines used by earlier runs (--all warms every known pipeline)"
                 } else if recorded {
                     "every known pipeline (--all)"
@@ -933,17 +958,45 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
 }
 
 /// The host the translator is told it runs on: `LVINUX_HOST_WAVE` lanes a wave
-/// (64 unless given) and `LVINUX_HOST_RDNA` (AMD's, as the title's console is,
-/// unless `0`). Read here alone, so `translate`, `shaders` and
-/// `replay --retranslate` cannot translate the same dump for different hosts;
-/// the old `LVINUX_HOST_MAX_WAVE` spelling is gone.
+/// (64 unless given), `LVINUX_HOST_NVIDIA=1` an NVIDIA card's (for
+/// `LVINUX_HOST_FLOAT`'s forms), and `LVINUX_HOST_RDNA` whether it is AMD's
+/// (the title's console is, unless `0`). With `LVINUX_HOST_NVIDIA=1` and no
+/// `LVINUX_HOST_RDNA` the card is not taken for an RDNA one, as the runtime's
+/// `create()` does on an NVIDIA vendor: `float_forms()` gives RDNA precedence,
+/// so the old default would translate with the RDNA bits instead of the
+/// NVIDIA forms and key as RDNA. Read here alone, so `translate`, `shaders`
+/// and `replay --retranslate` cannot translate the same dump for different
+/// hosts; the old `LVINUX_HOST_MAX_WAVE` spelling is gone.
 pub(crate) fn host_from_env() {
     let wave = std::env::var("LVINUX_HOST_WAVE")
         .ok()
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(64);
     lvinux_shader::emit::set_host_max_wave(wave);
-    lvinux_shader::emit::set_host_rdna(std::env::var_os("LVINUX_HOST_RDNA").is_none_or(|v| v != "0"));
+    let nvidia = std::env::var_os("LVINUX_HOST_NVIDIA");
+    let rdna = std::env::var_os("LVINUX_HOST_RDNA");
+    let (nvidia, rdna) = host_choice(nvidia.as_deref(), rdna.as_deref());
+    lvinux_shader::emit::set_host_nvidia(nvidia);
+    lvinux_shader::emit::set_host_rdna(rdna);
+}
+
+/// [`host_from_env`]'s choice of `(nvidia, rdna)` card from
+/// `LVINUX_HOST_NVIDIA` and `LVINUX_HOST_RDNA`: `LVINUX_HOST_NVIDIA=1`
+/// (trimmed) is an NVIDIA card's, any other value or none is not;
+/// `LVINUX_HOST_RDNA` given is AMD's unless exactly `0`, and unset is AMD's
+/// unless an NVIDIA card was asked for (the runtime's `create()` clears it on
+/// an NVIDIA vendor, and `float_forms()` gives RDNA precedence). Pure, for
+/// testing.
+fn host_choice(
+    nvidia: Option<&std::ffi::OsStr>,
+    rdna: Option<&std::ffi::OsStr>,
+) -> (bool, bool) {
+    let nvidia = nvidia.and_then(std::ffi::OsStr::to_str).map(str::trim) == Some("1");
+    let rdna = match rdna {
+        Some(value) => value != std::ffi::OsStr::new("0"),
+        None => !nvidia,
+    };
+    (nvidia, rdna)
 }
 
 #[cfg(test)]
@@ -969,6 +1022,26 @@ mod tests {
             }
             _ => unreachable!("expected a shader command"),
         }
+    }
+
+    /// `LVINUX_HOST_NVIDIA=1` makes the offline host an NVIDIA card's, and
+    /// without an explicit `LVINUX_HOST_RDNA` clears the RDNA default, as the
+    /// runtime's `create()` does on an NVIDIA vendor; a given RDNA value wins.
+    #[test]
+    fn the_offline_host_is_the_one_the_runtime_tells_the_translator() {
+        use std::ffi::OsStr;
+        let choice = |nvidia: Option<&str>, rdna: Option<&str>| {
+            super::host_choice(nvidia.map(OsStr::new), rdna.map(OsStr::new))
+        };
+        assert_eq!(choice(None, None), (false, true), "AMD as before");
+        assert_eq!(choice(Some("0"), None), (false, true), "not NVIDIA: AMD as before");
+        assert_eq!(choice(Some("0"), Some("0")), (false, false), "explicit not-RDNA");
+        assert_eq!(choice(None, Some("0")), (false, false), "explicit not-RDNA");
+        assert_eq!(choice(Some("1"), None), (true, false), "NVIDIA clears RDNA's default");
+        assert_eq!(choice(Some(" 1 "), None), (true, false), "trimmed");
+        assert_eq!(choice(Some("1"), Some("0")), (true, false), "an explicit 0 stays off");
+        assert_eq!(choice(Some("1"), Some("1")), (true, true), "an explicit RDNA value wins");
+        assert_eq!(choice(Some("1"), Some("2")), (true, true), "anything but 0 is AMD's");
     }
 
     #[test]
@@ -1146,6 +1219,19 @@ mod tests {
         use clap::Parser;
 
         assert!(super::Cli::try_parse_from(["lvinux", "preload", "--used", "--all"]).is_err());
+    }
+
+    /// `--max` (the record→precompile round trip) warms every known pipeline
+    /// and so cannot be asked for together with `--used`, which warms only the
+    /// pipelines earlier runs drew with.
+    #[cfg(windows)]
+    #[test]
+    fn preload_max_warms_everything_and_excludes_used() {
+        use clap::Parser;
+
+        assert!(super::Cli::try_parse_from(["lvinux", "preload", "--max"]).is_ok());
+        assert!(super::Cli::try_parse_from(["lvinux", "preload", "--max", "--all"]).is_ok());
+        assert!(super::Cli::try_parse_from(["lvinux", "preload", "--max", "--used"]).is_err());
     }
 
     /// The extension is named once, in any case vkd3d-proton may write it;
