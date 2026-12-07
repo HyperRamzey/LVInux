@@ -795,6 +795,87 @@ fn priority_rules(
     }
 }
 
+/// `LVINUX_RECORD_PRIORITY`: whether the title's recording threads are
+/// raised above the priorities it asks for them, and to what.
+///
+/// The title places its recording threads on console processors 8-12
+/// (`SetThreadGroupAffinity` mask `0x1f00`; the run logs of 2026-12-06 also
+/// show `0x3f00`, which this port deliberately leaves alone). larp-amd PR
+/// #248 found such threads ready without a processor about a quarter of the
+/// time and measured +10 % fps on an 8C/16T PC; this port is the same idea.
+/// It is off unless asked for: on this host the mask lands on the SMT
+/// siblings of the processors the title's busiest workers are pinned to
+/// (`LVINUX_TITLE_AFFINITY`), so the arm is an experiment, not a default.
+/// Read once; `LVINUX_AB` does not move it (the raise has no safe un-raise).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecordPriority {
+    /// Not raised (`0`, `off`, unset, or an unknown value).
+    Off,
+    /// `above` or `1`: above normal (`1`).
+    Above,
+    /// `highest`: highest (`2`).
+    Highest,
+}
+
+impl RecordPriority {
+    /// From `LVINUX_RECORD_PRIORITY`'s value: `above`/`1` or `highest`, and
+    /// off for `0`, `off`, unset and any other value. (Bodgy treats an
+    /// unknown value as `above`; we deliberately do not.)
+    fn from_switch(asked: Option<&str>) -> Self {
+        match asked.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("above" | "1") => Self::Above,
+            Some("highest") => Self::Highest,
+            _ => Self::Off,
+        }
+    }
+
+    /// The Windows thread priority to hold a recording thread at.
+    fn level(self) -> Option<i32> {
+        match self {
+            Self::Off => None,
+            Self::Above => Some(1),
+            Self::Highest => Some(2),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Above => "above normal",
+            Self::Highest => "highest",
+        }
+    }
+}
+
+/// [`RecordPriority`] from `LVINUX_RECORD_PRIORITY`, read once. Unset is
+/// silent (the run is unchanged); an explicit value logs the resolved mode
+/// once, and an unknown one warns (it is off, not `above`).
+fn record_priority() -> RecordPriority {
+    static MODE: std::sync::OnceLock<RecordPriority> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let Some(value) = std::env::var("LVINUX_RECORD_PRIORITY").ok() else {
+            return RecordPriority::Off;
+        };
+        let mode = RecordPriority::from_switch(Some(&value));
+        if !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "above" | "1" | "highest"
+        ) {
+            tracing::warn!(
+                value = %value,
+                "LVINUX_RECORD_PRIORITY: unknown value; recording threads are not raised \
+                 (use above, 1, highest, 0 or off)"
+            );
+        }
+        tracing::info!(
+            mode = mode.name(),
+            masks = "0x1f00",
+            "recording threads' priority (LVINUX_RECORD_PRIORITY)"
+        );
+        mode
+    })
+}
+
 /// `LVINUX_STARTUP_PRIORITIES`, in seconds.
 fn startup_window() -> Option<std::time::Duration> {
     static WINDOW: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
@@ -849,6 +930,116 @@ fn run_time() -> std::time::Duration {
     std::time::Duration::from_nanos(ticks(now).saturating_sub(ticks(created)) * 100)
 }
 
+/// The console processors the title's recording threads share, bits 8-12
+/// (`0b1_1111 << 8`). A thread placed on any other mask is not a recording
+/// thread: Bodgy's rule is the exact mask (`placement.rs:300-307`), and the
+/// title's `0x3f00` pool (bits 8-13) is a different experiment for now.
+const RECORDING_MASK: usize = 0x1f00;
+
+/// Whether a title thread placed on `mask` is a recording thread.
+fn is_recording_mask(mask: usize) -> bool {
+    mask == RECORDING_MASK
+}
+
+/// The priority to pass on for a thread raised to `level`: never below it.
+fn at_least(asked: i32, level: i32) -> i32 {
+    asked.max(level)
+}
+
+/// The recording threads raised so far: their Windows thread ids, each with
+/// the level it is held at. A thread is raised once and never lowered; its
+/// own later `SetThreadPriority` asks cannot take it below the level.
+///
+/// (A bare id can be reused after the thread ends; with the title's
+/// long-lived threads that has not been seen. `GetThreadTimes` beside the id
+/// would close it if it ever is.)
+static RECORDING_THREADS: std::sync::Mutex<Vec<(u32, i32)>> = std::sync::Mutex::new(Vec::new());
+
+/// `thread`'s Windows id: the pseudo handle the title passes for the current
+/// thread answers [`GetCurrentThreadId`] rather than [`GetThreadId`].
+fn thread_id(thread: *mut c_void) -> u32 {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, GetCurrentThreadId, GetThreadId,
+    };
+    // SAFETY: plain calls; the pseudo handle names this thread.
+    unsafe {
+        if thread == GetCurrentThread() {
+            GetCurrentThreadId()
+        } else {
+            GetThreadId(thread)
+        }
+    }
+}
+
+/// Raises `thread` to `level` and remembers it, if it is not remembered
+/// already. Only a raise, never a lower: a thread already at or above
+/// `level` keeps what it has.
+fn raise_recording_thread(thread: *mut c_void, level: i32) {
+    use windows_sys::Win32::System::Threading::{GetThreadPriority, SetThreadPriority as host_set};
+    let id = thread_id(thread);
+    if id == 0 {
+        return;
+    }
+    let mut known = RECORDING_THREADS.lock().unwrap_or_else(|e| e.into_inner());
+    if known.iter().any(|&(known_id, _)| known_id == id) {
+        return;
+    }
+    known.push((id, level));
+    drop(known);
+    // SAFETY: plain calls on the title's thread handle.
+    let now = unsafe { GetThreadPriority(thread) };
+    // (0x7fffffff: the host would not say; the level is set as it is.)
+    let wanted = if now == i32::MAX { level } else { at_least(now, level) };
+    // SAFETY: as above.
+    let raised = wanted == now || unsafe { host_set(thread, wanted) } != 0;
+    if raised {
+        static RAISED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let threads = RAISED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        tracing::info!(
+            threads,
+            priority = level,
+            masks = "0x1f00",
+            "recording threads raised (LVINUX_RECORD_PRIORITY)"
+        );
+    }
+}
+
+/// Notes a title placement: a thread placed on [`RECORDING_MASK`] is raised
+/// to the switch's level, before the host placement call. Runs even where
+/// the host has too few processors for the mask.
+fn note_recording_placement(thread: *mut c_void, mask: usize) {
+    let Some(level) = record_priority().level() else {
+        return;
+    };
+    if is_recording_mask(mask) {
+        raise_recording_thread(thread, level);
+    }
+}
+
+/// The level a recording thread is held at, if `thread` is one: what
+/// [`SetThreadPriority`] and the startup give-back enforce.
+fn held_level(thread: *mut c_void) -> Option<i32> {
+    let id = thread_id(thread);
+    if id == 0 {
+        return None;
+    }
+    RECORDING_THREADS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|&&(known_id, _)| known_id == id)
+        .map(|&(_, level)| level)
+}
+
+/// The priority to give back to a thread the startup switch raised: what it
+/// asked for, but never below a recording floor.
+fn restored_priority(asked: i32, level: Option<i32>) -> i32 {
+    match level {
+        Some(level) => at_least(asked, level),
+        None => asked,
+    }
+}
+
 /// Title threads raised only by `LVINUX_STARTUP_PRIORITIES`, each with the
 /// priority it asked for; `None` once they were given it back.
 static STARTUP_RAISED: std::sync::Mutex<Option<Vec<(usize, i32)>>> =
@@ -866,6 +1057,7 @@ fn give_back_startup_raises() {
     };
     let threads = raised.len();
     for (thread, asked) in raised {
+        let asked = restored_priority(asked, held_level(thread as _));
         // SAFETY: our own duplicate of the thread's handle, closed once.
         unsafe {
             windows_sys::Win32::System::Threading::SetThreadPriority(thread as _, asked);
@@ -915,7 +1107,11 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
             raised.push((kept as usize, priority));
         }
     }
-    let given = title_priority(priority, raise, cap);
+    let mut given = title_priority(priority, raise, cap);
+    // A raised recording thread keeps its level, whatever the title asks now.
+    if let Some(level) = held_level(thread) {
+        given = at_least(given, level);
+    }
     let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
     if !asked.contains(&priority) {
         asked.push(priority);
@@ -1182,8 +1378,20 @@ pub extern "system" fn SetThreadGroupAffinity(
     use windows_sys::Win32::System::Threading::{
         GetThreadGroupAffinity, SetThreadGroupAffinity as host_set,
     };
+    if affinity.is_null() {
+        // SAFETY: the title's arguments, as given.
+        return unsafe { host_set(thread, affinity, previous) };
+    }
+    // SAFETY: checked non-null; the title passes a valid affinity to read.
+    let mut asked = unsafe { *affinity };
+    // The recording-thread raise is decided on the title's own mask, before
+    // any mode changes it (or drops the placement): `keep` and `free` must
+    // detect it as `fast` does.
+    if asked.Group == 0 {
+        note_recording_placement(thread, asked.Mask);
+    }
     let mode = title_affinity();
-    if affinity.is_null() || mode == TitleAffinity::Keep {
+    if mode == TitleAffinity::Keep {
         // SAFETY: the title's arguments, as given.
         return unsafe { host_set(thread, affinity, previous) };
     }
@@ -1196,8 +1404,6 @@ pub extern "system" fn SetThreadGroupAffinity(
         }
         return 1;
     }
-    // SAFETY: the title passes a valid affinity to read.
-    let mut asked = unsafe { *affinity };
     if asked.Group == 0
         && let Some((order, fast)) = fast_first()
     {
@@ -1726,6 +1932,152 @@ mod tests {
         assert_eq!(given(true, window, 300), [-15, -2, 0, 0, 0]);
         assert_eq!(given(false, window, 10), [-1, -1, 0, 0, 0]);
         assert_eq!(given(false, window, 300), [-1, -1, 0, 0, 0]);
+    }
+
+    /// `LVINUX_RECORD_PRIORITY`: off unless asked for, `above`/`1` and
+    /// `highest` when it is, and an unknown value is off (not Bodgy's
+    /// `above`).
+    #[test]
+    fn recording_priority_is_off_unless_asked() {
+        assert_eq!(RecordPriority::from_switch(None), RecordPriority::Off);
+        for value in ["0", "off", " off ", "OFF", "yes", "true", ""] {
+            assert_eq!(
+                RecordPriority::from_switch(Some(value)),
+                RecordPriority::Off,
+                "{value:?}"
+            );
+        }
+        assert_eq!(
+            RecordPriority::from_switch(Some("above")),
+            RecordPriority::Above
+        );
+        assert_eq!(RecordPriority::from_switch(Some("1")), RecordPriority::Above);
+        assert_eq!(
+            RecordPriority::from_switch(Some("HIGHEST")),
+            RecordPriority::Highest
+        );
+        assert_eq!(
+            RecordPriority::from_switch(Some(" highest ")),
+            RecordPriority::Highest
+        );
+        assert_eq!(RecordPriority::Above.level(), Some(1));
+        assert_eq!(RecordPriority::Highest.level(), Some(2));
+        assert_eq!(RecordPriority::Off.level(), None);
+    }
+
+    /// The recording mask is the console's five recording processors (8-12)
+    /// exactly; the title's `0x3f00` pool (8-13) and everything else are not
+    /// recording threads.
+    #[test]
+    fn only_console_processors_eight_to_twelve_mark_a_recording_thread() {
+        assert_eq!(RECORDING_MASK, 0x1f00);
+        assert!(is_recording_mask(0x1f00));
+        for mask in [
+            0x3f00,
+            0x1f01,
+            0x0f00,
+            0,
+            0x2000,
+            0x3fff,
+            0xffff,
+            0x1e00,
+            0x1f00 | 1 << 20,
+        ] {
+            assert!(!is_recording_mask(mask), "{mask:#x}");
+        }
+    }
+
+    /// A recording thread is raised to the level, and the title's own later
+    /// asks (down to idle) cannot take it below that level; a higher ask is
+    /// passed on as asked, and the floor holds under it.
+    #[test]
+    fn a_raised_recording_thread_cannot_be_lowered() {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+        let held_at = |level: i32| {
+            std::thread::spawn(move || {
+                // SAFETY: plain calls on this thread.
+                let thread = unsafe { GetCurrentThread() };
+                raise_recording_thread(thread, level);
+                // SAFETY: as above.
+                assert_eq!(unsafe { GetThreadPriority(thread) }, level);
+                assert_eq!(SetThreadPriority(thread, -15), 1);
+                assert_eq!(unsafe { GetThreadPriority(thread) }, level);
+                // A higher ask is passed on, and the floor holds under it.
+                assert_eq!(SetThreadPriority(thread, 15), 1);
+                assert_eq!(unsafe { GetThreadPriority(thread) }, 15);
+                assert_eq!(SetThreadPriority(thread, -15), 1);
+                assert_eq!(unsafe { GetThreadPriority(thread) }, level);
+            })
+            .join()
+            .unwrap();
+        };
+        // The first arm is `above`, the second `highest`.
+        held_at(1);
+        held_at(2);
+    }
+
+    /// A thread placed on the title's `0x3f00` pool is not a recording
+    /// thread: its asks are mapped as every other title thread's.
+    #[test]
+    fn a_non_recording_placement_is_not_raised() {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+        std::thread::spawn(|| {
+            // SAFETY: plain calls on this thread.
+            let thread = unsafe { GetCurrentThread() };
+            note_recording_placement(thread, 0x3f00);
+            assert_eq!(held_level(thread), None);
+            assert_eq!(SetThreadPriority(thread, -15), 1);
+            assert_eq!(unsafe { GetThreadPriority(thread) }, -1);
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// The startup give-back gives back what the title asked for, but never
+    /// below a recording floor.
+    #[test]
+    fn startup_give_back_keeps_a_recording_floor() {
+        assert_eq!(restored_priority(-15, Some(1)), 1);
+        assert_eq!(restored_priority(-15, Some(2)), 2);
+        assert_eq!(restored_priority(-15, None), -15);
+        assert_eq!(restored_priority(2, Some(1)), 2);
+        assert_eq!(restored_priority(15, Some(2)), 15);
+    }
+
+    /// A probe, not a check: places one thread on the recording mask and one
+    /// on the title's `0x3f00` pool through the same hook the title's
+    /// placements use, and holds them, so a host `ps -L -o tid,ni` on the
+    /// Wine process shows the nice values Wine actually applied. Run once
+    /// per `LVINUX_RECORD_PRIORITY` value; under Wine `GetThreadPriority`
+    /// answers even when `setpriority` was a no-op (`nice_limit >= 0`), so
+    /// only the host can tell whether the raise reached the scheduler.
+    #[ignore = "a probe: needs Wine and a host ps -L, and holds two placed threads for eight seconds"]
+    #[test]
+    fn live_nice_values_under_wine() {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+        let hold = |name: &str, mask: usize| {
+            std::thread::Builder::new()
+                .name(name.into())
+                .spawn(move || {
+                    // SAFETY: plain calls on this thread.
+                    let thread = unsafe { GetCurrentThread() };
+                    note_recording_placement(thread, mask);
+                    println!(
+                        "mask {mask:#x}: GetThreadPriority={} windows tid={} pid={}",
+                        // SAFETY: as above.
+                        unsafe { GetThreadPriority(thread) },
+                        thread_id(thread),
+                        std::process::id()
+                    );
+                    std::thread::sleep(std::time::Duration::from_secs(8));
+                })
+                .unwrap()
+        };
+        let recording = hold("record-1f00", RECORDING_MASK);
+        let other = hold("other-3f00", 0x3f00);
+        std::thread::sleep(std::time::Duration::from_secs(8));
+        recording.join().unwrap();
+        other.join().unwrap();
     }
 
     #[test]

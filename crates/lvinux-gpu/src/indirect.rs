@@ -47,6 +47,44 @@ use crate::host::{HostList, host, transition};
 pub(crate) mod batch;
 pub(crate) mod merge;
 
+/// Indirect compute dispatches that ran, since the last frame line: the
+/// frame line's compute count beside the groups asked for. The cheap/
+/// expensive flip's discriminator (`docs/optimizations.md:63-88`) asks
+/// whether the title changes what its raymarch dispatch does; the groups
+/// asked for are gathered on the card into the list's budget words 5 and 6
+/// (`crate::host`'s `COMPUTE_GROUPS`), and the number of dispatches a frame
+/// beside them says whether the title's calls themselves changed too.
+static COMPUTE_DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// PC argument numbering's compute dispatch, the kind a host indirect
+/// execution runs as (0 draw, 1 indexed draw, 2 dispatch, 10 mesh
+/// dispatch). The console's single-pass dispatch (105) is recorded as a
+/// plain dispatch and turned into 2 before it reaches the execution
+/// (`crate::list::execute_indirect`).
+const DISPATCH: u32 = 2;
+
+/// Whether an indirect execution of `kind` is a compute dispatch: the frame
+/// line counts only those. Draws, mesh dispatches and any other kind leave
+/// the count alone.
+fn is_compute_dispatch(kind: u32) -> bool {
+    kind == DISPATCH
+}
+
+/// Notes one indirect execution of `kind` that ran, on the thread that
+/// submits it: a compute dispatch adds one to the frame's count. `kind` is
+/// the one the execution ran as (105 already turned into 2), so a console
+/// single-pass dispatch counts as the plain dispatch it is.
+pub(crate) fn note_dispatch(kind: u32) {
+    if is_compute_dispatch(kind) {
+        COMPUTE_DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Indirect compute dispatches noted since the last call.
+pub(crate) fn take_compute_dispatches() -> u64 {
+    COMPUTE_DISPATCHES.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
 const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
 cbuffer Record : register(b0) {
@@ -2884,6 +2922,29 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         assert_eq!(saw[0], [0, 0, widest, first], "call 1: the largest and the sum");
         assert_eq!(saw[1], [0, 0, widest, first + 7 + 12], "call 2 adds to the same frame's notes");
         assert_eq!(saw[2], [0, 0, 64, 64], "zeroed between frames, the notes start anew");
+    }
+
+    /// The frame line's compute count moves only for a compute dispatch
+    /// (kind 2) on the indirect path: graphics (0, 1), mesh (10), the
+    /// console's single-pass kind (105, turned into 2 before the execution)
+    /// and unknown kinds leave it alone, and taking the count empties it.
+    #[test]
+    fn only_compute_dispatches_move_the_frame_count() {
+        // A process-wide count: take whatever another test of this run left.
+        let _ = take_compute_dispatches();
+        for kind in [0, 1, 3, 10, 105, u32::MAX] {
+            note_dispatch(kind);
+        }
+        assert_eq!(
+            take_compute_dispatches(),
+            0,
+            "graphics, mesh and other kinds are not compute dispatches"
+        );
+        note_dispatch(2);
+        note_dispatch(2);
+        note_dispatch(10);
+        assert_eq!(take_compute_dispatches(), 2, "one count per compute dispatch; the mesh execution is left out");
+        assert_eq!(take_compute_dispatches(), 0, "the take empties the count");
     }
 
     #[test]

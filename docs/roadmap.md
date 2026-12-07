@@ -188,6 +188,391 @@ hazard, harden it first; otherwise re-run the same configuration with the
 GPU exclusively ours (no CUDA co-tenant) to decide whether #4 reproduces
 alone.
 
+Analysis result (both lanes complete, read-only, HEAD `107bf9de`):
+
+- **`ana-late-read-va` — LATE_READ adds no GPU mappings.** A reservation is
+  `Vec<u8>` growth only (`reserve_stage`, hwrt.rs:1956-1961: `align_stage`
+  + `resize`; no resource, no map, no VA). The flush cadence is identical
+  to the pre-wave tree (≥16 MiB stage per call, `chunks()` ≤64 builds /
+  16 MiB, hwrt.rs:2192-2207/4447; pre-wave 697ab0a1:3577), and on this
+  54.8 GiB host the block pool is on (`small_host_ram()` false;
+  residency.rs:298-301), so every ≤4 MiB chunk (`BUFFER_MOST`,
+  pool.rs:1493) is a `CreatePlacedResource` piece inside a reused 64 MiB
+  heap (pool.rs:1524-1612) — no per-chunk mapping. Only >4 MiB chunks reach
+  `upload_buffer_own` (committed UPLOAD + Map, host.rs:16405-16466), and
+  run #4's average decode is 5.9 KB, 0.42 MB/frame staged. At a world-load
+  burst LATE_READ *removes* the pre-wave per-unique-meshlet committed
+  uploads (697ab0a1:3748-3751; ~10² committed mappings, 256-byte rounded,
+  persistent until title memory frees) and keeps ~4 stage chunk requests
+  per frame; run #4 aggregate was 6 upload blocks (384 MB) and 14 staging
+  blocks (896 MB) — roughly an order of magnitude fewer distinct mappings
+  than the old path. Nothing grows per frame; SPARE is byte-capped;
+  pieces rest back into blocks. Ranked cause of the 03:08:15
+  `intermapRegisterDmaMapping` insert failure (same two ranges retried
+  at :15/:17/:43): driver VA-space btree insertion failure under the
+  concurrent mapping burst — **high**; CUDA co-tenant — medium-high (it
+  was a victim of the RM lock, but a co-mapper); the title's own
+  world-load host burst (9,993 MB texture queue, 896 MB staging, 384 MB
+  upload, 361 MB AS) — medium, present in the run #2 baseline too;
+  LATE_READ — **low**. Settling measurement: exclusive-GPU A/B
+  `LATE_READ=0` vs `=1`, same scene, with `plane_upload` call/byte
+  histogram, committed-allocation counts, `pool::blocks_mb()[3]`,
+  `MADE`/`LET_GO`, fresh-driver dmesg.
+- **`ana-late-read-bounds` — no fault path from the three carve-outs.**
+  (a) the plain build's indices are never the title's buffer:
+  `clamp_ib` is recorded unconditionally (hwrt.rs:4781-4793) and rewrites
+  every corner ≥ `eff_vc` to `0,0,0` at execution from the shadow's
+  execute-time contents (SANITIZE_HLSL 1390-1393; the UAV barrier at
+  3928-3935 orders it before the build wave), and all backing ranges are
+  sized from the same baked count as the descriptor (quant24
+  `vcount*12`/stride 12; plain index `tris*12` vs `tris*3` R32; meshlet
+  `(n/3)*6` vs `(n/3)*3` R16) — exact, so a carve-out can misrender
+  (silent degeneracy; the SANITY[3] warn is unreachable under LATE_READ
+  because `scanned_max` is None) but not fetch out of range. (b) the
+  cache is bypassed entirely under LATE_READ (branch 4643-4655 precedes
+  both cache paths; the structural `index_count` is used), and its key
+  includes `icount`/`vertex_count`/`flip` — content-blind, not
+  count-blind; no stale count/size can reach the build. (c) `(n/3)*3`
+  drops only the partial primitive; reservation and descriptor are both
+  derived from `n/3` (python-verified), the decoder works in triangles,
+  and the GPU sees a flat R16 buffer — no stride/secondary count to
+  desynchronise. Short fills leave defined zeros and can never leave the
+  descriptor expecting real contents beyond the reservation.
+- **The real late-read hazard is adjacent, not a carve-out:** the title's
+  structural `u32` counts reach the reservations unchecked. `vcount =
+  u32::MAX` asked `stage.resize` for 51.5 GB via the infallible allocator
+  path (abort on failure; the old `read_title` does `try_reserve_exact`
+  + page probes and returns None, hwrt.rs:784-795), and
+  `stage_meshlet_late` lacked the plain branch's `SANITIZE_MOST` cap
+  (4,194,240; checks now at 4800/4823). **Hardening landed**
+  (`impl-late-read-caps`, 2026-12-07 ~07:22Z, hwrt.rs +61/−3): fallible
+  `reserve_stage` (`try_reserve` at :1961), `SANITIZE_MOST` count caps in
+  both `stage_*_late` (:1976 quant24 `vcount`, :2007 meshlet `icount/3`;
+  refusal → geometry inactive in its place, the existing `?` contract at
+  :4576/:4668), and two tests pinning the cap and the fallible reservation
+  (:6662/:6688). Measured: clippy `-p lvinux-gpu --all-targets -D warnings`
+  EXIT=0 (24.75 s on the tested content, `lane-late-read-hard-clippy2.log`),
+  focused Wine run 2 passed + 1 passed, WINE_EXIT=0
+  (`lane-late-read-hard-final-green1/2.log`), and each guard reverted
+  alone went red — quant24 cap removed: `one vertex past the cap`,
+  FAILED, WINE_EXIT=101; meshlet cap removed: `one triangle past the cap`,
+  FAILED, 101; `try_reserve` removed: `memory allocation of
+  9223372036854775807 bytes … failed`, WINE_EXIT=9. The quant24 comments
+  name the sanitising plain path as the cap's source: the quant24 decoder
+  itself is bounded by title-VA readability (`read_title`), not by
+  `SANITIZE_MOST`. A tighter byte cap (4 MiB/1 MiB, `BUFFER_MOST` order)
+  was proposed by the va lane but would refuse counts the plain path
+  accepts; the count cap keeps the two paths' contract identical.
+  Residual: the cap still permits `SANITIZE_MOST` counts (~50 MB quant24 /
+  ~25 MB meshlet per geometry, the plain path's existing bound), and a
+  failed `try_reserve` after `align_stage` leaves ≤15 zero padding bytes,
+  discarded with the batch.
+
+### Run #5 — LATE_READ re-run on an exclusive GPU (2026-12-07 07:49–08:07 MSK)
+
+Run #4's exact switch set re-run with the GPU exclusively ours (`g6me-a7` idle,
+window announced; `LATE_READ=1`, `TLAS_FRESH=1`, `REFIT_BUILT=1`,
+`SOFT_READS=1`, `CARD_TIME=1 CARD_TIME_EVERY=4 CARD_METER_PIPELINES=1`,
+`DLSS_PRESET=l`, `LOG_SYNC=1`, `SUBMIT_SPLIT=1`, `RELAY=2 RELAY_COPY=1`) plus
+`--preload`. Build sha256 `6a222dcb…` (the late-read-hardened one).
+
+- **Preload** (SCSKiller-style whole-library warm, as asked): 07:49:14–07:58:25
+  — **9.2 min** at ~950 % CPU, 27 threads, RSS 5.6 GB; its own lines go to
+  the start's window (play removes `LVINUX_LOG_FILE` for the child), only
+  "Shaders preloaded …" on success. Whole-library warm is far too slow for
+  A/B turns; per-pipeline blobs (P1 upstream item) stay the fix.
+- **Scene up** 07:58:25. Intro interior: caption 15.5 fps / 64.6 ms / ~4,500
+  draws; frame times median 67.0 ms, p95 81.1, p99 83.0, 16/16 over 50 ms.
+  Card meter (read a second after the frames): 39.2–43.4 ms/frame in the
+  title's 198–215 lists and our present copies, 2.0–2.8 ms in 9–11 of our
+  lists. `d9978` did not appear in the sampled by-pipeline rows in this
+  interior scene (no match for its hash in the log).
+- **Artefacts:** the sliver class is **still present** with `LATE_READ=1`
+  (operator observation during the run). The three ranked causes the wave
+  addresses — translation-time quant24/meshlet reads, `validated_ibs`
+  widening, `cached_meshlet_ib` reuse — are therefore not sufficient on
+  their own, or LATE_READ does not remove cause 1 completely. Next ranked
+  causes are the two ReTerry/SandBar fixes absent from this tree
+  (`/home/sanjxz/vic-research/upstreams/rvictory-report.md` §B1/B2):
+  meshlet-decode revalidation + refit topology stamp, and unreadable
+  transform → inactive geometry (today identity, i.e. triangles at the
+  BLAS origin — "fixed in world place"). Lanes `impl-rt-sandbar` (B1+B2,
+  with revalidation-refused and refit-refused counters) and
+  `impl-tlas-marked` (B3) are running.
+- **hwrt inputs** (05:06:46Z): index buffers clamped on the card 172,839;
+  vertex buffers sanitised 1,215,910; geometries given inactive 0; indices
+  past their vertex count 0; widened by the hint 0; build memory pieces 221
+  (322 MB), spare 230 MB; BLAS inputs read by copies 1,072,821, in place 0.
+  The first two counters are per-geometry-per-build cost, not corruption.
+- **Driver: no wedge, but the same fault family fired with no co-tenant.**
+  Clean close via alt+F4 at 08:07:09, `EXIT=0`, nvidia-smi 0 %/523 MiB.
+  Yet `journalctl -k` shows `intermapRegisterDmaMapping: Failed to insert
+  new mapping node` from 08:01:24 to 08:01:32 for three ranges
+  (`0xDDF2AF0000`, `0xDDF1200000`, `0xDDEF080000`; tens of repeats each),
+  then **243 × `gpu_vaspace.c:4155/1846` asserts** by 08:01:58. It did not
+  escalate. Attribution update: the CUDA co-tenant is an **amplifier**, not
+  the trigger — the trigger is our own host-mapping burst during the
+  world-load/over-budget period (same window: "the card's own 10000 MB in
+  use of a budget of 8017 MB", 05:01:20Z). Direction: cut mapping churn and
+  VRAM pressure (POOL_TIGHT A/B — 1.5 GB and 192 MB vs 2,178 MB evictions
+  measured upstream — and the 64 KiB send floor), and treat every run as
+  wedge-capable regardless of co-tenants.
+
+### Run #6 — SandBar ports on the same recipe (2026-12-07 09:58–10:28 MSK)
+
+Built `6dd27584287a009a…` (17,541,120 B, 3 m 33 s) from HEAD `107bf9de` + the wave tree:
+late-read hardening, ReTerry's B1 (meshlet-decode revalidation + refit topology stamp) and
+B2 (unreadable transform → inactive), the `tlas_marked` bitset, and `docs/env-options.md`
+rows for both new switches. Recipe identical to run #5 plus
+`LVINUX_HW_RT_MESHLET_CHECK=1` and `LVINUX_HW_RT_TX_MISSING_OUT=1` (both default-on anyway).
+
+**Timeline.** Launch 09:58:47; ~9.5 min of preload, then the boot splash sat waiting for
+input until the first Return at 10:23:34 (15 min lost — the splash does wait), intro
+interior up 10:24:30 at 13.8–16 fps / 63–79 ms / ~4,440 draws (run #5 baseline: 15.5 fps /
+64.6 ms / ~4,500). At 10:28:47 the 1,800 s `timeout` sent SIGTERM (EXIT=124) — ~4.3 min of
+world observed. No wedge afterwards: GPU 0 % / 508 MiB, nvidia-smi responsive.
+
+**Verdict — the artefact class persists.** Operator-confirmed on screen at 10:28
+("artefacts are still clearly there", window-view frame): same speckled/ragged sliver
+class. The new mechanisms **never fired in the whole log**:
+
+- `meshlet cache trusted/same 0/0`, `meshlet IB revalidations refused 0` — the cached
+  meshlet-decode path is not used by this scene at all;
+- `refits refused for changed topology 0` — no refit was downgraded by the new stamp;
+- `transforms unreadable (geometry given inactive) 0` — B2's arm was never taken;
+- while the older sanitising stays busy: `index buffers clamped 7,474`,
+  `vertex buffers sanitised 59,009`; build memory 279 pieces / 393 MB, spare 213 MB.
+
+So B1 and B2 are **refuted as sufficient causes** for this scene, and B1 cannot even be
+exercised there (no meshlet decodes). The slivers come from the plain/quant24 geometry
+path, whose translation-time title reads are still unsynchronised. Next cheapest test:
+`LVINUX_HW_RT_DRAIN=1` (wait for the title's earlier submissions before the decode;
+implemented at `hwrt.rs:241`, off by default, no rebuild needed). Both SandBar switches
+stay default-on (inert where their paths are unused); the posture is revisited at the wave
+gate.
+
+The driver fault family fired again during play (intermap/gpu_vaspace asserts at
+~10:28:14, 797 cumulative since boot), no wedge — consistent with the mapping-churn census
+(`target/mapping-churn-plan.md`: `TLAS_FRESH=1` alone is 30,849 fresh 4 MiB buffers per
+run).
+
+**Window lesson.** 1,800 s is too tight when the splash waits for input: budget ≥ 2,700 s
+and press Return the moment the splash appears (saves ~15 min).
+
+### Run #7 / #7b / #7c — the DRAIN discriminator and the driver death (2026-12-07 11:12–11:48 MSK)
+
+No rebuild: `LVINUX_HW_RT_DRAIN` is in the pinned `6dd27584…` binary. Three attempts:
+
+- **#7, DRAIN on the run #6 recipe** (11:12–11:20, `target/run7-drain.log`, closed cleanly
+  by alt+F4 at 11:20:36, EXIT=0). Non-discriminating by construction: the recipe leaves
+  `LVINUX_THIN=1`, and `drain_submitted_work` (`hwrt.rs:302-304`) does nothing when the
+  lane thread translates the lists. Scene at 11:16:10 (an early Return saved the launch's
+  15 minutes), 8.2 fps / 108–142 ms; the artefact class was visible in the window view.
+- **#7b, `LVINUX_THIN=0` + `DRAIN=1`** (11:22–11:31, `target/run7b-thin0-drain.log`; the
+  session teardown killed it, no EXIT). The drain logged on=true at 11:23:14
+  (`a translation-time decode waits for the submissions before it`); scene at 11:23:25,
+  ~10 fps / 92–97 ms. **Operator verdict: "way less artefacts and way less frequent, maybe
+  once in 10–60 seconds, but it's still there."** The translation-time read race is thus
+  involved but not sufficient on its own.
+- **#7c control, `THIN=0` + `DRAIN=0`** (11:41–11:48, `target/run7c-thin0-nodrain.log`;
+  scene at 11:47:14 at 13.3 fps / 75 ms) — launched to separate the THIN=0 change from the
+  drain. At **11:48:27 the NVIDIA driver died**: `intermapRegisterDmaMapping: Failed to
+  insert new mapping node` for several ranges, then a kernel BUG at `btreeUnlink+0x397` in
+  the NVRM unmap ioctl path; the last memory line had the card's own 9,743 MB in use of a
+  7,760 MB budget (PC-shared 9,840 MB). The operator rebooted at ~11:56. No control
+  observation was recorded.
+
+The crash is the mapping-churn family turning fatal (`target/mapping-churn-plan.md`), now
+with a kernel trace to anchor it. The attribution question (`DRAIN` vs `THIN=0` vs both)
+stays open. Next GPU experiment after g6me's full slate (they hold the card; their runs stay
+near 0.5 GB): repeat the pair `THIN=0 ± DRAIN` on the fresh boot. If the drain is the
+effective change, the residual 1/10–60 s instances point at reads the drain does not
+cover — most plausibly a transform read for a geometry with no quant24/meshlet/plain index
+buffer, which `reads_title_content` (`hwrt.rs:284`) skips today. Static work only until the
+card returns.
+
+## Static lanes with the card held (2026-12-07 afternoon MSK, no runs)
+
+After the 11:48 driver death the card went to a peer session for its full GPU slate
+(`g6me`), so this window is static-only: no game runs, no Wine test executions. The
+window's lanes, and what landed:
+
+- **recordprio** — `LVINUX_RECORD_PRIORITY` (`kernel.rs:856`, default off): the title's
+  recording threads, those it places with `SetThreadGroupAffinity` on console processors
+  8–12 (mask `0x1f00` exactly), are raised to `above` (Win32 1) or `highest` (2) and held
+  against the title's later `SetThreadPriority` asks; any other value is off with one
+  warning. Five tests green under Wine before the handover; the probe showed the raise
+  reaches the scheduler — nice −1 (`above`) / −3 (`highest`) on the `0x1f00` thread only,
+  control arms 0 (`/proc/<pid>/task/<tid>/stat` field 19, not the Wine API's own answer).
+  Sabotages (mask widened; default raised) both red, reverted. In-game A/B/B/A deferred.
+- **cpubatch** — `LVINUX_AVX2_DIFF` (`shadow.rs:4145`): AVX2 `changed_runs` (larp parity
+  test over lengths 0..=64 all-equal/all-differ/alternating, one-byte moves, unequal
+  lengths, 64-case fuzz), scalar path unchanged and the only path when off.
+  `LVINUX_MEMORY_RANGES` (`watch.rs:321`): lock-free `RangeSet<32>` for the owned-page
+  asks (slots plus overflow behind a seqlock; `own`/`disown` write both stores). Both
+  default off; clippy both arms and Wine tests green; sabotages B/C1/C2/C3 red, reverted.
+  The release microbench landed (`target/impl-cpubatch-report.md` §Microbench; Wine replica
+  of the same primitives, so magnitudes are Wine's SRWLOCK and the direction is
+  architectural): AVX2 4.44× scalar on 64 KiB dirty-page windows, 2.82× on all-equal pages
+  where the scalar 512-byte compare exists; the switch dispatch is below the 0.1 µs
+  resolution. The vector arm was verified executing under Wine (the feature-detect branch
+  took the AVX2 path on every call), and both benches hard-code a 64 KiB window
+  (`shadow.rs:5460`, `:5491`), so the table varies workload content, not size. At the live
+  19–22 ranges `RangeSet::contains` is 10–11% cheaper
+  single-threaded (14.1–15.0 → 12.5–13.5 ns/ask) and 14–16× cheaper aggregate under eight
+  concurrent askers, where the plain path's shared read lock serialises; `snapshot` is
+  16–24% slower, but the production mix (`writes()`) takes one snapshot per asking and then
+  asks `owned()` per page, so the set still wins. Both stay default off pending an in-game
+  A/B; default-on is the documented candidate.
+- **heavy-e1** — E1 "zero-edit" for the heavy-frame flip (the discriminator in
+  `docs/optimizations.md:63-88`; its group-count half is already in `COMPUTE_GROUPS`): a
+  kind-2 indirect dispatch counter (`indirect.rs:57-86`, incremented at `draw.rs:7413` on
+  the execution path, taken beside the group counts in the `indirect mesh dispatches:`
+  line, `host.rs:17667`). At the flip, grep `compute dispatches`: a flat count with the
+  ~25× group jump means the same dispatch was enlarged; both jumping means more
+  dispatches as well; flat in both sends the question to E2. Test
+  `only_compute_dispatches_move_the_frame_count` added (`indirect.rs:2931`). Lead re-gate
+  on the merged tree: clippy `--all-targets` and `--all-features` both EXIT=0
+  (`target/lead-clippy-gpu-after-e1.log`, `target/lead-clippy-gpu-af-after-e1.log`). Its
+  focused green run and sabotage red are **deferred** — the crate has no native build
+  (246 errors), so the only executable form is the Windows test binary under Wine,
+  forbidden this window; open gap, first item of the next device window. The lane has
+  since taken **E2** (`LVINUX_CONST_HASH`, default off): a 64-bit FNV-1a hash of each
+  bound root constant-buffer view's bytes at a kind-2 execution, logged once per change
+  per (pipeline short hash, slot) through `watch::materialize` + `host::read_into`, with
+  miss counts instead of faults — the constants half of the flip discriminator
+  (`target/heavy-state-forensics.md:295-301`); same deferred-execution rule. E2 is
+  code-complete: the probe is `draw.rs:163-262` (FNV-1a, per-list on-change state), the
+  method `:7186`, the call inside the `kind == 2` success branch `:7601`, logging
+  `const probe: pipeline {short} slot {n} {hash:016x} of {n} bytes max {max}` for the
+  first 256 bytes of each declared root CBV, misses told once per (pipeline, slot), no
+  readback. Its tests and sabotage compile; the red run is deferred with E1's. After the
+  owners repaired two in-flight breaks (as pool's `hwrt.rs:3159` E0382; the heap lane's
+  dead `shadow::covering`), the lead re-ran the merged gates: clippy `--all-targets` and
+  `--all-features` both EXIT=0 (`target/lead-clippy-g1-e2.log`,
+  `target/lead-clippy-af-e2.log`). Next run: `LVINUX_CONST_HASH=1`, then
+  `grep -n 'const probe\|indirect mesh dispatches\|frame times'` — a d9978 line at the
+  jump means its constants changed; no line with a flat dispatch count sends the probe
+  deeper; `unreadable (...)` means the CBVs are GPU-heap-only and a readback is needed.
+- **heap1** — heap-feed stage 1 (announcer + verifier, `LVINUX_HEAP_CHECK`, no transport;
+  `callhook.rs` RIP-relative callhook relocation): implemented and accepted. The 17-detour
+  announcer installs from `run.rs` only when `execute && known build && check_on()`; the
+  verifier model/compare/read tracking lives in `heapfeed.rs` with six pure tests; the
+  heap-events table (`lvinux-game/src/hooks.rs`) carries only per-build RVA/entry bytes
+  (policy green, 486 files). The crate has no native build, so the lane ran the real
+  module natively in a `#[path]` selftest host (`target/heap1-selftest`, only the two
+  non-test-called readers stubbed): 6/6 green (`selftest.log`), and three perturbations
+  turn named tests red — announcements cut (`sabotage-ii.log`, 4 red), one event kind
+  dropped (`-iii.log`, 1 red), switch forced on (`-iv.log`, 1 red). Both clippy arms
+  fresh EXIT=0 (`target/heap1-logs/gpu-clippy-{default,all-features}-fresh.log`). The
+  in-tree Wine run and the run-time "0 differing bytes over ≥3 frames" proof are
+  deferred with E1/E2. Stage 2 (transport behind `LVINUX_HEAP_FEED`, default off, per
+  `target/heap-feed-plan.md` §4 row 2/§3.4, darner `host/heapfeed.rs:46-208` shape) is
+  under way; `hwrt.rs` stays with aspool.
+- **cpubatch, counters** — the measurement side of the mapping-churn plan
+  (`target/mapping-churn-plan.md` §5), implemented: a periodic residency census behind
+  `LVINUX_RESIDENCY_EVERY=N` (whole seconds, read once; the periodic line repeats the
+  placement message with a prefix and is inert when unset; the final line is
+  byte-identical), free MB and empty-block count split texture/staging/upload appended to
+  the `LVINUX_POOL_STATS=1` line with every old field unchanged, and `over budget by
+  X MB` on the `memory now:` line from the same `video_memory()` tuple. Five pure tests
+  and five sabotage reds at named assertions (S1-S5), final green run after revert;
+  clippy both arms, test build and policy (`487 files ok`) green. The lane ran its
+  filtered pure tests under Wine as a CPU-only runner — no adapter, no D3D object, no
+  title, 1,386 tests filtered out; the device-touching test binaries remain forbidden
+  this window. `hwrt.rs` untouched by the lane.
+- **aspool** — rank-1 of the mapping-churn cut plan (`target/mapping-churn-plan.md` §3 and
+  §5.1), implemented in `hwrt.rs` only: a retire-time AS buffer pool behind
+  `LVINUX_AS_POOL=1` (default off), TLAS only. A buffer enters the pool at the `Drop`
+  that the retire queue runs past the fence + `bury_lag` (the exact moment the old code
+  freed it), and `alloc_or_reuse_as` takes the smallest buffer of the kind at least the
+  need before `create_default_buffer`; size-bucketed, 128 MiB cap, 16 per bucket, oldest
+  let go first, drains at/over the headroom-reduced budget. BLAS is refused at both ends.
+  One deviation from the plan, argued in the report: each pooled buffer carries its last
+  build's `Arc<BlasRefs>`, because a descriptor slot rewritten in place may be read
+  before the new build runs and a reused top level must name only live BLAS buffers.
+  Counters are the `; AS pool:` suffix on the `hardware RT inputs` line (made/reused/
+  kept/let go/holding/queued), empty with the switch off. Five pure tests and seven
+  compiled-then-reverted sabotages (A-G, each with its named assertion); red runs and
+  Wine test execution deferred with E1/E2. The lead verified the sites, the empty
+  `SABOTAGE` grep and the three final gate logs. Targets the family that killed the
+  driver at 11:48 (30,849 fresh 4 MiB buffers = 120.5 GiB create/delete in run #5).
+- **aspool, lease trim** — mapping-churn rank 2(a) and §5.6, done in `hwrt.rs` only:
+  `LEASE_TRIM` = 32 MiB when `used > budget` (256 MiB otherwise, read through
+  `host_made().video_memory()` before the lease lock — no lock-order cycle;
+  `Host::video_memory` takes no manager lock), enforced at each give by evicting the
+  oldest spares (`LeasePool::give` returns the pieces to free, `Lease::drop` retires
+  them); readback spares stay at the full cap. The `hardware RT inputs` line gains
+  `trimmed {n} ({n} let go), spare buckets {…}` after the unchanged `spare MB` field.
+  Three new pure tests + the updated lease test, three compiled-then-reverted
+  sabotages with named assertions; gates green (plain 8.87 s, all-features 13.37 s,
+  test build 14.47 s, policy 487 files); red runs deferred with E1/E2. §5.2 and §5.4
+  landed in the same file: `Ledger::note_freed` counts every AS buffer freed past its
+  fence by kind (`freed_n`/`freed_bytes`; the old `freed` BLAS total is unchanged) and
+  the periodic `hardware RT BLAS memory:` line gains `freed past their fence by kind
+  BLAS {n} ({mb} MB), TLAS {n} ({mb} MB)`; `LVINUX_MAPPING_BURST=1` (default off) logs
+  on the presenter's ~1 s tick the committed buffers made since the last tick when
+  there are ≥ 64, with the window in UTC for `journalctl -k --utc` and the AS pool's
+  share in the split. Tests `memory_is_counted_freed_only_past_the_last_fence`
+  (`hwrt.rs:7907`), `the_mapping_burst_threshold_sits_above_the_measured_scene_rate`
+  (`:7958`), `the_mapping_burst_window_is_written_in_utc` (`:7971`),
+  `the_mapping_burst_line_names_its_window_and_the_as_split` (`:7980`); red runs
+  deferred with E1/E2.
+- **cpubatch, switch audit** — ten new switches and four touched or referenced ones
+  audited against four criteria (a docs row, read-once, an inert off path, recorded
+  evidence); report `target/impl-switch-audit-report.md`. Every `LVINUX_*` name in the
+  tree now has a row (1,009 distinct; `LVINUX_MAPPING_BURST` added), the AB-following
+  list is at 54 names, and the location cells were re-pinned to the gate snapshot
+  (`AS_POOL` `hwrt.rs:3205`, `AVX2_DIFF` `shadow.rs:4153`, `MESHLET_CHECK` `:945`,
+  `TX_MISSING_OUT` `:1006`, `TLAS_FRESH` `:166`, `TITLE_AFFINITY`
+  `kernel.rs:1152`, `MEMORY_REPORT` `residency.rs:907`, its row now saying the
+  periodic census forces the line). Decisions: the two SandBar port switches
+  (`LVINUX_HW_RT_MESHLET_CHECK`, `LVINUX_HW_RT_TX_MISSING_OUT`) stay **on unless
+  `0`** — they fix visible fidelity defects (stale meshlet decodes; the giant sliver
+  at the world origin), so the next window's baseline carries both and an off arm
+  must set `=0`; the four direct-macro rows gained the `LVINUX_AB` note. Gap: heap
+  stage 2's transport (`LVINUX_HEAP_FEED`, default off) has no red perturbation yet.
+- **wave gate (static), 2026-12-07 17:07–17:12** — on the frozen tree, fingerprint
+  identical before and after the runs: clippy `--all-targets` EXIT 0 (2m12s),
+  `--all-targets --all-features` EXIT 0 (37s), `cargo xwin test --workspace --no-run`
+  EXIT 0 (1m31s), `cargo xtask policy` 488 files ok (`target/gate-*.log`). No game
+  run, no device, no Wine execution in this window.
+- **heavy-e1, research** — a bounded, device-free web sweep on that same crash family:
+  public reports of the `gpu_vaspace.c:1846/4155` asserts, `intermapRegisterDmaMapping`
+  insert failures and the `btreeUnlink+0x397` unmap BUG under driver 620.85.02, which
+  branches are affected or fixed, and mitigations split into evidenced vs speculative;
+  deliverable `target/research-nvrm.md`. Game identity never enters a query. Result,
+  re-verified by the lead against the primary sources: the crash is upstream issue
+  #1540 (open, no staff reply) and the fatal path is R620-only — in 620 the failure
+  path of `intermapRegisterDmaMapping`'s second `btreeInsert` unlinks a still-live
+  `VirtualMemory` from `DevMemoryTable`, so every `Failed to insert new mapping node`
+  corrupts the btree and the next teardown faults in `btreeUnlink`; 615.78.08 and 580
+  lack it. Open one-file fix PR #1542 (+6/−1, `src/nvidia/src/kernel/rmapi/mapping_list.c`,
+  head `4e49e2a9`) guards that unlink with `bDevMemoryTableNodeInserted`; community
+  confirmation on stock 620.85.02 + CachyOS kernel 7.3.7-2-cachyos (our exact pair),
+  21 insert failures mid-game with a clean exit after patching. No released driver has
+  the fix; 620.85.02 notes carry nothing. No `NVreg_*`/kernel/Wine/proton knob in the
+  record affects this family.
+- **heavy-e1, driver-fix prep** — device-free preparation of the #1542 DKMS build:
+  scratch clone of `open-gpu-kernel-modules` at the 620.85.02 tag outside the repo,
+  `git apply --check` for #1542 and the complementary VA-bookkeeping #1532, and the
+  exact recipe/rollback/falsifier in `target/driver-fix-plan.md`. No install, no
+  depmod/modprobe, no sudo: the swap from `linux-cachyos-nvidia-open` to a patched
+  `nvidia-open-dkms` is the operator's decision at a card-idle moment.
+
+Deferred execution queue for the first post-g6me window, before any game run: heavy-e1's
+focused test greens and sabotage reds under Wine (E1 and E2); the as-pool bucket/parity
+tests; the lease-trim, census, mapping-burst and freed-split pure tests (the census S1–S4
+redo was cut by the freeze, its report says so); heap stage 2's source tests
+(`heapfeed.rs:933/951/978`, the both-switches-off gate `:885`) and a red perturbation of
+`host::heapfeed::on()`. Then Run #8, the `THIN=0 ± DRAIN` artefact pair, with
+`LVINUX_CONST_HASH=1` riding along (on-change logging only, no behaviour) and
+`LVINUX_AS_POOL=1` as a separate arm once its tests are shown green. The census counters
+verify themselves in that log (residency repeat lines, the extended pool census,
+`over budget by` on the memory line, `freed past their fence by kind` on the BLAS line,
+and `mapping burst:` lines under `LVINUX_MAPPING_BURST=1`); heap stage 2 is
+compile+pure-test green only until its stage-3 A/B, which is not before Run #8.
+
 ## Static implementation waves (2026-12-06, no runs — the box is out)
 
 The run matrix is closed (driver reinstall pending), so these waves implement
@@ -2709,7 +3094,13 @@ Outside the four buckets, the largest measured numbers in the notes:
    + `LVINUX_GPU_TIMING=1`, grep `slow list command.*dispatch` for
    `dispatch {x}x{y}x{z}` (~10x frame cost, dims unaffected).
 2. Indirect groups: clamp-shader UAV dump (`indirect.rs:81-225`); `ran_indirect`
-   `draw.rs:7252` identifies the kind; mesh aggregate cannot test d9978.
+   `draw.rs:7252` identifies the kind; mesh aggregate cannot test d9978. The kind-2
+   dispatch count beside the group counts landed 2026-12-07 (E1; `indirect.rs:57-86`,
+   printed in the `indirect mesh dispatches:` line, `host.rs:17667`): at the flip a flat
+   count with the ~25× group jump means the same dispatch was enlarged, both jumping
+   means more dispatches as well, flat in both sends the question to E2. Its focused
+   test run is deferred to the next device window (no native build; Wine forbidden while
+   the card is held).
 3. Per-lane depth: `LVINUX_SHADER_LOOP_LIMIT=64` (`emit/mod.rs:163-171`).
 4. Tooling: xmem PR #134 `LVINUX_LIVE` (per-pass skip/census + A/B turns) is a
    measuring aid toward attributing the 445 ms dispatch; ours has `LVINUX_AB` but no

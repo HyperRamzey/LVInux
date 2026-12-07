@@ -53,6 +53,10 @@ pub fn is_call_to(code: &[u8], site: usize, target: usize) -> bool {
         && (site as i64 + 5 + i64::from(i32::from_le_bytes([code[1], code[2], code[3], code[4]]))) as usize == target
 }
 
+/// Where `replaced` starts in a [`before_thunk`]: after the saves, the
+/// stack adjustment, the `before` call and the restores.
+const THUNK_HEAD: usize = 130;
+
 /// The thunk: saves, calls `before`, restores, runs `replaced`, jumps to
 /// `resume`. Position independent.
 fn before_thunk(before: usize, replaced: &[u8], resume: usize) -> Vec<u8> {
@@ -70,10 +74,32 @@ fn before_thunk(before: usize, replaced: &[u8], resume: usize) -> Vec<u8> {
     }
     c.extend([0x48, 0x81, 0xC4, 0x88, 0, 0, 0]); // add rsp, 0x88
     c.extend([0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59, 0x58, 0x9D]);
+    debug_assert_eq!(c.len(), THUNK_HEAD);
     c.extend(replaced);
     c.extend([0xFF, 0x25, 0, 0, 0, 0]); // jmp [rip]
     c.extend((resume as u64).to_le_bytes());
     c
+}
+
+/// The bytes `replaced` as they must read at `moved_to`, given that they
+/// were written for `was_at`: every RIP-relative operand's 32-bit
+/// displacement at `rip_relative` (offsets into `replaced`) is reaimed at
+/// the address it addressed at `was_at`.
+fn relocated(replaced: &[u8], rip_relative: &[usize], was_at: usize, moved_to: usize) -> Result<Vec<u8>> {
+    let mut code = replaced.to_vec();
+    for &at in rip_relative {
+        let field = match at.checked_add(4) {
+            Some(end) if end <= code.len() => at,
+            _ => bail!("a RIP-relative displacement at {at} is not inside the {} displaced bytes", code.len()),
+        };
+        let old = i32::from_le_bytes(code[field..field + 4].try_into().expect("four bytes"));
+        // The operand is where it was; the instruction is not.
+        let aimed = (was_at + at + 4).wrapping_add_signed(old as isize);
+        let new = i32::try_from(aimed as i64 - (moved_to + at + 4) as i64)
+            .map_err(|_| anyhow::anyhow!("the displaced operand at {aimed:#x} is out of rel32 reach of the thunk"))?;
+        code[field..field + 4].copy_from_slice(&new.to_le_bytes());
+    }
+    Ok(code)
 }
 
 /// The stub a function returns to when a [`Before`] routine took its
@@ -90,20 +116,26 @@ fn after_code(after: usize) -> Vec<u8> {
     c
 }
 
-/// Our code on a fresh page near `near_to`, made executable.
-fn place(near_to: usize, code: &[u8]) -> Result<usize> {
+/// `code` at the start of the fresh writable page `page`, made executable.
+fn place_at(page: usize, code: &[u8]) -> Result<()> {
     if code.len() > 4096 {
         bail!("hook thunk too large");
     }
-    let page = crate::tls::near(near_to, 0)?;
     // SAFETY: a fresh writable page of ours, 4096 bytes.
-    unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len()) };
+    unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), page as *mut u8, code.len()) };
     let mut old = 0;
     // SAFETY: our page.
     if unsafe { VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut old) } == 0 {
         bail!("VirtualProtect(hook thunk) failed: {}", std::io::Error::last_os_error());
     }
-    Ok(page as usize)
+    Ok(())
+}
+
+/// Our code on a fresh page near `near_to`, made executable.
+fn place(near_to: usize, code: &[u8]) -> Result<usize> {
+    let page = crate::tls::near(near_to, 0)? as usize;
+    place_at(page, code)?;
+    Ok(page)
 }
 
 /// Writes `bytes` over the code at `at`.
@@ -162,6 +194,20 @@ pub unsafe fn redirect_call(site: usize, target: usize, before: Before) -> Resul
 /// `entry` is mapped title code that no thread runs yet, and no code jumps
 /// into the middle of the prologue.
 pub unsafe fn hook_entry(entry: usize, prologue: &[u8], before: Before) -> Result<()> {
+    // SAFETY: as this function's contract.
+    unsafe { hook_entry_relocated(entry, prologue, &[], before) }
+}
+
+/// [`hook_entry`] for a prologue that addresses data RIP-relatively:
+/// `rip_relative` holds the offsets in `prologue` of the 32-bit
+/// displacements of those operands. The prologue runs in a thunk elsewhere,
+/// so each displacement is reaimed at the address it addressed at `entry`.
+///
+/// # Safety
+/// As [`hook_entry`]; each offset in `rip_relative` names the four bytes of
+/// a RIP-relative operand of the instruction there, and the operand's
+/// target stays within 2 GiB of a page near `entry`.
+pub unsafe fn hook_entry_relocated(entry: usize, prologue: &[u8], rip_relative: &[usize], before: Before) -> Result<()> {
     if prologue.len() < 5 {
         bail!("a prologue of {} bytes has no room for a jump", prologue.len());
     }
@@ -170,9 +216,11 @@ pub unsafe fn hook_entry(entry: usize, prologue: &[u8], before: Before) -> Resul
     if found != prologue {
         bail!("bytes at {entry:#x} are {found:02x?}, expected {prologue:02x?}");
     }
-    let thunk = place(entry, &before_thunk(before as usize, prologue, entry + prologue.len()))?;
+    let page = crate::tls::near(entry, 0)? as usize;
+    let moved = relocated(prologue, rip_relative, entry, page + THUNK_HEAD)?;
+    place_at(page, &before_thunk(before as usize, &moved, entry + prologue.len()))?;
     let mut jump = vec![0xE9];
-    jump.extend(rel32(entry + 5, thunk)?);
+    jump.extend(rel32(entry + 5, page)?);
     jump.resize(prologue.len(), 0x90);
     // SAFETY: the caller's promise.
     unsafe { write_code(entry, &jump) }
@@ -189,6 +237,24 @@ pub unsafe fn hook_entry(entry: usize, prologue: &[u8], before: Before) -> Resul
 /// As [`hook_entry`]: `entry` is mapped title code that no thread runs yet,
 /// and no code jumps into the middle of the replaced bytes.
 pub unsafe fn hook_entry_hashed(entry: usize, prologue: usize, checked: usize, hash: &str, before: Before) -> Result<()> {
+    // SAFETY: as this function's contract.
+    unsafe { hook_entry_hashed_relocated(entry, prologue, checked, &[], hash, before) }
+}
+
+/// [`hook_entry_hashed`] for a prologue that addresses data RIP-relatively:
+/// `rip_relative` holds the offsets in the prologue of the 32-bit
+/// displacements of those operands (see [`hook_entry_relocated`]).
+///
+/// # Safety
+/// As [`hook_entry_hashed`] and [`hook_entry_relocated`].
+pub unsafe fn hook_entry_hashed_relocated(
+    entry: usize,
+    prologue: usize,
+    checked: usize,
+    rip_relative: &[usize],
+    hash: &str,
+    before: Before,
+) -> Result<()> {
     if prologue < 5 {
         bail!("a prologue of {prologue} bytes has no room for a jump");
     }
@@ -201,9 +267,11 @@ pub unsafe fn hook_entry_hashed(entry: usize, prologue: usize, checked: usize, h
     if actual.as_str() != hash {
         bail!("bytes at {entry:#x} hash to {actual}, not {hash}");
     }
-    let thunk = place(entry, &before_thunk(before as usize, &found[..prologue], entry + prologue))?;
+    let page = crate::tls::near(entry, 0)? as usize;
+    let moved = relocated(&found[..prologue], rip_relative, entry, page + THUNK_HEAD)?;
+    place_at(page, &before_thunk(before as usize, &moved, entry + prologue))?;
     let mut jump = vec![0xE9];
-    jump.extend(rel32(entry + 5, thunk)?);
+    jump.extend(rel32(entry + 5, page)?);
     jump.resize(prologue, 0x90);
     // SAFETY: the caller's promise; the hash matched.
     unsafe { write_code(entry, &jump) }
@@ -361,5 +429,99 @@ mod tests {
         let back = RETURNED.lock().unwrap().clone();
         assert_eq!(back.iter().map(|b| b.0).collect::<Vec<_>>(), [42, 15]);
         assert_eq!(back[0].1, seen[0].ret);
+    }
+
+    /// A fresh executable page near `record`, holding the code `build` makes
+    /// for its address, with the data bytes `[0x100], [0x101]` written; the
+    /// address of the page's first byte.
+    fn page_with(build: impl FnOnce(usize) -> Vec<u8>, data: [u8; 2]) -> usize {
+        let page = crate::tls::near(record as *const () as usize, 0).unwrap();
+        let code = build(page as usize);
+        // SAFETY: our fresh writable page.
+        unsafe {
+            std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len());
+            page.add(0x100).write_unaligned(data[0]);
+            page.add(0x101).write_unaligned(data[1]);
+        }
+        let mut old = 0;
+        // SAFETY: our page.
+        unsafe { VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut old) };
+        page as usize
+    }
+
+    /// `movzx eax, byte [rip+disp32]` at `at..at + 7` of `code`, addressing
+    /// `data` when the instruction is at `entry + at`.
+    fn movzx_eax(code: &mut [u8], at: usize, entry: usize, data: usize) {
+        code[at..at + 3].copy_from_slice(&[0x0F, 0xB6, 0x05]);
+        let disp = (data as i64 - (entry + at + 7) as i64) as i32;
+        code[at + 3..at + 7].copy_from_slice(&disp.to_le_bytes());
+    }
+
+    #[test]
+    fn a_relocation_without_operands_leaves_the_bytes_alone() {
+        let bytes = [0x56u8, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20];
+        assert_eq!(relocated(&bytes, &[], 0x1_4000_1000, 0x1_5000_0000).unwrap(), bytes);
+    }
+
+    #[test]
+    fn a_relocation_out_of_rel32_reach_is_refused() {
+        // movzx eax, byte [rip+disp32]: the displacement at 3.
+        let mut code = [0u8; 7];
+        code[..3].copy_from_slice(&[0x0F, 0xB6, 0x05]);
+        // Aimed 4 GiB above the thunk: no rel32 reaches it.
+        let disp = i32::try_from(0x1_0000_0000i64 - 7).unwrap();
+        code[3..].copy_from_slice(&disp.to_le_bytes());
+        let entry = 0x1_4000_0000usize;
+        assert!(relocated(&code, &[3], entry, entry).is_err());
+    }
+
+    #[test]
+    fn an_entry_hook_reaims_a_rip_relative_operand() {
+        // movzx eax, byte [rip+disp32]; ret, the byte in the same page.
+        let entry = page_with(
+            |page| {
+                let mut code = vec![0u8; 8];
+                movzx_eax(&mut code, 0, page, page + 0x100);
+                code[7] = 0xC3;
+                code
+            },
+            [0xEF, 0],
+        );
+        // SAFETY: our page, not running.
+        let prologue = unsafe { std::slice::from_raw_parts(entry as *const u8, 7) }.to_vec();
+        // A displacement outside the prologue is refused, and nothing is written.
+        // SAFETY: our page, not running.
+        assert!(unsafe { hook_entry_relocated(entry, &prologue, &[7], record) }.is_err());
+        // SAFETY: still our page, still not running.
+        assert_eq!(unsafe { std::slice::from_raw_parts(entry as *const u8, 7) }, &prologue[..]);
+        // SAFETY: our page, not running.
+        unsafe { hook_entry_relocated(entry, &prologue, &[3], record) }.unwrap();
+        let f: extern "C" fn() -> u32 = unsafe { std::mem::transmute(entry) };
+        assert_eq!(f(), 0xEF);
+    }
+
+    #[test]
+    fn an_entry_hook_reaims_two_rip_relative_operands() {
+        // movzx eax, byte [rip+d1]; movzx ecx, byte [rip+d2]; add eax, ecx; ret
+        let entry = page_with(
+            |page| {
+                let mut code = vec![0u8; 17];
+                movzx_eax(&mut code, 0, page, page + 0x100);
+                // movzx ecx, byte [rip+disp32]: `0F B6 0D`, displacement at 10.
+                code[7..10].copy_from_slice(&[0x0F, 0xB6, 0x0D]);
+                let disp = (page as i64 + 0x101 - (page + 10 + 7) as i64) as i32;
+                code[10..14].copy_from_slice(&disp.to_le_bytes());
+                code[14..16].copy_from_slice(&[0x01, 0xC8]); // add eax, ecx
+                code[16] = 0xC3;
+                code
+            },
+            [0x20, 0x10],
+        );
+        // SAFETY: our page, not running.
+        let prologue = unsafe { std::slice::from_raw_parts(entry as *const u8, 16) }.to_vec();
+        // SAFETY: our page, not running.
+        unsafe { hook_entry_relocated(entry, &prologue, &[3, 10], record) }.unwrap();
+        let f: extern "C" fn() -> u32 = unsafe { std::mem::transmute(entry) };
+        assert_eq!(f(), 0x30);
     }
 }

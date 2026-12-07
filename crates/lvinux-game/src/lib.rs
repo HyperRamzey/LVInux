@@ -3,6 +3,7 @@
 //! offsets or byte-pattern signatures). What may and may not be stored here
 //! is defined in docs/asset-policy.md.
 
+pub mod hooks;
 pub mod prompts;
 pub mod sgd5;
 
@@ -24,6 +25,9 @@ pub struct KnownBuild {
     pub required_files: &'static [RequiredFile],
     /// Checked offsets for the keyboard prompt hook.
     pub key_prompts: prompts::HookOffsets,
+    /// The heap-events table the heap-feed verifier places and reads
+    /// (`hooks`); `None`: no table for this build, so no verifier.
+    pub heap_events: Option<hooks::HeapEvents>,
 }
 
 /// A file of the package that the build needs, relative to its folder
@@ -110,6 +114,7 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
         movie_address_builder: prompts::PointerOffset(0x62f_3388),
         string_assign: prompts::CodeOffset(0xeb_ba60),
     },
+    heap_events: Some(hooks::EVENTS),
 }];
 
 /// What is wrong with a package's required files: those not there, and

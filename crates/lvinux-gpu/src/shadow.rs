@@ -190,6 +190,12 @@ pub(crate) struct Shadow {
     /// With `place`: the view of ours the heap was opened on, held so the section's pages stay
     /// alive while a placed buffer does ([`crate::inplace::SectionView`]).
     place_keep: Option<std::sync::Arc<crate::inplace::SectionView>>,
+    /// The heap feed's buffer as this copy (`crate::host::heapfeed`,
+    /// `LVINUX_HEAP_FEED=1`): `buffer` is the one fed buffer in the card's
+    /// memory and its bytes are fed from title memory as the title announces
+    /// them, so nothing is copied up by the copy machinery and nothing comes
+    /// back ([`Shadow::not_a_mirror`]).
+    fed: bool,
     /// Bytes of this copy whose GPU-visible side is system memory because no device-local side
     /// was made, and why ([`crate::residency::Fallback`]); counted in [`crate::residency`] while
     /// the copy lives. 0 when the GPU-visible side is device-local (or the copy is placed).
@@ -4136,7 +4142,26 @@ pub(crate) fn merged_stats() -> [u64; 3] {
 /// The runs of bytes where `now` differs from `was` (of one length), as
 /// (offset, bytes) in order: every differing byte is in a run and no equal
 /// byte is.
+///
+/// AVX2 finds the runs when asked (`LVINUX_AVX2_DIFF=1`, off by default):
+/// the equal and differing stretches are then skipped 32 bytes at a time, as
+/// the reference fork has done since its #899. The scalar path stays the
+/// default and keeps the 512-byte slice compare for long equal stretches,
+/// which the vector path does not have; both return exactly the same runs.
 fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    #[cfg(target_arch = "x86_64")]
+    if crate::asked_for!("LVINUX_AVX2_DIFF") && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the runtime check just found AVX2 on this processor.
+        return unsafe { changed_runs_avx2(now, was) };
+    }
+    changed_runs_scalar(now, was)
+}
+
+/// [`changed_runs`] a byte and eight bytes at a time, with a 512-byte slice
+/// compare while an equal stretch lasts (a page looked at under a flight's
+/// writes hardly ever differs at all). Also the fallback where the processor
+/// has no AVX2.
+fn changed_runs_scalar(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     let n = now.len().min(was.len());
     let mut runs = Vec::new();
     let mut i = 0;
@@ -4156,6 +4181,74 @@ fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
             break;
         }
         let first = i;
+        while i < n && now[i] != was[i] {
+            i += 1;
+        }
+        runs.push((first, i - first));
+    }
+    runs
+}
+
+/// [`changed_runs`] on AVX2 (the reference fork's #899 shape,
+/// `larp-gpu/src/shadow.rs:1314-1372` there): equal bytes are skipped 32 at
+/// a time while the byte-equality mask is `u32::MAX`, differing bytes while
+/// it is 0, and `(!eq)` / `eq.trailing_zeros()` land exactly on the first
+/// differing or equal byte; the last `n % 32` bytes are the eight-byte and
+/// byte loops.
+///
+/// # Safety
+/// The processor must have AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn changed_runs_avx2(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    use std::arch::x86_64::{__m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8};
+
+    let n = now.len().min(was.len());
+    let (now_ptr, was_ptr) = (now.as_ptr(), was.as_ptr());
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < n {
+        // Equal bytes, 32 at a time while they last, then eight and one.
+        while i + 32 <= n {
+            // SAFETY: `i + 32 <= n` keeps both loads inside their slices;
+            // the loads allow any alignment.
+            let eq = unsafe {
+                let a = _mm256_loadu_si256(now_ptr.add(i).cast::<__m256i>());
+                let b = _mm256_loadu_si256(was_ptr.add(i).cast::<__m256i>());
+                _mm256_movemask_epi8(_mm256_cmpeq_epi8(a, b)) as u32
+            };
+            if eq == u32::MAX {
+                i += 32;
+            } else {
+                i += (!eq).trailing_zeros() as usize;
+                break;
+            }
+        }
+        while i + 8 <= n && now[i..i + 8] == was[i..i + 8] {
+            i += 8;
+        }
+        while i < n && now[i] == was[i] {
+            i += 1;
+        }
+        if i >= n {
+            break;
+        }
+        let first = i;
+        // Differing bytes, 32 at a time while they last, then one.
+        while i + 32 <= n {
+            // SAFETY: as above.
+            let eq = unsafe {
+                let a = _mm256_loadu_si256(now_ptr.add(i).cast::<__m256i>());
+                let b = _mm256_loadu_si256(was_ptr.add(i).cast::<__m256i>());
+                _mm256_movemask_epi8(_mm256_cmpeq_epi8(a, b)) as u32
+            };
+            if eq == 0 {
+                i += 32;
+            } else {
+                i += eq.trailing_zeros() as usize;
+                break;
+            }
+        }
         while i < n && now[i] != was[i] {
             i += 1;
         }
@@ -5393,6 +5486,60 @@ mod merge_tests {
         println!("64 KiB that are the same: {:.1} us by eights, {:.1} us now", best(&eights), best(&runs));
     }
 
+    /// What the run finder costs on a page that differs in 64-byte runs (a
+    /// dirty page: write-combined stores land in whole cache lines), scalar
+    /// against AVX2, and the same look through `changed_runs` (whose choice
+    /// is `LVINUX_AVX2_DIFF`, off by default). Run with
+    /// `--ignored --nocapture`; `LVINUX_AVX2_DIFF=1` makes the third number
+    /// the vector path's.
+    #[test]
+    #[ignore]
+    fn runs_of_dirty_pages() {
+        let n = 64 << 10;
+        let was = vec![7u8; n];
+        let mut dirty = was.clone();
+        for run in 0..64 {
+            let at = run * 1024 + 13;
+            for byte in &mut dirty[at..at + 64] {
+                *byte ^= 0x55;
+            }
+        }
+        let best = |f: &dyn Fn()| {
+            (0..500)
+                .map(|_| {
+                    let t = std::time::Instant::now();
+                    f();
+                    t.elapsed().as_secs_f64() * 1e6
+                })
+                .fold(f64::MAX, f64::min)
+        };
+        let scalar = || {
+            drop(std::hint::black_box(super::changed_runs_scalar(
+                std::hint::black_box(&dirty),
+                std::hint::black_box(&was),
+            )))
+        };
+        let chosen = || drop(std::hint::black_box(changed_runs(std::hint::black_box(&dirty), std::hint::black_box(&was))));
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 was just detected.
+            let runs = unsafe { super::changed_runs_avx2(&dirty, &was) };
+            assert_eq!(runs, super::changed_runs_scalar(&dirty, &was));
+            let vector = || drop(std::hint::black_box(unsafe {
+                super::changed_runs_avx2(std::hint::black_box(&dirty), std::hint::black_box(&was))
+            }));
+            println!(
+                "64 KiB dirty in {} runs: {:.1} us scalar, {:.1} us AVX2, {:.1} us changed_runs (LVINUX_AVX2_DIFF)",
+                runs.len(),
+                best(&scalar),
+                best(&vector),
+                best(&chosen)
+            );
+            return;
+        }
+        println!("64 KiB dirty in 64 runs: {:.1} us scalar; no AVX2 on this processor", best(&scalar));
+    }
+
     #[test]
     fn word_runs_are_the_dword_runs() {
         let mut seed = 7u32;
@@ -5485,6 +5632,101 @@ mod merge_tests {
             assert!(runs.windows(2).all(|w| w[0].0 + w[0].1 < w[1].0), "{changes:?}");
         }
         assert!(changed_runs(&[], &[]).is_empty());
+    }
+
+    /// The vector run finder holds exactly what the scalar one does, over
+    /// every edge shape and a deterministic fuzz (the reference fork's #899
+    /// parity test): the run lists are equal, not merely covering the same
+    /// bytes.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn changed_runs_avx2_holds_the_scalar_runs() {
+        use super::{changed_runs_avx2, changed_runs_scalar};
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            eprintln!("no AVX2 on this processor: nothing to compare");
+            return;
+        }
+        // SAFETY: AVX2 was just detected.
+        let avx2 = |now: &[u8], was: &[u8]| unsafe { changed_runs_avx2(now, was) };
+        let both = |now: &[u8], was: &[u8], tag: &str| {
+            assert_eq!(avx2(now, was), changed_runs_scalar(now, was), "{tag}");
+        };
+        // Every length to a vector and a bit past it: equal, all different,
+        // alternating, and one byte each at the first and the last.
+        for len in 0..=64usize {
+            let same = vec![0x5Au8; len];
+            both(&same, &same, &format!("equal {len}"));
+            let flipped: Vec<u8> = same.iter().map(|b| !b).collect();
+            both(&flipped, &same, &format!("all differ {len}"));
+            let alternating: Vec<u8> = (0..len).map(|i| if i % 2 == 0 { 0x5A } else { 0xA5 }).collect();
+            both(&alternating, &same, &format!("alternating {len}"));
+            if len > 0 {
+                for at in [0, len - 1] {
+                    let mut one = same.clone();
+                    one[at] ^= 0x41;
+                    both(&one, &same, &format!("one at {at}/{len}"));
+                }
+            }
+        }
+        // A byte that differs alone at each place in and around a 32-byte
+        // vector: the differing-skip and equal-skip edges.
+        for len in [32usize, 33, 63, 64, 65, 96, 97, 300] {
+            let base = vec![0x11u8; len];
+            for at in [0, 1, 15, 31, 32, 33, 47, 63, 64, 65, 95, 96, 299] {
+                if at >= len {
+                    continue;
+                }
+                let mut now = base.clone();
+                now[at] ^= 0xFF;
+                both(&now, &base, &format!("one in 32 at {at}/{len}"));
+            }
+        }
+        // Unequal slice lengths: both stop at the shorter.
+        let (short, long) = (vec![1u8; 40], vec![2u8; 96]);
+        both(&short, &long, "short first");
+        both(&long, &short, "long first");
+        // Deterministic fuzz: sparse runs, alternating dwords, one long run
+        // crossing many vectors, and identical buffers, up to a few KiB.
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for case in 0..64 {
+            let len = 4096 - (case % 33);
+            let was: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            let mut now = was.clone();
+            match case % 4 {
+                0 => {
+                    for _ in 0..12 {
+                        let off = next() as usize % len;
+                        let run = (1 + next() as usize % 64).min(len - off);
+                        for byte in &mut now[off..off + run] {
+                            *byte ^= 1;
+                        }
+                    }
+                }
+                1 => {
+                    for at in (0..len).step_by(4) {
+                        now[at] ^= 0x0F;
+                        if at + 1 < len {
+                            now[at + 1] ^= 0xF0;
+                        }
+                    }
+                }
+                2 => {
+                    let off = 17 + case % 31;
+                    let end = len - 19;
+                    for byte in &mut now[off..end] {
+                        *byte = byte.wrapping_add(1);
+                    }
+                }
+                _ => {}
+            }
+            both(&now, &was, &format!("fuzz case {case}"));
+        }
     }
 }
 
@@ -6236,6 +6478,16 @@ impl Shadow {
         self.place.is_some()
     }
 
+    /// Whether the copy's bytes are not taken from title memory by the copy
+    /// machinery: title memory itself is the card's side (in place,
+    /// [`Shadow::placed`]), or the heap's fed buffer is, which the title's
+    /// announcements fill ([`Shadow::fed`], `crate::host::heapfeed`). Such a
+    /// copy copies nothing up and nothing back; what is declared written by
+    /// shaders is still declared, for the late waits.
+    fn not_a_mirror(&self) -> bool {
+        self.place.is_some() || self.fed
+    }
+
     /// Offset of a title address from the buffer's start.
     pub(crate) fn offset(&self, address: u64) -> u64 {
         address - self.start + self.place.as_ref().map_or(0, |place| place.1)
@@ -6260,12 +6512,32 @@ impl Shadow {
         shadow
     }
 
+    /// The heap feed's one buffer as the copy of title memory `[start,
+    /// start + len)` (`crate::host::heapfeed`, `LVINUX_HEAP_FEED=1`):
+    /// `buffer` is the fed buffer in the card's memory, at `gpu` for title
+    /// address `start`, and its bytes are fed from title memory as the title
+    /// announces them. The copy's CPU side is title memory itself, so what
+    /// reads it and what the feed takes are the same bytes; the copy
+    /// machinery copies nothing up ([`Shadow::not_a_mirror`]), nothing is
+    /// placed in the card's memory and nothing is write-watched.
+    #[cfg(feature = "diagnostics")]
+    fn fed(buffer: ID3D12Resource, gpu: u64, start: u64, len: u64) -> Shadow {
+        let mut shadow = Shadow::new(buffer, start as *mut u8, gpu, start, len);
+        *shadow.watched.get_mut() = NOT_WATCHED;
+        shadow.fed = true;
+        shadow
+    }
+
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let len = len.min(self.start + self.len - address);
         #[cfg(feature = "diagnostics")]
         crate::facewatch::asked(self.face_side(), address, len);
+        // The heap's check: what this list's binds read of the graphics heap
+        // is compared with the model at submission (`crate::heapfeed`).
+        #[cfg(feature = "diagnostics")]
+        list.note_heap_read(address, len);
         list.defer_refresh(self, address as usize, len as usize);
         self.forward(address, len, |before, address, len| before.refresh(list, address, len));
     }
@@ -6343,7 +6615,9 @@ impl Shadow {
     /// make the caller rebuild more often, never skip a build it needed.
     #[allow(dead_code)] // the BLAS-skip cache (a later wave) is its caller
     pub(crate) fn revision(&self, address: u64, len: u64) -> Option<u64> {
-        if len == 0 || self.place.is_some() || self.mapped {
+        // A fed copy's revision does not move when the feed carries bytes
+        // into it: its callers must never skip a build on it.
+        if len == 0 || self.not_a_mirror() || self.mapped {
             return None;
         }
         let end = self.start.checked_add(self.len)?;
@@ -6399,6 +6673,7 @@ impl Shadow {
             mapped: false,
             place: None,
             place_keep: None,
+            fed: false,
             fallback: (0, crate::residency::Fallback::ViewCopy),
             before_me: Mutex::default(),
             taken_over: Default::default(),
@@ -6456,12 +6731,13 @@ impl Shadow {
         self.forward(address, len, |before, address, len| before.gpu_writes(list, address, len));
         #[cfg(feature = "diagnostics")]
         crate::facewatch::wrote(self.face_side(), address, len);
-        // In place the shaders write title memory itself: no snapshot, no
+        // In place the shaders write title memory itself, and in the fed
+        // buffer what they write is the copy the card reads: no snapshot, no
         // compare, nothing to copy back, and no wait on its account.
         // shortcut: another host copy of the same bytes (a title buffer
         // inside this one with a copy of its own, a texture in it) is not
         // told: the card's writes are not seen by write watching.
-        if self.place.is_some() {
+        if self.not_a_mirror() {
             list.note_batch_write(address, len);
             // In place the shaders write title memory itself: no snapshot, no compare and nothing
             // to copy back. The range is still declared, so the copy machinery and the late waits
@@ -6524,7 +6800,7 @@ impl Shadow {
     /// ([`title_memory_gpu_readonly`]) when `LVINUX_GPU_RO_SKIP` is enabled.
     pub(crate) fn shader_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64, pipeline: usize) {
         let _ = pipeline;
-        if self.place.is_some() {
+        if self.not_a_mirror() {
             list.note_batch_write(address, len);
             return;
         }
@@ -6636,7 +6912,7 @@ impl Shadow {
     /// memory (fresh snapshots cost ~2.3 million page faults per world
     /// frame).
     pub(crate) fn writing(&self, address: usize, len: usize) {
-        if self.place.is_some() {
+        if self.not_a_mirror() {
             return;
         }
         // A window made tile by tile (`crate::shadow::sparse`): the tiles
@@ -6791,7 +7067,7 @@ impl Shadow {
     /// [`Shadow::copy_back`]; `found`, if given, is the pieces of the range
     /// that differ from the snapshot, found beforehand ([`find_all`]).
     pub(crate) fn copy_back_with(&self, address: usize, len: usize, found: Option<Vec<(usize, usize)>>) -> usize {
-        if self.place.is_some() {
+        if self.not_a_mirror() {
             return 0;
         }
         let snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
@@ -7016,7 +7292,7 @@ impl Shadow {
     pub(crate) fn copy_back_done(&self, ranges: &[(usize, usize)]) {
         #[cfg(feature = "diagnostics")]
         crate::facewatch::landed(self.face_side(), ranges);
-        if self.place.is_some() {
+        if self.not_a_mirror() {
             return;
         }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -7441,8 +7717,11 @@ impl Shadow {
     }
 
     fn update_ranges(&self, address: usize, len: usize) -> usize {
-        // In place: the card reads title memory itself.
-        if self.place.is_some() {
+        // In place the card reads title memory itself; a fed copy's bytes are
+        // fed as the title announces them. Neither copies anything up here
+        // (and a fed copy's CPU side is title memory, which must never be
+        // copied onto itself).
+        if self.not_a_mirror() {
             return 0;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -7489,7 +7768,7 @@ impl Shadow {
     /// The bytes a flush should submit for this reference. With writes in
     /// flight the regular update still resolves the gaps under the copy lock.
     pub(crate) fn refresh_span(&self, from: usize, to: usize) -> Option<(usize, usize)> {
-        if self.place.is_some() {
+        if self.not_a_mirror() {
             return None;
         }
         let start = self.start as usize;
@@ -7509,7 +7788,7 @@ impl Shadow {
     /// nothing, and knows it without asking anything
     /// (`crate::watch::nothing_new`). `false` if it would have to ask.
     pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
-        if self.place.is_some() {
+        if self.not_a_mirror() {
             return true;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -7549,7 +7828,7 @@ impl Shadow {
     /// with others'. Notes copied out can only be older than the copy's, so
     /// the answer can only be `false` more often.
     fn new_look(&self, from: usize, to: usize) -> Result<(usize, usize, Vec<u64>, u64), bool> {
-        if self.place.is_some() {
+        if self.not_a_mirror() {
             return Err(true);
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -7578,7 +7857,7 @@ impl Shadow {
     /// common (no pending shader writes) path.
     #[allow(dead_code)] // the lock-free ask, not wired into the sweep yet
     pub(crate) fn nothing_new_with(&self, ahead: &[(usize, usize)], address: usize, len: usize) -> bool {
-        if self.place.is_some() {
+        if self.not_a_mirror() {
             return true;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -8278,7 +8557,7 @@ impl Shadow {
     /// is declared written by it, and its sends are taken.
     pub(crate) fn placed_copy(&self, address: usize, bytes: &[u8]) {
         let (from, to) = self.inside(address, bytes.len());
-        if from >= to || self.place.is_some() {
+        if from >= to || self.not_a_mirror() {
             return;
         }
         let bytes = &bytes[self.start as usize + from - address..][..to - from];
@@ -9269,6 +9548,40 @@ pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
     Some((key.0, entry.end - key.0))
 }
 
+/// The registered title buffer that covers `[from, to)`, as (start,
+/// length): the graphics heap's one title buffer over the parts the heap
+/// events' hooks name (`crate::heapfeed::flip_state`). None if no single
+/// registered buffer covers the range.
+#[cfg(any(test, feature = "diagnostics"))]
+pub(crate) fn covering(from: u64, to: u64) -> Option<(u64, u64)> {
+    if from >= to {
+        return None;
+    }
+    let state = buffers_read();
+    let key = find_buffer(&state.map, state.max_size(), from, to)?;
+    let entry = state.map.get(&key)?;
+    (entry.end >= to).then(|| (key.0, entry.end - key.0))
+}
+
+/// Whether the title buffer `[start, start + span)` already has a copy placed
+/// in the title's own memory (port #1 or in place, [`Shadow::place`]), which
+/// the heap's feed must not also feed (`target/heap-feed-plan.md` §3.6): one
+/// card-side copy per range, one source of truth. None: no single registered
+/// buffer is exactly that range. Asked once by `crate::host::heapfeed::fill`,
+/// before the feed's lock is taken (the lookup path takes this registry's lock
+/// and then the feed's, `copy_for`).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn placed_in_title(start: u64, span: u64) -> Option<bool> {
+    let end = start.checked_add(span)?;
+    let state = buffers_read();
+    let key = find_buffer(&state.map, state.max_size(), start, end)?;
+    if key.0 != start {
+        return None;
+    }
+    let entry = state.map.get(&key)?;
+    Some(entry.shadow.as_ref().is_some_and(|shadow| shadow.place.is_some()))
+}
+
 /// Title memory `[at, at + len)` is about to show something else or be
 /// given up: what is in place there (`crate::inplace`) is taken out of the
 /// tables, so that the next ask makes a copy or opens the memory anew, and
@@ -9599,6 +9912,20 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
     };
     if entry.shadow.is_none() {
         let len = entry.end - key.0;
+        // The heap's feed (`crate::host::heapfeed`, `LVINUX_HEAP_FEED=1`):
+        // the title's graphics heap is one buffer in the card's memory,
+        // fed from title memory as the title announces each range. Its copy
+        // is that buffer itself, so binds view it directly; it is never
+        // placed in the card's memory and nothing about it is write-watched
+        // (`Shadow::fed`). Only the entry that is the heap itself is fed: an
+        // entry starting inside it (a separately registered title buffer)
+        // keeps the old path, its own copy of the same bytes.
+        #[cfg(feature = "diagnostics")]
+        if let Some((buffer, gpu)) = crate::host::heapfeed::copy_for(key.0, len) {
+            let shadow = Arc::new(Shadow::fed(buffer, gpu, key.0, len));
+            entry.shadow = Some(shadow);
+            return BufferHit::Found(entry.shadow.clone());
+        }
         // Rounded up so that views ending in the buffer's last 256 bytes fit.
         // Shaders write some buffers (unordered access), so not upload memory.
         let size = len.next_multiple_of(1 << 16);

@@ -40,6 +40,30 @@
 //!   replaces it, that entry's buffer is kept on the list, and it is passed as
 //!   `SourceAccelerationStructureData`, which DXR lets differ from the
 //!   destination.
+//! - `LVINUX_AS_POOL=1` (off): the buffer of a TLAS that has been retired past
+//!   the last submission that could read it is kept, by size, and the next
+//!   TLAS build takes the smallest one big enough instead of creating a new
+//!   committed buffer. With `LVINUX_HW_RT_TLAS_FRESH=1` (a buffer of its own
+//!   per build) run #5 measured 30,849 TLAS buffers of 4 MiB = 120.5 GiB of
+//!   create/delete churn in 8.5 minutes, ~59 a second around the fault
+//!   (target/mapping-churn-plan.md §1), and on 2026-12-07 the NVIDIA module
+//!   died in its own mapping tree with the card 1,983 MB over its budget
+//!   (the trace appended to that plan). A buffer enters the pool only where
+//!   it would have been freed — the retire queue's fence plus burial lag
+//!   ([`crate::host::retire`]) — so a new build still gets a buffer no
+//!   submission in flight can name, and every buffer was already past the
+//!   last submission that could read the structure it held: the reason
+//!   `TLAS_FRESH` exists is kept, not weakened. A pooled buffer also carries
+//!   the `BlasRefs` of its last build ([`PooledAs`]): a descriptor slot is
+//!   rewritten in place and a submission in flight may read the new value
+//!   before the new build has run, so the stale top level the buffer holds
+//!   must name only live BLAS buffers, never freed memory. BLAS buffers are
+//!   not pooled: `BlasRefs` and `Shown` clones outlive the [`HostAs`] and may
+//!   still be read by a TLAS or table in flight, which a pooled buffer handed
+//!   to a new build would break. The pool is capped by kind and by size
+//!   bucket, and it drains while the card is at or over the budget the pools
+//!   are sized from; `ASMADE`/`ASREUSED` by kind, and what the pool kept and
+//!   let go, are on the `hardware RT inputs` report line with it.
 //! - the periodic report carries the extrema of the quant24 geometry decoded
 //!   since the last line — the widest AABB any one geometry spanned, and the
 //!   largest |component|, each with the console vertex buffer that gave it
@@ -800,6 +824,219 @@ fn word_at(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
 }
 
+/// The `N` bytes of title memory at `addr` as title memory holds them now
+/// ([`crate::host::read_into`]: a view the runtime keeps in its books alone
+/// is read there, no view of the host's made), `None` if they are not all
+/// there.
+fn title_bytes_fixed<const N: usize>(addr: u64) -> Option<[u8; N]> {
+    if addr == 0 {
+        return None;
+    }
+    let mut out = [0u8; N];
+    crate::host::read_into(addr as *const u8, &mut out).then_some(out)
+}
+
+/// The most of title memory one stamp copies out: a header that is not one
+/// asks for more than any meshlet buffer has.
+const MAX_TITLE_READ: u64 = 256 << 20;
+
+/// The most a stamp's scratch buffer keeps between uses.
+const STAMP_SCRATCH_KEEP: usize = 4 << 20;
+
+thread_local! {
+    /// The copy a stamp is taken over ([`with_title_scratch`]): kept between
+    /// stamps unless it grew past [`STAMP_SCRATCH_KEEP`].
+    static STAMP_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The `len` bytes of title memory at `addr` as they are now, handed to `f`
+/// ([`crate::host::read_into`] into a thread-local scratch buffer, so a
+/// recheck every 16 frames does not allocate); `None` if they are not all
+/// there.
+fn with_title_scratch<R>(addr: u64, len: u64, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+    if addr == 0 || len == 0 || len > MAX_TITLE_READ {
+        return None;
+    }
+    let n = usize::try_from(len).ok()?;
+    STAMP_SCRATCH.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if buf.len() < n {
+            buf.resize(n, 0);
+        }
+        let read = crate::host::read_into(addr as *const u8, &mut buf[..n]);
+        let out = read.then(|| f(&buf[..n]));
+        if buf.capacity() > STAMP_SCRATCH_KEEP {
+            buf.clear();
+            buf.shrink_to(STAMP_SCRATCH_KEEP);
+        }
+        out
+    })
+}
+
+/// A 64-bit stamp of bytes, fed in pieces: the same for the same bytes
+/// however they are split. Not for an adversary; to tell whether title
+/// memory still holds what a decode read ([`meshlet_stamp`]).
+fn stamp_of<'a>(pieces: impl IntoIterator<Item = &'a [u8]>) -> u64 {
+    const P1: u64 = 0x9E37_79B1_85EB_CA87;
+    const P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
+    const P3: u64 = 0x1656_67B1_9E37_79F9;
+    let mut state: u64 = 0x243F_6A88_85A3_08D3;
+    let mut total: u64 = 0;
+    let mut tail = [0u8; 8];
+    let mut tail_len = 0usize;
+    let mut mix = |w: u64| {
+        state ^= w.wrapping_mul(P2);
+        state = state.rotate_left(31).wrapping_mul(P1);
+    };
+    for mut p in pieces {
+        total = total.wrapping_add(p.len() as u64);
+        if tail_len > 0 {
+            let need = 8 - tail_len;
+            if p.len() < need {
+                tail[tail_len..tail_len + p.len()].copy_from_slice(p);
+                tail_len += p.len();
+                continue;
+            }
+            tail[tail_len..8].copy_from_slice(&p[..need]);
+            mix(u64::from_le_bytes(tail));
+            tail_len = 0;
+            p = &p[need..];
+        }
+        for c in p.chunks_exact(8) {
+            let word: [u8; 8] = c.try_into().expect("a chunk of 8");
+            mix(u64::from_le_bytes(word));
+        }
+        let rem = p.chunks_exact(8).remainder();
+        if !rem.is_empty() {
+            tail[..rem.len()].copy_from_slice(rem);
+            tail_len = rem.len();
+        }
+    }
+    if tail_len > 0 {
+        tail[tail_len..].fill(0);
+        mix(u64::from_le_bytes(tail));
+    }
+    state ^= total.wrapping_mul(P3);
+    state ^= state >> 33;
+    state = state.wrapping_mul(P2);
+    state ^= state >> 29;
+    state = state.wrapping_mul(P3);
+    state ^ (state >> 32)
+}
+
+/// The stamp ([`stamp_of`]) of the `len` bytes title memory holds now from
+/// `ib_va & !3` on, `None` if they are not all there.
+fn meshlet_stamp(ib_va: u64, len: u64) -> Option<u64> {
+    with_title_scratch(ib_va & !3, len, |bytes| stamp_of([bytes]))
+}
+
+/// `LVINUX_HW_RT_MESHLET_CHECK` (on unless `0`; from VIctory-SandBar
+/// d8c4d262): a decoded meshlet index buffer found in the cache
+/// ([`HwRtManager::cached_meshlet_ib`]) is used only while title memory
+/// still holds the bytes it was decoded from (their stamp, looked at once a
+/// frame), else decoded again in its place; and the stamp is part of a
+/// refit's topology ([`refit_topology`]), so a buffer the title wrote anew
+/// at the same address is built, not refitted from the old triangles. The
+/// cache is keyed by address and was let go only when title memory was
+/// unmapped, never when the title's own allocators gave the address to
+/// another mesh or wrote the buffer again. `=0`: as before. Counted
+/// ([`MESHLET_LOOKS`]).
+fn meshlet_check() -> bool {
+    crate::toggled!("LVINUX_HW_RT_MESHLET_CHECK")
+}
+
+/// Full-buffer meshlet recheck cadence (frames): the 16-byte header is
+/// verified every frame, and a full-buffer stamp check runs every
+/// `MESHLET_FULL_RECHECK_FRAMES` frames (or every frame when
+/// `LVINUX_HW_RT_MESHLET_CHECK=always`).
+const MESHLET_FULL_RECHECK_FRAMES: u64 = 16;
+
+fn meshlet_check_always() -> bool {
+    static ALWAYS: OnceLock<bool> = OnceLock::new();
+    *ALWAYS.get_or_init(|| {
+        std::env::var("LVINUX_HW_RT_MESHLET_CHECK")
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("always"))
+    })
+}
+
+/// Since the start, decodes found in the cache with [`meshlet_check`]:
+/// trusted (title memory looked at earlier in the frame), found the same,
+/// found changed (refused and decoded again). The same refusal is the
+/// dedicated `SANITY` 8 counter ([`meshlet_entry_counted`]), which the
+/// report line prints as "meshlet IB revalidations refused".
+static MESHLET_LOOKS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Whether a decode found in the cache still matches title memory: its
+/// 16-byte header must, every frame; and when the full check is due, the
+/// stamp of every byte the decode read must too. `now`/`now_stamp` are what
+/// title memory holds now; a header that cannot be read is a mismatch.
+fn meshlet_entry_still(
+    head16: &[u8; 16],
+    now: Option<[u8; 16]>,
+    need_full: bool,
+    now_stamp: Option<u64>,
+    stamp: u64,
+) -> bool {
+    now == Some(*head16) && (!need_full || now_stamp == Some(stamp))
+}
+
+/// [`meshlet_entry_still`], counting ([`SANITY`] 8) a refusal: a cached
+/// decode that failed the header/stamp revalidation and is decoded again in
+/// its place (the evidence for stale decodes).
+fn meshlet_entry_counted(
+    head16: &[u8; 16],
+    now: Option<[u8; 16]>,
+    need_full: bool,
+    now_stamp: Option<u64>,
+    stamp: u64,
+) -> bool {
+    let still = meshlet_entry_still(head16, now, need_full, now_stamp, stamp);
+    if !still {
+        SANITY[8].fetch_add(1, Ordering::Relaxed);
+    }
+    still
+}
+
+/// `LVINUX_HW_RT_TX_MISSING_OUT` (on unless `0`; from VIctory-SandBar
+/// 18f73068): a geometry whose transform could be read neither when the
+/// title asked nor through a copy on the card is given inactive in its
+/// place; before it was built with no transform, the identity, at the origin
+/// of its BLAS instead of where the title put it. Counted ([`SANITY`] 7).
+fn tx_missing_out() -> bool {
+    crate::toggled!("LVINUX_HW_RT_TX_MISSING_OUT")
+}
+
+/// What a geometry whose transform could not be read is given under
+/// [`tx_missing_out`]: `None` (inactive in its place) when the switch is on,
+/// else D3D12's identity transform (`0`).
+fn missing_transform_out(out: bool) -> Option<u64> {
+    (!out).then_some(0)
+}
+
+/// What a geometry is given for its transform: the transform the read gave,
+/// unchanged, or [`missing_transform_out`] when it could not be read. A
+/// readable transform is never dropped by the switch.
+fn transform_out(read: Option<u64>, out: bool) -> Option<u64> {
+    read.or_else(|| missing_transform_out(out))
+}
+
+/// The topology a refit must find the same ([`GeomKey`]): the title's index
+/// buffer, and for a decoded meshlet buffer the stamp of the bytes decoded
+/// XORed in (`content`, `0` without [`meshlet_check`]). A meshlet buffer the
+/// title wrote anew at the same address is another topology: built again,
+/// not refitted.
+fn refit_topology(indexed: bool, index_buffer: u64, content: u64) -> u64 {
+    if indexed { index_buffer ^ content } else { 0 }
+}
+
+/// [`refit_topology`] of a meshlet buffer whose stamp arrives with the
+/// list's submission ([`LateFill`]): `None` when the fill gave no stamp
+/// (unreadable, or too large a span), which forces a build rather than
+/// trusting a stale address.
+fn late_topology(index_buffer: u64, content: u64) -> Option<u64> {
+    (content != 0).then(|| refit_topology(true, index_buffer, content))
+}
+
 /// How the BLAS inputs were read since the start: by copies, in place
 /// (switch off or a copy refused), for the report line.
 static SOFT_READ_STATS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -891,7 +1128,10 @@ fn align_stage(stage: &mut Vec<u8>) -> u64 {
 
 /// Decodes the title's meshlet-compressed index buffer (`IndexFormat == 53`,
 /// `DXGI_FORMAT_R16_TYPELESS`) into standard `DXGI_FORMAT_R16_UINT` indices
-/// appended into `stage`.
+/// appended into `stage`. Also gives the title memory it read, from
+/// `ib_va & !3` on (the header, meshlets and packed triangles, then the
+/// vertex indices as far as the triangles reach), and with `need_stamp` its
+/// stamp ([`stamp_of`]; 0 without).
 ///
 /// Format (verified against `XboxBvhBuilder.dll::LoadTriangles`):
 /// - `[0..4]`: `num_meshlets = w0 & 0x1FFFF`
@@ -901,21 +1141,26 @@ fn align_stage(stage: &mut Vec<u8>) -> u64 {
 /// - `[packed_tris_off .. packed_tris_off + num_packed_tris*4]`: 4-byte packed
 ///   triangles `(i0_loc:7, i1_loc:7, i2_loc:7, meshlet_id:11)`
 /// - `[vertex_indices_off ..]`: `u16` vertex indices referenced by `base_vi + i_loc`
+///
+/// The answer is `(where the triangles went in `stage`, how many indices,
+/// the bytes of title memory read from `ib_va & !3` on, their stamp)`.
 fn decode_title_meshlet_ib(
     ib_va: u64,
     icount: u32,
     vertex_count: u32,
     flip_winding: bool,
+    need_stamp: bool,
     stage: &mut Vec<u8>,
-) -> Option<(u64, u32)> {
+) -> Option<(u64, u32, u64, u64)> {
     if soft_reads()
-        && let Some(done) = decode_title_meshlet_ib_read(ib_va, icount, vertex_count, flip_winding, stage)
+        && let Some(done) =
+            decode_title_meshlet_ib_read(ib_va, icount, vertex_count, flip_winding, need_stamp, stage)
     {
         soft_read_noted(true);
         return done;
     }
     soft_read_noted(false);
-    decode_title_meshlet_ib_in_place(ib_va, icount, vertex_count, flip_winding, stage)
+    decode_title_meshlet_ib_in_place(ib_va, icount, vertex_count, flip_winding, need_stamp, stage)
 }
 
 /// [`decode_title_meshlet_ib_in_place`] from copies ([`read_title`]): `None`
@@ -926,8 +1171,9 @@ fn decode_title_meshlet_ib_read(
     icount: u32,
     vertex_count: u32,
     flip_winding: bool,
+    need_stamp: bool,
     stage: &mut Vec<u8>,
-) -> Option<Option<(u64, u32)>> {
+) -> Option<Option<(u64, u32, u64, u64)>> {
     let ib = ib_va & !3;
     let req_tris = icount / 3;
     if ib == 0 || req_tris == 0 || vertex_count == 0 {
@@ -946,7 +1192,15 @@ fn decode_title_meshlet_ib_read(
     let packed_tris_off = 12usize.checked_add((num_meshlets as usize).checked_mul(16)?)?;
     let used_end = packed_tris_off.checked_add((tris as usize).checked_mul(4)?)?;
     let vertex_indices_off = (packed_tris_off as u64).checked_add(u64::from(num_packed_tris).checked_mul(4)?)?;
-    let body = read_title(ib, used_end)?;
+    // A stamp ([`meshlet_stamp`]) is one contiguous span from the header to
+    // the last vertex index read: with one asked for, the packed triangles
+    // past `tris` are copied too (the read in place already requires the
+    // whole body readable). A header that is not one asks for more than
+    // [`MAX_TITLE_READ`]: then the decode still gives its triangles, without
+    // a stamp (the caller forces a build rather than trusting the address).
+    let stamping = need_stamp && vertex_indices_off <= MAX_TITLE_READ;
+    let body_len = if stamping { usize::try_from(vertex_indices_off).ok()? } else { used_end };
+    let body = read_title(ib, body_len)?;
     let base_of = |meshlet_id: u32| {
         let m_off = 12 + meshlet_id as usize * 16;
         let (m0, m1) = (word_at(&body, m_off), word_at(&body, m_off + 4));
@@ -974,7 +1228,7 @@ fn decode_title_meshlet_ib_read(
         read_title(vi_addr, reach as usize * 2)?
     };
     let vi_at = |i: u32| u16::from_le_bytes([vi[i as usize * 2], vi[i as usize * 2 + 1]]);
-    Some(Some(meshlet_triangles(
+    let (stage_off, decoded) = meshlet_triangles(
         ib_va,
         tris,
         num_meshlets,
@@ -985,7 +1239,10 @@ fn decode_title_meshlet_ib_read(
         |t| word_at(&body, packed_tris_off + t * 4),
         base_of,
         vi_at,
-    )))
+    );
+    let source = if stamping { vertex_indices_off + vi.len() as u64 } else { 0 };
+    let stamp = if stamping { stamp_of([&body[..], &vi[..]]) } else { 0 };
+    Some(Some((stage_off, decoded, source, stamp)))
 }
 
 /// [`decode_title_meshlet_ib`] read in place, after [`title_readable`].
@@ -994,8 +1251,9 @@ fn decode_title_meshlet_ib_in_place(
     icount: u32,
     vertex_count: u32,
     flip_winding: bool,
+    need_stamp: bool,
     stage: &mut Vec<u8>,
-) -> Option<(u64, u32)> {
+) -> Option<(u64, u32, u64, u64)> {
     let ib = ib_va & !3;
     let req_tris = icount / 3;
     if ib == 0 || req_tris == 0 || vertex_count == 0 || !title_readable(ib, 12) {
@@ -1028,7 +1286,28 @@ fn decode_title_meshlet_ib_in_place(
     let base_ptr = ib as *const u8;
     let packed_ptr = (ib + packed_tris_off) as *const u32;
     let vi_ptr = vi_addr as *const u16;
-    Some(meshlet_triangles(
+    let base_of = |meshlet_id: u32| {
+        let m_off = 12usize + (meshlet_id as usize) * 16;
+        // SAFETY: `meshlet_id < num_meshlets` is inside `[12, packed_tris_off)`.
+        unsafe {
+            let mp = base_ptr.add(m_off).cast::<u32>();
+            let (m0, m1) = (mp.read_unaligned(), mp.add(1).read_unaligned());
+            ((m0 << 2) & 0x1_0000) | (m1 & 0xFFFF)
+        }
+    };
+    // The vertex indices the triangles reach, for the stamp: the same scan
+    // the read from copies makes.
+    let mut reach = 0u32;
+    for t in 0..tris as usize {
+        // SAFETY: `title_readable(ib, vertex_indices_off)` covers every packed triangle.
+        let packed = unsafe { packed_ptr.add(t).read_unaligned() };
+        let meshlet_id = (packed >> 21) & 0x7FF;
+        if meshlet_id < num_meshlets {
+            let max_loc = (packed & 0x7F).max((packed >> 7) & 0x7F).max((packed >> 14) & 0x7F);
+            reach = reach.max(base_of(meshlet_id) + max_loc + 1);
+        }
+    }
+    let (stage_off, decoded) = meshlet_triangles(
         ib_va,
         tris,
         num_meshlets,
@@ -1038,19 +1317,33 @@ fn decode_title_meshlet_ib_in_place(
         stage,
         // SAFETY: `title_readable(ib, vertex_indices_off)` covers all packed tris.
         |t| unsafe { packed_ptr.add(t).read_unaligned() },
-        |meshlet_id| {
-            let m_off = 12usize + (meshlet_id as usize) * 16;
-            // SAFETY: `meshlet_id < num_meshlets` is inside `[12, packed_tris_off)`.
-            unsafe {
-                let mp = base_ptr.add(m_off).cast::<u32>();
-                let (m0, m1) = (mp.read_unaligned(), mp.add(1).read_unaligned());
-                ((m0 << 2) & 0x1_0000) | (m1 & 0xFFFF)
-            }
-        },
+        base_of,
         // SAFETY: `base_vi + max_loc < max_vi_u16s` is checked by the loop
         // before each read (`readable_len` counted those u16s).
         |i| unsafe { vi_ptr.add(i as usize).read_unaligned() },
-    ))
+    );
+    // The stamp of what was read: the body up to the vertex indices, then as
+    // many indices as the triangles reach and the pages hold (the copy can
+    // fail if the mapping changed between the count and the copy: then no
+    // stamp, and the caller forces a build rather than trusting the address).
+    // A body past [`MAX_TITLE_READ`] is not stamped.
+    let stamping = need_stamp && vertex_indices_off <= MAX_TITLE_READ;
+    let (source, stamp) = if stamping {
+        let vi_len = u64::from(reach.min(max_vi_u16s as u32)) * 2;
+        let body = usize::try_from(vertex_indices_off).ok().and_then(|len| read_title(ib, len));
+        let vi = if vi_len == 0 {
+            Some(Vec::new())
+        } else {
+            usize::try_from(vi_len).ok().and_then(|len| read_title(vi_addr, len))
+        };
+        match (body, vi) {
+            (Some(body), Some(vi)) => (vertex_indices_off + vi_len, stamp_of([&body[..], &vi[..]])),
+            _ => (0, 0),
+        }
+    } else {
+        (0, 0)
+    };
+    Some((stage_off, decoded, source, stamp))
 }
 
 /// One meshlet index buffer's triangles, from whatever holds its bytes:
@@ -1420,6 +1713,33 @@ const LEASE_MIN: u64 = 64 << 10;
 /// The most bytes of pieces given back kept for the next builds; past it a
 /// piece given back is let go.
 const LEASE_SPARE: u64 = 256 << 20;
+/// The cap while the card is over its budget (target/mapping-churn-plan.md
+/// §4.2(a)): enough for the pieces a build in flight may still hold, not for
+/// the spares — the run had 230 MB of lease spares against the 256 MiB cap
+/// while 9,820 MB was in use of a 7,970 MB budget. Only spares the pool
+/// holds change hands: the take path and every piece a list holds are
+/// untouched.
+const LEASE_TRIM: u64 = 32 << 20;
+
+/// The cap on the pieces a reset list gives back ([`LeasePool::give`]):
+/// [`LEASE_SPARE`] while the card is within its budget, [`LEASE_TRIM`] once
+/// it is over (`used > budget`; the budget already has the headroom taken
+/// off, as [`crate::host::Host::video_memory`] returns it). `None` (no host
+/// made, or the query failed, as on a removed device): the full cap — the
+/// old behaviour, and no state to shrink spares on a guess.
+fn lease_cap(video_memory: Option<[u64; 4]>) -> u64 {
+    match video_memory {
+        Some([budget, used, ..]) if used > budget => LEASE_TRIM,
+        _ => LEASE_SPARE,
+    }
+}
+
+/// The card's memory as the lease trim weighs it, read from the host if it
+/// has been made (never makes it): one DXGI query per piece given back, on
+/// the thread resetting the list, before the lease lock is taken.
+fn lease_video_memory() -> Option<[u64; 4]> {
+    crate::host::host_made().and_then(|host| host.video_memory())
+}
 
 /// Pieces of card memory for the structure builds' scratch, instances and
 /// sanitised copies, by size (powers of two from [`LEASE_MIN`]). A piece
@@ -1431,11 +1751,17 @@ const LEASE_SPARE: u64 = 256 << 20;
 struct LeasePool<T> {
     free: Vec<(u64, T)>,
     free_bytes: u64,
+    /// Pieces given back while the trimmed cap was in force ([`LEASE_TRIM`]),
+    /// and what it let go then — spares it evicted and pieces it turned
+    /// away — the extra churn the trim made, for the report line. The full
+    /// cap's refusals are the old path and are not counted.
+    trimmed: u64,
+    trimmed_away: u64,
 }
 
 impl<T> LeasePool<T> {
     const fn new() -> Self {
-        Self { free: Vec::new(), free_bytes: 0 }
+        Self { free: Vec::new(), free_bytes: 0, trimmed: 0, trimmed_away: 0 }
     }
 
     /// The size of the piece that holds `bytes`.
@@ -1451,16 +1777,86 @@ impl<T> LeasePool<T> {
         Some(piece)
     }
 
-    /// `piece` (of size `bucket`) given back; returned when the spare
-    /// pieces are at their most, to be let go.
-    fn give(&mut self, bucket: u64, piece: T) -> Option<T> {
-        if self.free_bytes + bucket > LEASE_SPARE {
-            return Some(piece);
+    /// The free pieces by bucket, smallest first: `(size, count)` for every
+    /// size that has one. From `free` itself, so the histogram cannot say
+    /// something the pool does not hold.
+    fn buckets(&self) -> Vec<(u64, u64)> {
+        let mut out: Vec<(u64, u64)> = Vec::new();
+        for &(bucket, _) in &self.free {
+            let mut found = false;
+            for entry in &mut out {
+                if entry.0 == bucket {
+                    entry.1 += 1;
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                out.push((bucket, 1));
+            }
+        }
+        out.sort_unstable_by_key(|&(size, _)| size);
+        out
+    }
+
+    /// `piece` (of size `bucket`) given back, and whatever the pool lets go
+    /// for the caller to free. Within the budget (`cap` is the full
+    /// [`LEASE_SPARE`]) a piece is kept unless the spares are at their most
+    /// — the old path, byte for byte. Over the budget the cap is
+    /// [`LEASE_TRIM`] and it holds at once: the oldest spares go first (the
+    /// least likely to be asked for next), so the pool is at or under the
+    /// cap after this, not only once its pieces are next taken. Nothing a
+    /// list holds is touched: only what a reset list already gave back.
+    fn give(&mut self, bucket: u64, piece: T, cap: u64) -> Vec<T> {
+        let trimmed = cap < LEASE_SPARE;
+        let mut let_go = Vec::new();
+        if trimmed {
+            self.trimmed += 1;
+            while self.free_bytes + bucket > cap {
+                let Some(entry) = self.free.first() else { break };
+                let size = entry.0;
+                let (_, spare) = self.free.remove(0);
+                self.free_bytes -= size;
+                self.trimmed_away += 1;
+                let_go.push(spare);
+            }
+        }
+        if self.free_bytes + bucket > cap {
+            if trimmed {
+                self.trimmed_away += 1;
+            }
+            let_go.push(piece);
+            return let_go;
         }
         self.free_bytes += bucket;
         self.free.push((bucket, piece));
-        None
+        let_go
     }
+}
+
+/// A bucket size as the report line says it: buckets are powers of two from
+/// 64 KiB, so a whole number of megabytes or of kilobytes.
+fn bucket_text(bytes: u64) -> String {
+    if bytes >= (1 << 20) && bytes.is_multiple_of(1 << 20) {
+        format!("{}M", bytes >> 20)
+    } else {
+        format!("{}K", bytes >> 10)
+    }
+}
+
+/// The lease pool's part of the `hardware RT inputs` line after `spare MB`:
+/// the trim's counters ([`LeasePool::give`]) and the spares by bucket
+/// ([`LeasePool::buckets`]). Reads the pool only: the caller holds its lock.
+fn spare_text<T>(pool: &LeasePool<T>) -> String {
+    let mut text = format!(", trimmed {} ({} let go), spare buckets", pool.trimmed, pool.trimmed_away);
+    let buckets = pool.buckets();
+    if buckets.is_empty() {
+        text.push_str(" none");
+    }
+    for (size, count) in buckets {
+        text.push_str(&format!(" {}x{}", bucket_text(size), count));
+    }
+    text
 }
 
 /// A piece of [`LeasePool`] that a list holds until it is reset.
@@ -1475,11 +1871,18 @@ unsafe impl Send for Lease {}
 impl Drop for Lease {
     fn drop(&mut self) {
         let Some(buffer) = self.buffer.take() else { return };
-        let over = match manager() {
-            Some(mgr) => mgr.leases.lock().unwrap_or_else(|e| e.into_inner()).give(self.bucket, buffer),
-            None => Some(buffer),
+        let let_go = match manager() {
+            Some(mgr) => {
+                // The card is read here, before the lease lock: `video_memory`
+                // is a DXGI query that takes no lock of the pool (and the
+                // pool's own lock is held only for `give`), so a slow query
+                // can never serialise the give path or deadlock with it.
+                let cap = lease_cap(lease_video_memory());
+                mgr.leases.lock().unwrap_or_else(|e| e.into_inner()).give(self.bucket, buffer, cap)
+            }
+            None => vec![buffer],
         };
-        if let Some(buffer) = over {
+        for buffer in let_go {
             retire_resource(buffer);
         }
     }
@@ -1552,14 +1955,40 @@ fn blas_budget(local: u64) -> u64 {
 #[derive(Default)]
 struct Ledger {
     alive: AtomicU64,
+    /// BLAS bytes freed past their fence — the figure the `hardware RT BLAS
+    /// memory` line has always printed — and of those, evicted.
     freed: AtomicU64,
     freed_evicted: AtomicU64,
+    /// Every buffer freed past its fence, by kind ([`kind_index`]): how many
+    /// and their bytes. `freed` above stays the BLAS byte total it has always
+    /// been; TLAS buffers are not in it (they were never in the ledger), and
+    /// with `LVINUX_AS_POOL` on they are let go by the pool rather than the
+    /// retire queue. The per-kind split is the plan's §5.2
+    /// (`target/mapping-churn-plan.md`).
+    freed_n: [AtomicU64; 2],
+    freed_bytes: [AtomicU64; 2],
+}
+
+impl Ledger {
+    /// One buffer of `kind` released past the fence that could see it.
+    fn note_freed(&self, kind: AsKind, bytes: u64) {
+        let i = kind_index(kind);
+        self.freed_n[i].fetch_add(1, Ordering::Relaxed);
+        self.freed_bytes[i].fetch_add(bytes, Ordering::Relaxed);
+        if kind == AsKind::Blas {
+            // The BLAS byte total: the only bytes this figure has ever held,
+            // and what `BlasMemory::drop` is counted through.
+            self.freed.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
 }
 
 static LEDGER: Ledger = Ledger {
     alive: AtomicU64::new(0),
     freed: AtomicU64::new(0),
     freed_evicted: AtomicU64::new(0),
+    freed_n: [const { AtomicU64::new(0) }; 2],
+    freed_bytes: [const { AtomicU64::new(0) }; 2],
 };
 
 /// The bytes of one BLAS, from its making until no holder is left: the
@@ -1582,7 +2011,9 @@ impl BlasMemory {
 impl Drop for BlasMemory {
     fn drop(&mut self) {
         self.ledger.alive.fetch_sub(self.bytes, Ordering::Relaxed);
-        self.ledger.freed.fetch_add(self.bytes, Ordering::Relaxed);
+        // (`note_freed` adds the BLAS byte total `freed` too, and the
+        // per-kind count and bytes.)
+        self.ledger.note_freed(AsKind::Blas, self.bytes);
         if self.evicted.load(Ordering::Relaxed) {
             self.ledger.freed_evicted.fetch_add(self.bytes, Ordering::Relaxed);
         }
@@ -1823,10 +2254,14 @@ impl Drop for Feedback {
         }
         mgr.lru.lock().unwrap_or_else(|e| e.into_inner()).complete(self.stamp, used);
         drop(table);
-        if let Some(rb) = self.readback.take()
-            && let Some(over) = mgr.readbacks.lock().unwrap_or_else(|e| e.into_inner()).give(self.bucket, rb)
-        {
-            retire_resource(over);
+        if let Some(rb) = self.readback.take() {
+            // Readback spares keep the full cap: the over-budget trim follows
+            // the card's local budget and the lease pool's spares (plan §4.2(a)).
+            let let_go =
+                mgr.readbacks.lock().unwrap_or_else(|e| e.into_inner()).give(self.bucket, rb, LEASE_SPARE);
+            for over in let_go {
+                retire_resource(over);
+            }
         }
     }
 }
@@ -1857,6 +2292,10 @@ struct LateFill {
     /// Bytes reserved there: the most the decode may write.
     reserved: usize,
     source: LateSource,
+    /// A meshlet decode with [`meshlet_check`]: where the fill puts the
+    /// stamp of the bytes it read when the list is submitted (0 if it could
+    /// not), the content of the refit topology ([`late_topology`]).
+    stamp: Option<Arc<AtomicU64>>,
 }
 
 /// What a [`LateFill`] decodes from title memory.
@@ -1915,12 +2354,29 @@ impl LateFill {
                 }
             }
             LateSource::Meshlet { ib_va, icount, vertex_count, flip_winding } => {
-                match decode_title_meshlet_ib(ib_va, icount, vertex_count, flip_winding, &mut bytes) {
-                    Some((_, n)) => {
+                // The stamp is taken with the decode, over the same bytes:
+                // a refit must find it the same ([`late_topology`]). A fill
+                // that cannot decode (or stamp) leaves 0, and the geometry's
+                // build is forced rather than refitted from a stale address.
+                match decode_title_meshlet_ib(
+                    ib_va,
+                    icount,
+                    vertex_count,
+                    flip_winding,
+                    self.stamp.is_some(),
+                    &mut bytes,
+                ) {
+                    Some((_, n, _, stamp)) => {
+                        if let Some(slot) = &self.stamp {
+                            slot.store(stamp, Ordering::Relaxed);
+                        }
                         STATS[9].fetch_add(1, Ordering::Relaxed);
                         STATS[15].fetch_add(u64::from(n) * 2, Ordering::Relaxed);
                     }
                     None => {
+                        if let Some(slot) = &self.stamp {
+                            slot.store(0, Ordering::Relaxed);
+                        }
                         static BAD: AtomicU64 = AtomicU64::new(0);
                         if BAD.fetch_add(1, Ordering::Relaxed) < 8 {
                             tracing::warn!(
@@ -1952,10 +2408,13 @@ impl LateFill {
 }
 
 /// Reserves `bytes` at the end of `stage`, 16-byte aligned and zeroed: the
-/// place a translation-time decode would have appended to.
+/// place a translation-time decode would have appended to. The reservation
+/// is fallible, as `bytes` comes from a title count: bytes that cannot be had
+/// answer `None` rather than aborting the process.
 fn reserve_stage(stage: &mut Vec<u8>, bytes: u64) -> Option<u64> {
     let bytes = usize::try_from(bytes).ok()?;
     let off = align_stage(stage);
+    stage.try_reserve(bytes).ok()?;
     stage.resize(stage.len().checked_add(bytes)?, 0);
     Some(off)
 }
@@ -1964,8 +2423,15 @@ fn reserve_stage(stage: &mut Vec<u8>, bytes: u64) -> Option<u64> {
 /// (`LVINUX_HW_RT_LATE_READ`): reserves `vcount` positions of 12 bytes in
 /// `stage` from the title's structural count and answers where they go and
 /// what fills them at submission. The header's bias, scale and swizzle and
-/// the vertices are not read here.
+/// the vertices are not read here. A count above [`SANITIZE_MOST`] is
+/// refused, mirroring the sanitising plain path's bound.
 fn stage_quant24_late(stage: &mut Vec<u8>, vb_va: u64, vcount: u32, stride: u64) -> Option<(u64, LateFill)> {
+    // The plain path's sanitising vertex copy is given at most
+    // `SANITIZE_MOST` vertices; refusing the same here keeps a bogus count
+    // from reserving gigabytes.
+    if vcount > SANITIZE_MOST {
+        return None;
+    }
     let bytes = u64::from(vcount).checked_mul(12)?;
     let offset = reserve_stage(stage, bytes)?;
     Some((
@@ -1974,6 +2440,7 @@ fn stage_quant24_late(stage: &mut Vec<u8>, vb_va: u64, vcount: u32, stride: u64)
             offset,
             reserved: usize::try_from(bytes).ok()?,
             source: LateSource::Quant24 { vb_va, vcount, stride },
+            stamp: None,
         },
     ))
 }
@@ -1983,14 +2450,21 @@ fn stage_quant24_late(stage: &mut Vec<u8>, vb_va: u64, vcount: u32, stride: u64)
 /// `stage` from the title's structural count and answers where they go and
 /// what fills them at submission. The header words, packed triangles and
 /// vertex indices are not read here; the triangles past the buffer's packed
-/// count keep their reserved `0,0,0`.
+/// count keep their reserved `0,0,0`. A triangle count above [`SANITIZE_MOST`]
+/// is refused, as on the decoding path.
 fn stage_meshlet_late(
     stage: &mut Vec<u8>,
     ib_va: u64,
     icount: u32,
     vertex_count: u32,
     flip_winding: bool,
+    need_stamp: bool,
 ) -> Option<(u64, LateFill)> {
+    // The decoding path refuses `tris > SANITIZE_MOST`; refusing the same
+    // here keeps a bogus count from reserving gigabytes.
+    if icount / 3 > SANITIZE_MOST {
+        return None;
+    }
     let bytes = u64::from(icount / 3).checked_mul(6)?;
     let offset = reserve_stage(stage, bytes)?;
     Some((
@@ -1999,6 +2473,7 @@ fn stage_meshlet_late(
             offset,
             reserved: usize::try_from(bytes).ok()?,
             source: LateSource::Meshlet { ib_va, icount, vertex_count, flip_winding },
+            stamp: need_stamp.then(|| Arc::new(AtomicU64::new(0))),
         },
     ))
 }
@@ -2464,10 +2939,16 @@ enum GeomKey {
         vertex_format: i32,
         index_count: u32,
         vertex_count: u32,
-        /// The title's index buffer (0 without one): the topology must be
-        /// the same under a DXR 1.1 `PERFORM_UPDATE` refit. The host's copy
-        /// moves at every build (`clamp_ib`), the title's buffer does not.
+        /// The topology ([`refit_topology`]): the title's index buffer,
+        /// with a decoded meshlet buffer's content stamp XORed in, so a
+        /// buffer the title wrote anew at the same address is another
+        /// topology. It must be the same under a DXR 1.1 `PERFORM_UPDATE`
+        /// refit; the host's copy moves at every build (`clamp_ib`).
         index_buffer: u64,
+        /// The title's index buffer without the stamp: with `index_buffer`,
+        /// tells a buffer rewritten at the same address from another
+        /// address's buffer ([`topology_only_changed`]).
+        index_va: u64,
     },
     Aabbs {
         flags: i32,
@@ -2475,12 +2956,77 @@ enum GeomKey {
     },
 }
 
-/// `topology`: the title's index buffer of each geometry ([`GeomKey`]).
-fn geom_keys_from_descs(geoms: &[D3D12_RAYTRACING_GEOMETRY_DESC], topology: &[u64]) -> Vec<GeomKey> {
+impl GeomKey {
+    /// The key with its topology ([`refit_topology`]) blanked: everything a
+    /// refit must find equal besides the index-buffer content. The title
+    /// address stays, so another address's buffer is another geometry.
+    fn without_topology(&self) -> GeomKey {
+        match self {
+            GeomKey::Triangles {
+                flags,
+                has_transform,
+                index_format,
+                vertex_format,
+                index_count,
+                vertex_count,
+                index_va,
+                ..
+            } => GeomKey::Triangles {
+                flags: *flags,
+                has_transform: *has_transform,
+                index_format: *index_format,
+                vertex_format: *vertex_format,
+                index_count: *index_count,
+                vertex_count: *vertex_count,
+                index_buffer: 0,
+                index_va: *index_va,
+            },
+            GeomKey::Aabbs { .. } => self.clone(),
+        }
+    }
+}
+
+/// Whether a refused refit differed only in a triangle's index-buffer
+/// content at the same title address ([`refit_topology`], [`GeomKey`]):
+/// the title rewrote the buffer the source was built from, so a refit would
+/// have read the old triangles. Not a different geometry.
+fn topology_only_changed(old: &[GeomKey], new: &[GeomKey]) -> bool {
+    old.len() == new.len()
+        && old.iter().zip(new).any(|(old, new)| {
+            old.without_topology() == new.without_topology()
+                && matches!(
+                    (old, new),
+                    (
+                        GeomKey::Triangles { index_buffer: old, .. },
+                        GeomKey::Triangles { index_buffer: new, .. }
+                    ) if old != new
+                )
+        })
+}
+
+/// Counts ([`SANITY`] 9) a [`topology_only_changed`] refusal: a
+/// `PERFORM_UPDATE` refit turned into a full build because the title's
+/// index buffer at the same address holds other bytes.
+fn note_refit_topology_refusal(old: &[GeomKey], new: &[GeomKey]) {
+    if topology_only_changed(old, new) {
+        SANITY[9].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// `topology`: the title's index buffer of each geometry, and a decoded
+/// meshlet buffer's content stamp ([`refit_topology`], [`GeomKey`]).
+/// `index_vas`: the same index buffers without the stamp
+/// ([`GeomKey::Triangles::index_va`]).
+fn geom_keys_from_descs(
+    geoms: &[D3D12_RAYTRACING_GEOMETRY_DESC],
+    topology: &[u64],
+    index_vas: &[u64],
+) -> Vec<GeomKey> {
     geoms
         .iter()
         .zip(topology)
-        .map(|(g, &index_buffer)| {
+        .zip(index_vas)
+        .map(|((g, &index_buffer), &index_va)| {
             if g.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES {
                 // SAFETY: `Type == TRIANGLES`.
                 let tri = unsafe { &g.Anonymous.Triangles };
@@ -2492,6 +3038,7 @@ fn geom_keys_from_descs(geoms: &[D3D12_RAYTRACING_GEOMETRY_DESC], topology: &[u6
                     index_count: tri.IndexCount,
                     vertex_count: tri.VertexCount,
                     index_buffer,
+                    index_va,
                 }
             } else {
                 // SAFETY: `Type == PROCEDURAL_PRIMITIVE_AABBS`.
@@ -2505,14 +3052,41 @@ fn geom_keys_from_descs(geoms: &[D3D12_RAYTRACING_GEOMETRY_DESC], topology: &[u6
         .collect()
 }
 
+/// A triangles geometry as its build is given it ([`HwRtManager::prepare_triangles`]).
+struct PreparedTriangles {
+    desc: D3D12_RAYTRACING_GEOMETRY_DESC,
+    staged: u8,
+    /// The stamp of the meshlet bytes decoded (0 without [`meshlet_check`]):
+    /// XORed into the title's index buffer address in a refit's topology
+    /// ([`refit_topology`]).
+    content: u64,
+    /// Set when the content stamp arrives with the list's submission (a
+    /// [`LateFill`]): the caller patches the topology once the fill has run
+    /// ([`late_topology`]), and a fill that gives no stamp forces a build.
+    late_stamp: Option<Arc<AtomicU64>>,
+    /// Whether this geometry's topology is known well enough for a refit of
+    /// its source to read it: false forces a build.
+    refit_safe: bool,
+}
+
 struct PreparedBlas<'a> {
     dest_va: u64,
     source_va: u64,
     was_update_req: bool,
     flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS,
     geoms: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
-    /// The title's index buffer of each geometry ([`GeomKey`]).
+    /// The title's index buffer of each geometry, and a meshlet decode's
+    /// content ([`refit_topology`], [`GeomKey`]).
     topology: Vec<u64>,
+    /// The title's index buffer of each geometry without the content stamp
+    /// ([`GeomKey::Triangles::index_va`]).
+    index_vas: Vec<u64>,
+    /// Late meshlet fills' stamps, by geometry and title address: patched
+    /// into `topology` once the fills have run.
+    late_stamps: Vec<(usize, u64, Arc<AtomicU64>)>,
+    /// Every geometry's topology is known ([`PreparedTriangles::refit_safe`]):
+    /// a build, not a refit, otherwise.
+    refit_safe: bool,
     patches: Vec<(usize, u8)>,
     postbuild: &'a [(u64, u32)],
     /// What this build read, if every input is accounted for: recorded once
@@ -2536,6 +3110,24 @@ struct ReadyBlas<'a> {
 impl HostAs {
     fn shown(&self) -> Shown {
         Shown { gpu_va: self.gpu_va, buffer: self.buffer.clone(), memory: self.memory.clone() }
+    }
+}
+
+/// A TLAS buffer not going to the pool, on its way out. Its `Drop` runs on
+/// the bury thread — past the fence and burial lag of
+/// [`crate::host::retire`] — where the buffer is released, so that is where
+/// the ledger counts it ([`Ledger::note_freed`]). A pooled TLAS is counted by
+/// [`PooledAs`]'s drop instead, when the pool lets it go.
+struct FreedAs {
+    /// Held only so its drop releases it here, past the fence.
+    _buffer: ID3D12Resource,
+    bytes: u64,
+}
+
+impl Drop for FreedAs {
+    fn drop(&mut self) {
+        // (the resource in `self._buffer` is released just after this)
+        LEDGER.note_freed(AsKind::Tlas, self.bytes);
     }
 }
 
@@ -2567,15 +3159,403 @@ impl Drop for HostAs {
     fn drop(&mut self) {
         STATS[14].fetch_sub(self.size, Ordering::Relaxed);
         // Defer GPU resource release past in-flight submissions; a BLAS's
-        // bytes are counted freed then too.
+        // bytes are counted freed then too. With `LVINUX_AS_POOL=1` a TLAS's
+        // buffer is staged in the pool here and offered to it by
+        // [`PoolReturn`] where the retire queue would have freed it.
         match self.memory.take() {
             Some(memory) => retire((self.buffer.clone(), memory)),
-            None => retire_resource(self.buffer.clone()),
+            None => {
+                if as_pool_asks(as_pool(), self.kind) {
+                    // The BLASes its last build may name travel with the
+                    // buffer ([`PooledAs`]), so the stale top level the
+                    // buffer holds names only live BLAS buffers.
+                    let refs = self.refs.get_mut().unwrap_or_else(|e| e.into_inner()).take();
+                    let token = {
+                        let mut pool = as_pool_lock();
+                        pool.stage(
+                            self.kind,
+                            self.size,
+                            PooledAs { buffer: Some(self.buffer.clone()), bytes: self.size, refs },
+                        )
+                    };
+                    retire(PoolReturn { token });
+                } else {
+                    // Past the fence, on the bury thread, `FreedAs` counts it.
+                    retire(FreedAs { _buffer: self.buffer.clone(), bytes: self.size })
+                }
+            }
         }
         if let Some(refs) = self.refs.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
             retire(refs);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Retired acceleration-structure buffer pool
+// ---------------------------------------------------------------------------
+
+/// `LVINUX_AS_POOL` (off by default): buffers of retired TLASes are kept, by
+/// size, and a build that would create one takes the smallest big enough
+/// first. The measure it answers: 30,849 fresh 4 MiB TLAS buffers (120.5 GiB
+/// of create/delete churn) in run #5 with `LVINUX_HW_RT_TLAS_FRESH=1`, and the
+/// driver's mapping tree that died on 2026-12-07 (see the module docs and
+/// target/mapping-churn-plan.md §1, §4.1).
+fn as_pool() -> bool {
+    let on = crate::asked_for!("LVINUX_AS_POOL");
+    static SAID: std::sync::Once = std::sync::Once::new();
+    // Nothing is said with the switch off: the report line is today's then,
+    // and the absence of this line is how a log says the pool was not armed.
+    SAID.call_once(|| {
+        if on {
+            tracing::info!(
+                "hwrt: the buffers of retired top levels are kept and built into again (LVINUX_AS_POOL)"
+            )
+        }
+    });
+    on
+}
+
+/// Whether `alloc_or_reuse_as` asks the pool for this request: only with the
+/// switch on, and only for a TLAS. A BLAS's buffer is still named by
+/// [`BlasRefs`] and [`Shown`] clones that outlive its [`HostAs`] — a TLAS or
+/// a table in flight may read it — so handing one to a new build could write
+/// a buffer still read; a TLAS buffer has no such holder (a descriptor slot's
+/// old resource is retired past the same fence). The one thing a pooled TLAS
+/// buffer brings along is the [`BlasRefs`] of its last build ([`PooledAs`]),
+/// so the stale top level it holds names only live BLAS buffers. `on` is the
+/// switch's value so the parity with the switch off is testable without the
+/// process environment.
+fn as_pool_asks(on: bool, kind: AsKind) -> bool {
+    on && kind == AsKind::Tlas
+}
+
+/// Whether the pool may hold or give a buffer with the card's memory as
+/// `video_memory` says it (budget and use, the budget already less the
+/// headroom the pools are sized from: `crate::host::video_memory`): at or over
+/// the budget the pool stays empty, and a pooled buffer is a mapping the
+/// driver can give back. `None` (no host made, or the query failed, as on a
+/// removed device): empty too.
+fn as_pool_admits(video_memory: Option<[u64; 4]>) -> bool {
+    match video_memory {
+        Some([budget, used, ..]) => used < budget,
+        None => false,
+    }
+}
+
+/// The card's memory as the pool weighs it ([`as_pool_admits`]), read from the
+/// host if it has been made (never makes it: this runs on the bury thread).
+fn as_pool_video_memory() -> Option<[u64; 4]> {
+    crate::host::host_made().and_then(|host| host.video_memory())
+}
+
+/// The bytes the pool keeps for `kind`: enough for the window between a build
+/// and the retirement of the buffer it replaced, not for the run. At run #5's
+/// rates such a buffer was free about a quarter second after its build (the
+/// plan's §4.1 estimate: burial lag of 64 submissions, ~17 submissions a
+/// frame at ~16 fps, so ~15 in flight), and 128 MiB holds the 4 MiB class many
+/// times over. BLAS is not pooled ([`as_pool_asks`]); its cap bounds a later
+/// pooling of it.
+fn as_pool_cap(kind: AsKind) -> u64 {
+    match kind {
+        AsKind::Blas => 64 << 20,
+        AsKind::Tlas => 128 << 20,
+    }
+}
+
+/// Buffers of one size bucket the pool keeps: more of one size than this is
+/// churn it need not follow (the pool's byte cap still applies).
+const AS_POOL_PER_BUCKET: usize = 16;
+
+/// [`AsPool`]'s counters and caps are indexed by kind: 0 BLAS, 1 TLAS.
+fn kind_index(kind: AsKind) -> usize {
+    match kind {
+        AsKind::Blas => 0,
+        AsKind::Tlas => 1,
+    }
+}
+
+/// A pooled TLAS buffer with the BLASes its last build may name
+/// ([`BlasRefs`]), held while the buffer is pooled and then by the [`HostAs`]
+/// that takes it until its own build replaces them.
+///
+/// Why they travel with the buffer: a descriptor slot's new value can be read
+/// by a submission already in flight (a host descriptor slot is rewritten in
+/// place, and `descriptor::HostHeap::kept` holds a slot's resource because
+/// "a slot the title has not rewritten since it released the resource may
+/// still be read"). A fresh committed buffer was zero-filled, so such a
+/// reader saw an empty structure; a reused one still holds a top level of
+/// another address, whose instance data names host BLAS VAs. The [`BlasRefs`]
+/// of that build hold every BLAS buffer the table named, so the stale
+/// structure can only name live buffers: the reader gets wrong traces, never
+/// a page fault on a freed BLAS. They are retired with the next build's
+/// table, as a TLAS's refs are today, and dropped with the pool entry
+/// otherwise (later than the fence that freed them, which is safe).
+struct PooledAs {
+    /// `Some` while the pool (or the retire queue before it) holds the
+    /// buffer; taken when a build reuses it, so the drop that follows a take
+    /// does not count a reuse as a free. `None` only during that take.
+    buffer: Option<ID3D12Resource>,
+    /// The buffer's size, for the ledger when the pool lets it go.
+    bytes: u64,
+    refs: Option<Arc<BlasRefs>>,
+}
+
+impl PooledAs {
+    /// The buffer and refs for a new build: the buffer was never freed, so
+    /// taking it out leaves nothing for the drop to count.
+    fn take_parts(mut self) -> (Option<ID3D12Resource>, Option<Arc<BlasRefs>>) {
+        (self.buffer.take(), self.refs.take())
+    }
+}
+
+impl Drop for PooledAs {
+    fn drop(&mut self) {
+        // A buffer still held here is being released: the bury thread let the
+        // pool offer it and the card had no room (`PoolReturn`), or the pool
+        // drained or trimmed it. Past the fence, so the ledger counts it.
+        if self.buffer.is_some() {
+            LEDGER.note_freed(AsKind::Tlas, self.bytes);
+        }
+    }
+}
+
+/// A buffer the pool holds: its kind, its size in bytes (the buffer's real
+/// capacity, which a build may use whole in place), and the resource.
+struct PoolEntry<T> {
+    kind: AsKind,
+    size: u64,
+    value: T,
+}
+
+/// The pool's bookkeeping and buffers. A buffer is visible to [`Self::take`]
+/// only from [`Self::release`] on, which the retire object's `Drop` calls
+/// after the fence and burial lag ([`crate::host::retire`]) — the moment the
+/// buffer would have been freed without the pool. Apart from the resources
+/// themselves the logic is plain, so it is tested with synthetic ids.
+struct AsPool<T> {
+    /// The token [`Self::stage`] gives the next buffer.
+    next: u64,
+    /// Buffers whose [`HostAs`] has been dropped and that are still in the
+    /// retire queue: never taken.
+    staged: Vec<(u64, PoolEntry<T>)>,
+    /// Buffers the retire queue has let go of, oldest first: taken.
+    ready: Vec<PoolEntry<T>>,
+    /// Buffers a build took, by kind.
+    taken: [u64; 2],
+    /// Buffers that entered the pool when the queue released them, by kind.
+    kept: [u64; 2],
+    /// Buffers let go instead — over a cap, drained under pressure, or
+    /// released with the card over its budget — by kind, and their bytes.
+    let_go: [u64; 2],
+    let_go_bytes: [u64; 2],
+}
+
+impl<T> AsPool<T> {
+    const fn new() -> Self {
+        AsPool {
+            next: 0,
+            staged: Vec::new(),
+            ready: Vec::new(),
+            taken: [0; 2],
+            kept: [0; 2],
+            let_go: [0; 2],
+            let_go_bytes: [0; 2],
+        }
+    }
+
+    /// Holds a buffer whose [`HostAs`] has just been dropped: [`Self::take`]
+    /// cannot see it until [`Self::release`], which the retire queue runs
+    /// past its fence and burial lag.
+    fn stage(&mut self, kind: AsKind, size: u64, value: T) -> u64 {
+        let token = self.next;
+        self.next += 1;
+        self.staged.push((token, PoolEntry { kind, size, value }));
+        token
+    }
+
+    /// The retire queue has run for `token`'s buffer: offered to the pool if
+    /// `keep` (the card has room), else let go here, where it would have been
+    /// freed without the pool.
+    fn release(&mut self, token: u64, keep: bool) {
+        let Some(at) = self.staged.iter().position(|(t, _)| *t == token) else { return };
+        let (_, entry) = self.staged.swap_remove(at);
+        let kind = entry.kind;
+        let i = kind_index(kind);
+        if !keep || entry.size > as_pool_cap(kind) {
+            self.let_go[i] += 1;
+            self.let_go_bytes[i] = self.let_go_bytes[i].saturating_add(entry.size);
+            return;
+        }
+        self.kept[i] += 1;
+        self.ready.push(entry);
+        self.trim(kind);
+    }
+
+    /// The smallest buffer of `kind` at least `need` bytes, with its size.
+    fn take(&mut self, kind: AsKind, need: u64) -> Option<(u64, T)> {
+        let mut best: Option<usize> = None;
+        for (at, entry) in self.ready.iter().enumerate() {
+            if entry.kind != kind || entry.size < need {
+                continue;
+            }
+            if best.is_none_or(|best| entry.size < self.ready[best].size) {
+                best = Some(at);
+            }
+        }
+        let entry = self.ready.remove(best?);
+        self.taken[kind_index(kind)] += 1;
+        Some((entry.size, entry.value))
+    }
+
+    /// Lets every ready buffer go: the card is over its budget, and what the
+    /// pool holds is a mapping the driver can give to the title instead.
+    fn drain(&mut self) {
+        for entry in self.ready.drain(..) {
+            let i = kind_index(entry.kind);
+            self.let_go[i] += 1;
+            self.let_go_bytes[i] = self.let_go_bytes[i].saturating_add(entry.size);
+        }
+    }
+
+    fn ready_len(&self, kind: AsKind) -> usize {
+        self.ready.iter().filter(|entry| entry.kind == kind).count()
+    }
+
+    fn ready_bytes(&self, kind: AsKind) -> u64 {
+        self.ready.iter().filter(|entry| entry.kind == kind).map(|entry| entry.size).sum()
+    }
+
+    /// Drops the oldest ready buffer of `kind` until its bytes fit
+    /// [`as_pool_cap`] and no one size holds more than
+    /// [`AS_POOL_PER_BUCKET`].
+    fn trim(&mut self, kind: AsKind) {
+        let i = kind_index(kind);
+        while self.ready_bytes(kind) > as_pool_cap(kind) {
+            let Some(at) = self.ready.iter().position(|entry| entry.kind == kind) else { break };
+            let entry = self.ready.remove(at);
+            self.let_go[i] += 1;
+            self.let_go_bytes[i] = self.let_go_bytes[i].saturating_add(entry.size);
+        }
+        loop {
+            let mut over = None;
+            for (at, entry) in self.ready.iter().enumerate() {
+                if entry.kind != kind {
+                    continue;
+                }
+                let n = self
+                    .ready
+                    .iter()
+                    .filter(|other| other.kind == kind && other.size == entry.size)
+                    .count();
+                if n > AS_POOL_PER_BUCKET {
+                    over = Some(at);
+                    break;
+                }
+            }
+            let Some(at) = over else { break };
+            // The first entry of a bucket is its oldest.
+            let entry = self.ready.remove(at);
+            self.let_go[i] += 1;
+            self.let_go_bytes[i] = self.let_go_bytes[i].saturating_add(entry.size);
+        }
+    }
+}
+
+/// The pool itself. `ID3D12Resource` is free-threaded in fact but not `Send`
+/// to the compiler; every touch of the pool is under this mutex.
+struct AsPoolCell(Mutex<AsPool<PooledAs>>);
+// SAFETY: D3D12 resources are free-threaded, and the pool is only touched
+// under the mutex.
+unsafe impl Sync for AsPoolCell {}
+
+static AS_POOL: AsPoolCell = AsPoolCell(Mutex::new(AsPool::new()));
+
+/// Buffers [`alloc_or_reuse_as`] created, by kind ([`kind_index`]): `ASMADE`
+/// in the report line, and the fresh-buffer count the plan's §5.1 asks for
+/// (the BLAS build counter today is an upper bound: it cannot tell a new
+/// buffer from an in-place rebuild). Only moved with the switch on.
+static AS_POOL_MADE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The pool, locked: poisoned only by a panic while it was held, which leaves
+/// it whole (nothing in it points at another lock).
+fn as_pool_lock() -> std::sync::MutexGuard<'static, AsPool<PooledAs>> {
+    AS_POOL.0.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What [`HostAs::drop`] retires for a pooled buffer: the pool staged it at
+/// the drop, and its `Drop` here — past the fence and burial lag of
+/// [`crate::host::retire`] — is where the buffer would have been freed
+/// without the pool. It is offered to the pool then, or let go if the card
+/// has no room at that moment.
+struct PoolReturn {
+    token: u64,
+}
+
+impl Drop for PoolReturn {
+    fn drop(&mut self) {
+        let keep = as_pool_admits(as_pool_video_memory());
+        as_pool_lock().release(self.token, keep);
+    }
+}
+
+/// [`AsPool::take`] for [`alloc_or_reuse_as`], if the card has room: with it
+/// at or over its budget the pool is drained first, so what it holds is not
+/// VRAM held against the title. The buffer and its refs come out of the pool
+/// entry here, so the entry's drop does not count a reuse as a free.
+fn as_pool_take(kind: AsKind, need: u64) -> Option<(u64, ID3D12Resource, Option<Arc<BlasRefs>>)> {
+    let admits = as_pool_admits(as_pool_video_memory());
+    let mut pool = as_pool_lock();
+    if !admits {
+        pool.drain();
+        return None;
+    }
+    let (size, pooled) = pool.take(kind, need)?;
+    let (buffer, refs) = pooled.take_parts();
+    // (the pool never holds an entry without its buffer; if one ever were
+    // empty, make a fresh buffer instead of skipping the build)
+    buffer.map(|buffer| (size, buffer, refs))
+}
+
+/// The pool's part of the `hardware RT inputs` report line: buffers made and
+/// reused by kind (`ASMADE`/`ASREUSED`), what the pool kept and let go, and
+/// what it holds now. Empty with the switch off, so that line is today's.
+fn as_pool_line() -> String {
+    if !as_pool() {
+        return String::new();
+    }
+    let admits = as_pool_admits(as_pool_video_memory());
+    let mut pool = as_pool_lock();
+    if !admits {
+        // The card went over its budget since the last line: nothing stays.
+        pool.drain();
+    }
+    as_pool_text(&pool)
+}
+
+fn as_pool_text(pool: &AsPool<PooledAs>) -> String {
+    let [blas, tlas] = [AsKind::Blas, AsKind::Tlas].map(kind_index);
+    let made = |i: usize| AS_POOL_MADE[i].load(Ordering::Relaxed);
+    let mb = |b: u64| b >> 20;
+    format!(
+        "; AS pool: buffers made TLAS {} BLAS {}, reused TLAS {} BLAS {}; kept past their fence TLAS {} BLAS {}; \
+         let go TLAS {} BLAS {} ({} MB; over a cap, or the card over its budget); holding TLAS {} ({} MB) BLAS {} \
+         ({} MB), {} in the retire queue",
+        made(tlas),
+        made(blas),
+        pool.taken[tlas],
+        pool.taken[blas],
+        pool.kept[tlas],
+        pool.kept[blas],
+        pool.let_go[tlas],
+        pool.let_go[blas],
+        mb(pool.let_go_bytes[tlas] + pool.let_go_bytes[blas]),
+        pool.ready_len(AsKind::Tlas),
+        mb(pool.ready_bytes(AsKind::Tlas)),
+        pool.ready_len(AsKind::Blas),
+        mb(pool.ready_bytes(AsKind::Blas)),
+        pool.staged.len(),
+    )
 }
 
 struct ScratchPool {
@@ -2604,6 +3584,16 @@ struct DecodedIb {
     buffer: ID3D12Resource,
     gpu_va: u64,
     icount: u32,
+    /// The title memory decoded ([`decode_title_meshlet_ib`]), its first 16
+    /// bytes (checked every frame), and its full stamp (0 without
+    /// [`meshlet_check`]).
+    source: u64,
+    head16: [u8; 16],
+    stamp: u64,
+    /// The frame title memory's header was last checked.
+    checked_at: AtomicU64,
+    /// The frame title memory's full stamp was last checked.
+    full_checked_at: AtomicU64,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -2698,8 +3688,13 @@ static STATS: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
 /// below an index the CPU saw (those triangles degenerate), 4 pieces of
 /// scratch/instance/copy memory made, 5 their bytes, 6 index buffers widened
 /// by the translation-time hint (an index past the count the title gave,
-/// covered by the same shadow buffer: `eff_vc` rose to it).
-static SANITY: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// covered by the same shadow buffer: `eff_vc` rose to it), 7 geometries
+/// given inactive because their transform could not be read
+/// ([`tx_missing_out`]), 8 cached meshlet decodes refused revalidation and
+/// decoded again ([`meshlet_entry_counted`]), 9 `PERFORM_UPDATE` refits
+/// refused for changed topology and built instead
+/// ([`note_refit_topology_refusal`]).
+static SANITY: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
 /// The decoded-geometry extrema since the last report line ([`note_decoded`],
 /// read by `report_line`): the widest per-axis AABB extent and the largest
@@ -2848,22 +3843,35 @@ pub(crate) fn report_line(frames: f64) {
         s(14) >> 20,
     );
     let z = |i: usize| SANITY[i].load(Ordering::Relaxed);
-    let spare = mgr.leases.lock().unwrap_or_else(|e| e.into_inner()).free_bytes;
+    let (spare, spare_pieces) = {
+        let pool = mgr.leases.lock().unwrap_or_else(|e| e.into_inner());
+        (pool.free_bytes, spare_text(&pool))
+    };
+    // Empty with `LVINUX_AS_POOL` off, so this line is unchanged then.
+    let pool = as_pool_line();
     tracing::info!(
         "hardware RT inputs: index buffers clamped on the card {}, vertex buffers sanitised {}, geometries \
          given inactive in their place {}, with indices past their vertex count {}, index buffers widened by the \
-         translation-time hint {}; build memory pieces made {} ({} MB), spare {} MB; BLAS inputs read by copies \
-         {}, in place {}",
+         translation-time hint {}, transforms unreadable (geometry given inactive) {}; meshlet cache \
+         trusted/same {}/{}; meshlet IB revalidations refused {}; refits refused for changed topology {}; \
+         build memory pieces made {} ({} MB), spare {} MB{}; BLAS inputs read by copies {}, in place {}{}",
         z(0),
         z(1),
         z(2),
         z(3),
         z(6),
+        z(7),
+        MESHLET_LOOKS[0].load(Ordering::Relaxed),
+        MESHLET_LOOKS[1].load(Ordering::Relaxed),
+        z(8),
+        z(9),
         z(4),
         z(5) >> 20,
         spare >> 20,
+        spare_pieces,
         SOFT_READ_STATS[0].load(Ordering::Relaxed),
         SOFT_READ_STATS[1].load(Ordering::Relaxed),
+        pool,
     );
     // The decoded-geometry extrema ([`Extrema`]): reset every line, printed
     // when `LVINUX_HW_RT_EDGE` allows it.
@@ -2936,8 +3944,17 @@ pub(crate) fn report_line(frames: f64) {
         (lru.evicted.len(), lru.recipes.len())
     };
     let l = |i: usize| LRU[i].load(Ordering::Relaxed);
+    // The per-kind split (§5.2): BLAS bytes are the figure above (the ledger
+    // has always held only those); TLAS buffers are counted where the retire
+    // queue, or the AS pool, releases them.
+    let [blas_freed, blas_freed_bytes, tlas_freed, tlas_freed_bytes] = [
+        LEDGER.freed_n[0].load(Ordering::Relaxed),
+        LEDGER.freed_bytes[0].load(Ordering::Relaxed),
+        LEDGER.freed_n[1].load(Ordering::Relaxed),
+        LEDGER.freed_bytes[1].load(Ordering::Relaxed),
+    ];
     tracing::info!(
-        "hardware RT BLAS memory: budget {} MB, live {} MB ({live_n} BLAS), pinned {} MB; evicted {} ({} MB), {evicted_now}          evicted now, named again {}, rebuilt after eviction {}; bytes freed past their fence {} MB (of them evicted {} MB);          requests kept {kept}; TLAS marks read {}, lost {}",
+        "hardware RT BLAS memory: budget {} MB, live {} MB ({live_n} BLAS), pinned {} MB; evicted {} ({} MB), {evicted_now}          evicted now, named again {}, rebuilt after eviction {}; bytes freed past their fence {} MB (of them evicted {} MB); freed past their fence by kind BLAS {} ({} MB), TLAS {} ({} MB);          requests kept {kept}; TLAS marks read {}, lost {}",
         l(4) >> 20,
         live_bytes >> 20,
         alive.saturating_sub(live_bytes) >> 20,
@@ -2947,8 +3964,187 @@ pub(crate) fn report_line(frames: f64) {
         l(2),
         LEDGER.freed.load(Ordering::Relaxed) >> 20,
         LEDGER.freed_evicted.load(Ordering::Relaxed) >> 20,
+        blas_freed,
+        blas_freed_bytes >> 20,
+        tlas_freed,
+        tlas_freed_bytes >> 20,
         l(5),
         l(6),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Mapping burst: committed buffers per presenter tick (`LVINUX_MAPPING_BURST`)
+// ---------------------------------------------------------------------------
+
+/// Committed buffers made by this module since the start, as (count, bytes):
+/// every buffer [`create_default_buffer`] makes (the AS buffers, the lease
+/// scratch, the one-off scratch) and the readback buffers
+/// ([`HwRtManager::readback`]). The host's own buffer families are added from
+/// `crate::host::MADE` when the line is made. For the mapping-burst line.
+static BURST_MADE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Of [`BURST_MADE`], the AS buffers, by kind ([`kind_index`]): count, bytes.
+static BURST_AS: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
+
+/// AS buffers a build took from the pool instead of making one, by kind: no
+/// mapping, which is the pool's point. Zero with the pool off.
+static BURST_REUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The mapping-burst line's threshold: committed buffers made in one
+/// presenter tick (~1 s). Run #5 made 30,849 TLAS buffers in 513 s = 60.1 a
+/// second (`target/mapping-churn-plan.md` §1), the rate of the run family
+/// that died on 2026-12-07; 64 is just above it, so a second at that churn
+/// prints a line (any host buffer at all tips it over), while menus and
+/// loads, an order of magnitude below, stay quiet. At most one line a
+/// second — the same rate as the existing `frame times` line.
+const MAPPING_BURST_LEAST: u64 = 64;
+
+/// The counters [`burst_totals`] reads and their difference across one tick:
+/// plain numbers, so the line's arithmetic is testable without a card.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct BurstTotals {
+    /// [`BURST_MADE`]: every committed buffer this module made.
+    made_n: u64,
+    made_bytes: u64,
+    /// [`BURST_AS`] by kind: count, bytes.
+    as_made: [[u64; 2]; 2],
+    /// [`BURST_REUSED`] by kind.
+    reused: [u64; 2],
+    /// `crate::host::MADE`'s own buffer families: count, bytes.
+    host_n: u64,
+    host_bytes: u64,
+}
+
+/// The `crate::host::MADE` (count, bytes) pairs the burst line adds: upload,
+/// shared (CPU-visible) and the card's own buffers.
+const HOST_MADE_PAIRS: [usize; 3] = [0, 2, 4];
+
+fn burst_totals() -> BurstTotals {
+    let mut totals = BurstTotals {
+        made_n: BURST_MADE[0].load(Ordering::Relaxed),
+        made_bytes: BURST_MADE[1].load(Ordering::Relaxed),
+        ..Default::default()
+    };
+    for i in 0..2 {
+        totals.as_made[i] =
+            [BURST_AS[i][0].load(Ordering::Relaxed), BURST_AS[i][1].load(Ordering::Relaxed)];
+        totals.reused[i] = BURST_REUSED[i].load(Ordering::Relaxed);
+    }
+    for pair in HOST_MADE_PAIRS {
+        totals.host_n += crate::host::MADE[pair].load(Ordering::Relaxed);
+        totals.host_bytes += crate::host::MADE[pair + 1].load(Ordering::Relaxed);
+    }
+    totals
+}
+
+/// What `now` holds over `before` (every counter rises; a wrap saturates).
+fn burst_since(now: &BurstTotals, before: &BurstTotals) -> BurstTotals {
+    let since = |now: u64, before: u64| now.saturating_sub(before);
+    BurstTotals {
+        made_n: since(now.made_n, before.made_n),
+        made_bytes: since(now.made_bytes, before.made_bytes),
+        as_made: std::array::from_fn(|i| {
+            [since(now.as_made[i][0], before.as_made[i][0]), since(now.as_made[i][1], before.as_made[i][1])]
+        }),
+        reused: std::array::from_fn(|i| since(now.reused[i], before.reused[i])),
+        host_n: since(now.host_n, before.host_n),
+        host_bytes: since(now.host_bytes, before.host_bytes),
+    }
+}
+
+/// Whether a tick's committed buffers are worth a line.
+fn mapping_burst_wanted(made: u64) -> bool {
+    made >= MAPPING_BURST_LEAST
+}
+
+/// Milliseconds since the Unix epoch as `YYYY-MM-DDTHH:MM:SS.mmmZ` (UTC), so
+/// the line can be read beside `journalctl -k --utc`.
+fn utc_text(ms: u128) -> String {
+    let secs = (ms / 1000) as i64;
+    let millis = (ms % 1000) as u32;
+    let days = secs.div_euclid(86_400);
+    let rest = secs.rem_euclid(86_400);
+    let (hour, minute, second) = (rest / 3600, rest % 3600 / 60, rest % 60);
+    // Howard Hinnant's civil_from_days.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+}
+
+/// The line: what was made, in what window (UTC), and the AS split.
+fn mapping_burst_text(
+    d: &BurstTotals,
+    elapsed: std::time::Duration,
+    started_ms: u128,
+    ended_ms: u128,
+    pool: bool,
+) -> String {
+    let mb = |bytes: u64| bytes >> 20;
+    let as_made = d.as_made[0][0] + d.as_made[1][0];
+    let mut split = format!("AS TLAS {} made ({} MB)", d.as_made[1][0], mb(d.as_made[1][1]));
+    if pool {
+        split += &format!(", {} reused", d.reused[1]);
+    }
+    split += &format!("; AS BLAS {} made ({} MB)", d.as_made[0][0], mb(d.as_made[0][1]));
+    if pool {
+        split += &format!(", {} reused", d.reused[0]);
+    }
+    split += &format!(
+        "; other hwrt buffers {} made ({} MB); host buffers {} made ({} MB)",
+        d.made_n.saturating_sub(as_made),
+        mb(d.made_bytes.saturating_sub(d.as_made[0][1] + d.as_made[1][1])),
+        d.host_n,
+        mb(d.host_bytes),
+    );
+    format!(
+        "mapping burst: {} committed buffers, {} MB in the last {:.2} s, window {} to {} UTC ({split})",
+        d.made_n + d.host_n,
+        mb(d.made_bytes + d.host_bytes),
+        elapsed.as_secs_f64(),
+        utc_text(started_ms),
+        utc_text(ended_ms),
+    )
+}
+
+/// `LVINUX_MAPPING_BURST=1`: on the presenter's ~1 s tick, log the committed
+/// buffers made since the last tick when there are at least
+/// [`MAPPING_BURST_LEAST`] of them, with the window in UTC so a kernel event
+/// (`journalctl -k --utc`) can be matched to the second that covered it.
+/// Off: nothing but the cached switch read — no clock, no line; the counters
+/// still move (one relaxed atomic per committed buffer, the same order as the
+/// `MADE`/`SANITY` counters already on those paths).
+pub(crate) fn mapping_burst(elapsed: std::time::Duration) {
+    if !crate::asked_for!("LVINUX_MAPPING_BURST") {
+        return;
+    }
+    // The previous tick's counters and UTC moment (present thread only).
+    static LAST: Mutex<Option<(BurstTotals, std::time::SystemTime)>> = Mutex::new(None);
+    let now = std::time::SystemTime::now();
+    let totals = burst_totals();
+    let previous = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace((totals, now));
+    let Some((before, started)) = previous else {
+        // The first tick has no window yet; the next one does.
+        return;
+    };
+    let d = burst_since(&totals, &before);
+    if !mapping_burst_wanted(d.made_n + d.host_n) {
+        return;
+    }
+    let ms = |time: std::time::SystemTime| {
+        time.duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_millis())
+    };
+    tracing::info!(
+        target: "lvinux_gpu::mapping",
+        "{}",
+        mapping_burst_text(&d, elapsed, ms(started), ms(now), crate::asked_for!("LVINUX_AS_POOL"))
     );
 }
 
@@ -2984,6 +4180,9 @@ fn create_default_buffer(
             &mut res,
         )?;
     }
+    // (made: the mapping-burst line's total; the AS part is counted apart)
+    BURST_MADE[0].fetch_add(1, Ordering::Relaxed);
+    BURST_MADE[1].fetch_add(width, Ordering::Relaxed);
     res.ok_or_else(windows::core::Error::empty)
 }
 
@@ -3311,7 +4510,12 @@ impl HwRtManager {
             )
         }
         .ok()?;
-        res.map(|r| (r, bucket))
+        res.map(|r| {
+            // (a committed buffer too: the mapping-burst line counts it)
+            BURST_MADE[0].fetch_add(1, Ordering::Relaxed);
+            BURST_MADE[1].fetch_add(bucket, Ordering::Relaxed);
+            (r, bucket)
+        })
     }
 
     /// The BLAS budget (#3706): [`blas_budget`] of the card's local budget,
@@ -3514,20 +4718,48 @@ impl HwRtManager {
         }
         // Round TLAS capacity up to a power of two so per-frame instance count
         // fluctuations reuse the same VRAM buffer and host GPU VA in place.
-        let alloc_size = if kind == AsKind::Tlas {
+        let want = if kind == AsKind::Tlas {
             // (4 MB, some 20,000 instances: one that grows takes a new buffer, and lists in flight
             // may read the slot that names it by then, before it is built.)
             need.next_power_of_two().max(4 << 20)
         } else {
             need
         };
-        let buffer = create_default_buffer(
-            &self.device,
-            alloc_size,
-            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
-        )
-        .ok()?;
+        // `LVINUX_AS_POOL=1`: the smallest retired TLAS buffer big enough
+        // before making one ([`as_pool_asks`]). It left the pool only after
+        // the retire queue's fence and burial lag, so no submission in flight
+        // can name it; its real size becomes the entry's, so an in-place
+        // rebuild later may use it whole. The BLASes its last build may name
+        // come with it ([`PooledAs`]) and stay held until this build's table
+        // replaces them.
+        let pooled = if as_pool_asks(as_pool(), kind) { as_pool_take(kind, want) } else { None };
+        let i = kind_index(kind);
+        let (buffer, alloc_size, refs) = match pooled {
+            Some((size, buffer, refs)) => {
+                // A reuse makes no mapping: counted apart from the makes.
+                BURST_REUSED[i].fetch_add(1, Ordering::Relaxed);
+                (buffer, size, refs)
+            }
+            None => {
+                let buffer = create_default_buffer(
+                    &self.device,
+                    want,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+                )
+                .ok()?;
+                // (the total is counted in `create_default_buffer`; this is
+                // the AS part of the mapping-burst split)
+                BURST_AS[i][0].fetch_add(1, Ordering::Relaxed);
+                BURST_AS[i][1].fetch_add(want, Ordering::Relaxed);
+                if as_pool() {
+                    // `ASMADE` (the report line): every fresh buffer, of
+                    // either kind, is what create/delete churn is made of.
+                    AS_POOL_MADE[i].fetch_add(1, Ordering::Relaxed);
+                }
+                (buffer, want, None)
+            }
+        };
         name(&buffer, || format!("hwrt {kind:?} for console {console_va:#x}"));
         // SAFETY: live resource.
         let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
@@ -3542,7 +4774,7 @@ impl HwRtManager {
             update_scratch,
             geom_keys,
             num_descs,
-            refs: Mutex::new(None),
+            refs: Mutex::new(refs),
             memory: (kind == AsKind::Blas).then(|| Arc::new(BlasMemory::new(alloc_size, &LEDGER))),
             built: Arc::new(AtomicBool::new(false)),
         });
@@ -3682,6 +4914,10 @@ impl HwRtManager {
     /// Looks up or decodes a title meshlet index buffer (`IndexFormat == 53`)
     /// into a cached host `UPLOAD` buffer (in system RAM under `no_upload_hvv`),
     /// avoiding repeated CPU decodes on per-frame skinned BLAS updates.
+    /// With [`meshlet_check`] a decode found is used only while title memory
+    /// holds the bytes it came from, else decoded again in its place. Also
+    /// gives the stamp of the bytes decoded (0 without the check), which a
+    /// refit's topology must find the same ([`refit_topology`]).
     fn cached_meshlet_ib(
         &self,
         list: &HostList,
@@ -3689,18 +4925,64 @@ impl HwRtManager {
         icount: u32,
         vertex_count: u32,
         flip_winding: bool,
-    ) -> Option<(u64, u32)> {
-        let key = (ib_va & !3, icount, vertex_count, flip_winding);
-        {
+    ) -> Option<(u64, u32, u64)> {
+        let ib_aligned = ib_va & !3;
+        let key = (ib_aligned, icount, vertex_count, flip_winding);
+        let frame = crate::frame::current();
+        let found = {
             let cache = self.decoded_ibs.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = cache.get(&key) {
+            cache.get(&key).cloned()
+        };
+        if let Some(entry) = found {
+            // The title writes a meshlet buffer before it records the builds
+            // that read it, not between two of a frame: one look a frame.
+            // Check the 16-byte header every frame (fast stack read, catches
+            // reused addresses immediately) and run the full-buffer stamp every
+            // MESHLET_FULL_RECHECK_FRAMES frames (or every frame if `always`).
+            let still = if !meshlet_check() {
+                true
+            } else if entry.checked_at.load(Ordering::Relaxed) == frame {
+                MESHLET_LOOKS[0].fetch_add(1, Ordering::Relaxed);
+                true
+            } else {
+                let header = title_bytes_fixed::<16>(ib_aligned);
+                let need_full = meshlet_check_always()
+                    || frame.saturating_sub(entry.full_checked_at.load(Ordering::Relaxed))
+                        >= MESHLET_FULL_RECHECK_FRAMES;
+                // Look at the bytes only once the header says this is still
+                // the decode's memory.
+                let now_stamp = if need_full && header == Some(entry.head16) {
+                    meshlet_stamp(ib_va, entry.source)
+                } else {
+                    None
+                };
+                if meshlet_entry_counted(&entry.head16, header, need_full, now_stamp, entry.stamp) {
+                    entry.checked_at.store(frame, Ordering::Relaxed);
+                    if need_full {
+                        entry.full_checked_at.store(frame, Ordering::Relaxed);
+                    }
+                    MESHLET_LOOKS[1].fetch_add(1, Ordering::Relaxed);
+                    true
+                } else {
+                    MESHLET_LOOKS[2].fetch_add(1, Ordering::Relaxed);
+                    false
+                }
+            };
+            if still {
                 list.keep(&entry.buffer);
-                return Some((entry.gpu_va, entry.icount));
+                return Some((entry.gpu_va, entry.icount, entry.stamp));
             }
         }
+        let head16 = title_bytes_fixed::<16>(ib_aligned)?;
         let mut bytes = Vec::new();
-        let (_, decoded_icount) =
-            decode_title_meshlet_ib(ib_va, icount, vertex_count, flip_winding, &mut bytes)?;
+        let (_, decoded_icount, source, stamp) = decode_title_meshlet_ib(
+            ib_va,
+            icount,
+            vertex_count,
+            flip_winding,
+            meshlet_check(),
+            &mut bytes,
+        )?;
         STATS[15].fetch_add(bytes.len() as u64, Ordering::Relaxed);
         let width = (bytes.len() as u64).max(256).next_multiple_of(256);
         let mut res: Option<ID3D12Resource> = None;
@@ -3738,12 +5020,22 @@ impl HwRtManager {
                 buffer,
                 gpu_va,
                 icount: decoded_icount,
+                source,
+                head16,
+                stamp,
+                checked_at: AtomicU64::new(frame),
+                full_checked_at: AtomicU64::new(frame),
             })
         };
         list.keep(&entry.buffer);
-        let ret = (entry.gpu_va, entry.icount);
-        let mut cache = self.decoded_ibs.write().unwrap_or_else(|e| e.into_inner());
-        cache.insert(key, entry);
+        let ret = (entry.gpu_va, entry.icount, entry.stamp);
+        // A decode the check could not stamp (a span beyond what a stamp
+        // copies) is not trusted to a cache key it cannot validate: the
+        // geometry is built again instead.
+        if !meshlet_check() || stamp != 0 {
+            let mut cache = self.decoded_ibs.write().unwrap_or_else(|e| e.into_inner());
+            cache.insert(key, entry);
+        }
         STATS[9].fetch_add(1, Ordering::Relaxed);
         Some(ret)
     }
@@ -3925,6 +5217,20 @@ impl HwRtManager {
             0
         };
 
+        // A late meshlet decode stamped the bytes it read as the list was
+        // submitted: that stamp is part of the topology a refit must find the
+        // same (a buffer the title wrote anew at the same address is another
+        // topology). A fill that gave no stamp (unreadable, or too large a
+        // span) forces a build rather than trusting a stale address.
+        for pb in prepared.iter_mut() {
+            for (gi, index_buffer, slot) in std::mem::take(&mut pb.late_stamps) {
+                match late_topology(index_buffer, slot.load(Ordering::Relaxed)) {
+                    Some(topology) => pb.topology[gi] = topology,
+                    None => pb.refit_safe = false,
+                }
+            }
+        }
+
         let uav_barrier = D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
             ..Default::default()
@@ -3963,7 +5269,7 @@ impl HwRtManager {
                     }
                 }
             }
-            let geom_keys = geom_keys_from_descs(&host_geoms, &pb.topology);
+            let geom_keys = geom_keys_from_descs(&host_geoms, &pb.topology, &pb.index_vas);
             // If the title requested PERFORM_UPDATE, ensure ALLOW_UPDATE is set
             // so even a first-time fallback rebuild is refittable on subsequent frames.
             let mut cur_base_flags = pb.flags.0 & !PERFORM_UPDATE;
@@ -3977,6 +5283,7 @@ impl HwRtManager {
             let refit_match: Option<(Arc<HostAs>, Arc<HostAs>, i32, u64)> = if pb.was_update_req
                 && refit_on
                 && pb.source_va != 0
+                && pb.refit_safe
             {
                 enum RefitPlan {
                     Ready(Arc<HostAs>, Arc<HostAs>, i32, u64),
@@ -3992,26 +5299,35 @@ impl HwRtManager {
                         && src_entry.update_scratch > 0
                         && (cur_base_flags & !ALLOW_COMPACT)
                             == (src_entry.base_flags & !ALLOW_COMPACT)
-                        && src_entry.geom_keys == geom_keys
                     {
-                        let uf = src_entry.base_flags | PERFORM_UPDATE;
-                        let us = src_entry.update_scratch;
-                        if pb.dest_va == pb.source_va && Arc::strong_count(src_entry) == 1 {
-                            let a = src_entry.clone();
-                            RefitPlan::Ready(a.clone(), a, uf, us)
-                        } else if let Some(dst_entry) = map.get(&pb.dest_va)
-                            && dst_entry.kind == AsKind::Blas
-                            && dst_entry.gpu_va != src_entry.gpu_va
-                            && dst_entry.size >= src_entry.size
-                            && dst_entry.allow_update == src_entry.allow_update
-                            && dst_entry.base_flags == src_entry.base_flags
-                            && dst_entry.update_scratch == src_entry.update_scratch
-                            && dst_entry.geom_keys == src_entry.geom_keys
-                            && Arc::strong_count(dst_entry) == 1
-                        {
-                            RefitPlan::Ready(src_entry.clone(), dst_entry.clone(), uf, us)
+                        if src_entry.geom_keys != geom_keys {
+                            // The source was built from an index buffer the
+                            // title has since rewritten at the same address:
+                            // a refit would read the old triangles. Counted
+                            // ([`note_refit_topology_refusal`]) and built
+                            // instead.
+                            note_refit_topology_refusal(&src_entry.geom_keys, &geom_keys);
+                            RefitPlan::None
                         } else {
-                            RefitPlan::AllocDest(src_entry.clone())
+                            let uf = src_entry.base_flags | PERFORM_UPDATE;
+                            let us = src_entry.update_scratch;
+                            if pb.dest_va == pb.source_va && Arc::strong_count(src_entry) == 1 {
+                                let a = src_entry.clone();
+                                RefitPlan::Ready(a.clone(), a, uf, us)
+                            } else if let Some(dst_entry) = map.get(&pb.dest_va)
+                                && dst_entry.kind == AsKind::Blas
+                                && dst_entry.gpu_va != src_entry.gpu_va
+                                && dst_entry.size >= src_entry.size
+                                && dst_entry.allow_update == src_entry.allow_update
+                                && dst_entry.base_flags == src_entry.base_flags
+                                && dst_entry.update_scratch == src_entry.update_scratch
+                                && dst_entry.geom_keys == src_entry.geom_keys
+                                && Arc::strong_count(dst_entry) == 1
+                            {
+                                RefitPlan::Ready(src_entry.clone(), dst_entry.clone(), uf, us)
+                            } else {
+                                RefitPlan::AllocDest(src_entry.clone())
+                            }
                         }
                     } else {
                         RefitPlan::None
@@ -4377,6 +5693,9 @@ impl HwRtManager {
             let mut host_geoms: Vec<D3D12_RAYTRACING_GEOMETRY_DESC> =
                 Vec::with_capacity(b.geometries.len());
             let mut topology: Vec<u64> = Vec::with_capacity(b.geometries.len());
+            let mut index_vas: Vec<u64> = Vec::with_capacity(b.geometries.len());
+            let mut late_stamps: Vec<(usize, u64, Arc<AtomicU64>)> = Vec::new();
+            let mut refit_safe = true;
             let mut patches: Vec<(usize, u8)> = Vec::new();
 
             // Every geometry of the title's keeps its place (`GeometryIndex`):
@@ -4385,6 +5704,7 @@ impl HwRtManager {
                 let gi = host_geoms.len();
                 match *g {
                     OwnedGeometry::Triangles { flags: gflags, index_buffer, .. } => {
+                        index_vas.push(index_buffer);
                         match self.prepare_triangles(
                             list,
                             &list4,
@@ -4398,7 +5718,7 @@ impl HwRtManager {
                             &mut keyed,
                             &mut ranges,
                         ) {
-                            Some((desc, staged)) => {
+                            Some(PreparedTriangles { desc, staged, content, late_stamp, refit_safe: safe }) => {
                                 for (bit, kind) in [(1u8, 1u8), (2, 2), (4, 3)] {
                                     if staged & bit != 0 {
                                         patches.push((gi, kind));
@@ -4407,7 +5727,17 @@ impl HwRtManager {
                                 // SAFETY: a `TRIANGLES` descriptor of ours.
                                 let indexed = unsafe { desc.Anonymous.Triangles.IndexCount } != 0;
                                 host_geoms.push(desc);
-                                topology.push(if indexed { index_buffer } else { 0 });
+                                // A meshlet buffer the title wrote anew at the
+                                // same address is another topology: built
+                                // again, not refitted ([`refit_topology`]).
+                                topology.push(refit_topology(indexed, index_buffer, content));
+                                if let Some(slot) = late_stamp {
+                                    // The stamp arrives with the fill at
+                                    // submission: patched into `topology` in
+                                    // `flush_blas_waves`.
+                                    late_stamps.push((gi, index_buffer, slot));
+                                }
+                                refit_safe &= safe;
                             }
                             None => {
                                 host_geoms.push(self.inactive_geometry(true, gflags));
@@ -4421,6 +5751,7 @@ impl HwRtManager {
                             .unwrap_or_else(|| self.inactive_geometry(false, gflags));
                         host_geoms.push(desc);
                         topology.push(0);
+                        index_vas.push(0);
                     }
                 }
             }
@@ -4434,6 +5765,9 @@ impl HwRtManager {
                     flags,
                     geoms: host_geoms,
                     topology,
+                    index_vas,
+                    late_stamps,
+                    refit_safe,
                     patches,
                     postbuild: &b.postbuild,
                     key: if keyed {
@@ -4494,13 +5828,11 @@ impl HwRtManager {
         })
     }
 
-    /// A triangle geometry as the build is given it, and which of its
-    /// addresses are offsets into `stage` (bits: 1 vertices, 2 indices, 4
-    /// transform); `None` if it cannot be given. Indices are in range of the
-    /// vertex count given and positions sane whatever the title's buffers
-    /// hold: decoded on the CPU with [`sane_triangle`] / [`sane_position`],
-    /// else copied on the card (`clamp_ib`, `copy_vb`) at every build and
-    /// refit.
+    /// A triangle geometry as the build is given it ([`PreparedTriangles`]);
+    /// `None` if it cannot be given. Indices are in range of the vertex
+    /// count given and positions sane whatever the title's buffers hold:
+    /// decoded on the CPU with [`sane_triangle`] / [`sane_position`], else
+    /// copied on the card (`clamp_ib`, `copy_vb`) at every build and refit.
     #[allow(clippy::too_many_arguments)]
     fn prepare_triangles(
         &self,
@@ -4515,7 +5847,7 @@ impl HwRtManager {
         was_update_req: bool,
         keyed: &mut bool,
         ranges: &mut Vec<(u64, u64)>,
-    ) -> Option<(D3D12_RAYTRACING_GEOMETRY_DESC, u8)> {
+    ) -> Option<PreparedTriangles> {
         let OwnedGeometry::Triangles {
             flags: gflags,
             transform3x4,
@@ -4534,6 +5866,16 @@ impl HwRtManager {
             return None;
         }
         let mut staged = 0u8;
+        // Of a meshlet index buffer, the stamp of the bytes decoded
+        // ([`meshlet_check`]; 0 otherwise): part of the topology a refit
+        // must find the same ([`refit_topology`]).
+        let mut content = 0u64;
+        // The stamp of a late meshlet decode, which only arrives when the
+        // list is submitted ([`LateFill`]).
+        let mut late_stamp: Option<Arc<AtomicU64>> = None;
+        // Whether this geometry's topology is known well enough for a refit
+        // of its source to read it: false forces a build.
+        let mut refit_safe = true;
         // Bit 15 of StrideInBytes is title's winding-flip flag
         // for meshlet index buffers (`LoadTriangles`: `s14 >> 15`).
         let flip_winding = (vertex_stride & 0x8000) != 0;
@@ -4647,27 +5989,64 @@ impl HwRtManager {
                 // buffer's packed count keep their reserved `0,0,0`. The
                 // per-mesh cache is bypassed: its key is the address alone,
                 // so it could not tell a rewritten buffer from the one it
-                // decoded.
-                let (off, fill) =
-                    stage_meshlet_late(stage, index_buffer, index_count, vertex_count, flip_winding)?;
+                // decoded. The fill stamps what it decodes at submission and
+                // the caller patches it into the topology; no stamp forces a
+                // build ([`late_topology`]).
+                let (off, fill) = stage_meshlet_late(
+                    stage,
+                    index_buffer,
+                    index_count,
+                    vertex_count,
+                    flip_winding,
+                    meshlet_check(),
+                )?;
+                late_stamp = fill.stamp.clone();
+                if late_stamp.is_some() {
+                    // The topology's content is unknown until the fill runs.
+                    refit_safe = false;
+                }
                 late.push(fill);
                 staged |= 2;
                 Some((off, (index_count / 3) * 3))
             } else if !b.is_rehydrate {
                 // Dynamic/skinned BLASes rebuild every frame with the same
                 // immutable meshlet IB: cache the decoded buffer once.
-                self.cached_meshlet_ib(list, index_buffer, index_count, vertex_count, flip_winding)
+                self.cached_meshlet_ib(list, index_buffer, index_count, vertex_count, flip_winding).map(
+                    |(ib, n, stamp)| {
+                        content = stamp;
+                        if meshlet_check() && stamp == 0 {
+                            refit_safe = false;
+                        }
+                        (ib, n)
+                    },
+                )
             } else {
                 // Static rehydrated BLASes are built once: pack into the
                 // shared batch upload chunk without allocating per-mesh buffers.
-                decode_title_meshlet_ib(index_buffer, index_count, vertex_count, flip_winding, stage).map(
-                    |(off, n)| {
-                        STATS[9].fetch_add(1, Ordering::Relaxed);
-                        STATS[15].fetch_add(u64::from(n) * 2, Ordering::Relaxed);
-                        staged |= 2;
-                        (off, n)
-                    },
+                // A stamp is only needed of a structure a later refit may read.
+                let updatable = was_update_req
+                    || (b.flags
+                        & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32)
+                        != 0;
+                let need_stamp = meshlet_check() && updatable;
+                decode_title_meshlet_ib(
+                    index_buffer,
+                    index_count,
+                    vertex_count,
+                    flip_winding,
+                    need_stamp,
+                    stage,
                 )
+                .map(|(off, n, _, stamp)| {
+                    content = stamp;
+                    if need_stamp && stamp == 0 {
+                        refit_safe = false;
+                    }
+                    STATS[9].fetch_add(1, Ordering::Relaxed);
+                    STATS[15].fetch_add(u64::from(n) * 2, Ordering::Relaxed);
+                    staged |= 2;
+                    (off, n)
+                })
             };
             let Some((ib, decoded_icount)) = decoded else {
                 static BAD_MIB: AtomicU64 = AtomicU64::new(0);
@@ -4825,25 +6204,37 @@ impl HwRtManager {
                     ranges.push((transform3x4, 48));
                 }
                 let tx = sh.gpu(transform3x4);
-                if tx.is_multiple_of(16) {
-                    tx
+                let read = if tx.is_multiple_of(16) {
+                    Some(tx)
                 } else if let Some(tx_bytes) = transform_bytes(transform3x4) {
                     let tx_off = align_stage(stage);
                     stage.extend_from_slice(&tx_bytes);
                     staged |= 4;
-                    tx_off
+                    Some(tx_off)
                 } else {
-                    0
+                    None
+                };
+                if let Some(tx) = transform_out(read, tx_missing_out()) {
+                    // Unreadable with the switch off: the identity, as
+                    // before, built at the origin of its BLAS instead of
+                    // where the title put it.
+                    tx
+                } else {
+                    SANITY[7].fetch_add(1, Ordering::Relaxed);
+                    return None;
                 }
+            } else if let Some(tx) = transform_out(None, tx_missing_out()) {
+                tx
             } else {
-                0
+                SANITY[7].fetch_add(1, Ordering::Relaxed);
+                return None;
             }
         } else {
             0
         };
 
-        Some((
-            D3D12_RAYTRACING_GEOMETRY_DESC {
+        Some(PreparedTriangles {
+            desc: D3D12_RAYTRACING_GEOMETRY_DESC {
                 Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
                 Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(gflags as i32),
                 Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
@@ -4862,7 +6253,10 @@ impl HwRtManager {
                 },
             },
             staged,
-        ))
+            content,
+            late_stamp,
+            refit_safe,
+        })
     }
 
     /// `bound`: set when it bound a pipeline of its own (the title's are set
@@ -6076,18 +7470,98 @@ mod tests {
         assert_eq!(pool.take(b), None);
         assert_eq!(pool.take(b), None);
         // The first list is reset: its piece is the next build's.
-        assert_eq!(pool.give(b, 1), None);
+        assert!(pool.give(b, 1, LEASE_SPARE).is_empty());
         assert_eq!(pool.take(LeasePool::<u32>::bucket(2 << 20)), None, "another size: not that piece");
         assert_eq!(pool.take(b), Some(1));
         assert_eq!(pool.take(b), None, "taken: not handed out again");
         // Past the spare bound a piece given back is let go.
         let big = LEASE_SPARE / 2;
-        assert_eq!(pool.give(big, 2), None);
-        assert_eq!(pool.give(big, 3), None);
-        assert_eq!(pool.give(b, 4), Some(4), "over the spare bound: let go");
+        assert!(pool.give(big, 2, LEASE_SPARE).is_empty());
+        assert!(pool.give(big, 3, LEASE_SPARE).is_empty());
+        assert_eq!(pool.give(b, 4, LEASE_SPARE), vec![4], "over the spare bound: let go");
         assert_eq!(pool.free_bytes, LEASE_SPARE);
         assert!(pool.take(big).is_some());
         assert_eq!(pool.free_bytes, big);
+    }
+
+    /// The lease cap follows the card: the full spare while it is within its
+    /// budget (byte for byte the old behaviour), 32 MiB only once it is over.
+    #[test]
+    fn the_lease_cap_shrinks_only_while_the_card_is_over_its_budget() {
+        use super::{LEASE_SPARE, LEASE_TRIM, lease_cap};
+        assert_eq!(lease_cap(None), LEASE_SPARE, "no answer: the full cap");
+        assert_eq!(lease_cap(Some([8000 << 20, 7999 << 20, 0, 0])), LEASE_SPARE, "under: the full cap");
+        assert_eq!(lease_cap(Some([8000 << 20, 8000 << 20, 0, 0])), LEASE_SPARE, "at it: not over");
+        assert_eq!(
+            lease_cap(Some([8000 << 20, (8000 << 20) + 1, 0, 0])),
+            LEASE_TRIM,
+            "over by a byte: trimmed"
+        );
+        assert_eq!(lease_cap(Some([8000 << 20, 9000 << 20, 0, 0])), LEASE_TRIM, "well over: trimmed");
+    }
+
+    /// Over the budget the spares stop at [`LEASE_TRIM`], and the trim says
+    /// how often it was in force and what it let go: the oldest spares go
+    /// first, so the cap holds at the next give, and a piece bigger than the
+    /// whole cap brings the pool to empty and is let go itself.
+    #[test]
+    fn the_trimmed_cap_keeps_the_spares_smaller_and_says_what_it_dropped() {
+        use super::{LEASE_SPARE, LEASE_TRIM, LeasePool};
+        let mut pool: LeasePool<u32> = LeasePool::new();
+        let piece = 16 << 20;
+        // 32 MiB fits exactly; the third 16 MiB piece brings the oldest.
+        assert!(pool.give(piece, 1, LEASE_TRIM).is_empty());
+        assert!(pool.give(piece, 2, LEASE_TRIM).is_empty());
+        assert_eq!(pool.give(piece, 3, LEASE_TRIM), vec![1], "over the trimmed cap: the oldest goes");
+        assert_eq!(pool.trimmed, 3, "each give under the trim is counted");
+        assert_eq!(pool.trimmed_away, 1, "the one it let go");
+        assert_eq!(pool.free_bytes, LEASE_TRIM);
+        assert_eq!(pool.buckets(), vec![(piece, 2)], "the two newest stay");
+        // A piece bigger than the whole cap: the pool empties, and the piece
+        // itself is let go too.
+        let big = 64 << 20;
+        let mut over: LeasePool<u32> = LeasePool::new();
+        assert!(over.give(piece, 1, LEASE_TRIM).is_empty());
+        assert!(over.give(piece, 2, LEASE_TRIM).is_empty());
+        let mut gone = over.give(big, 3, LEASE_TRIM);
+        gone.sort_unstable();
+        assert_eq!(gone, vec![1, 2, 3], "the spares go first, then the piece itself");
+        assert_eq!(over.free_bytes, 0, "the cap holds: nothing left");
+        assert_eq!(over.trimmed_away, 3);
+        // Within the budget the same pieces fit: the 256 MiB cap is the old
+        // path and nothing is counted.
+        let mut full: LeasePool<u32> = LeasePool::new();
+        assert!(full.give(piece, 1, LEASE_SPARE).is_empty());
+        assert!(full.give(piece, 2, LEASE_SPARE).is_empty());
+        assert!(full.give(piece, 3, LEASE_SPARE).is_empty(), "the full cap keeps it");
+        assert_eq!((full.trimmed, full.trimmed_away), (0, 0), "the full cap counts nothing");
+    }
+
+    /// The spare histogram counts the pieces the pool holds by their bucket,
+    /// smallest first, and the text after `spare MB` says the same.
+    #[test]
+    fn the_spare_histogram_counts_pieces_by_bucket() {
+        use super::{LEASE_SPARE, LeasePool, spare_text};
+        let mut pool: LeasePool<u32> = LeasePool::new();
+        for (id, size) in [(64 << 10), (64 << 10), (1 << 20), (4 << 20), (4 << 20)].into_iter().enumerate() {
+            assert!(pool.give(size, id as u32, LEASE_SPARE).is_empty());
+        }
+        assert_eq!(
+            pool.buckets(),
+            vec![(64 << 10, 2), (1 << 20, 1), (4 << 20, 2)],
+            "by bucket, smallest first"
+        );
+        let _ = pool.take(4 << 20);
+        assert_eq!(
+            pool.buckets(),
+            vec![(64 << 10, 2), (1 << 20, 1), (4 << 20, 1)],
+            "a taken piece is not in it"
+        );
+        assert_eq!(
+            spare_text(&pool),
+            ", trimmed 0 (0 let go), spare buckets 64Kx2 1Mx1 4Mx1",
+            "the line says what the pool holds"
+        );
     }
 
     #[test]
@@ -6268,8 +7742,9 @@ mod tests {
         put(mesh, &ib);
         let mut copied = Vec::new();
         let mut in_place = Vec::new();
-        let from_copy = super::decode_title_meshlet_ib_read(mesh, 9, 1000, false, &mut copied);
-        let from_map = super::decode_title_meshlet_ib_in_place(mesh, 9, 1000, false, &mut in_place);
+        let from_copy = super::decode_title_meshlet_ib_read(mesh, 9, 1000, false, false, &mut copied);
+        let from_map =
+            super::decode_title_meshlet_ib_in_place(mesh, 9, 1000, false, false, &mut in_place);
         assert_eq!(from_copy.flatten(), from_map, "the same answer");
         assert_eq!(copied, in_place, "the same triangles, byte for byte");
         let triangles: Vec<u32> = copied.chunks_exact(2).map(|c| u32::from(u16::from_le_bytes([c[0], c[1]]))).collect();
@@ -6325,12 +7800,13 @@ mod tests {
         unsafe { std::ptr::copy_nonoverlapping(ib.as_ptr(), mesh as *mut u8, ib.len()) };
         let mut copied = Vec::new();
         assert!(
-            super::decode_title_meshlet_ib_read(mesh, 3, 5000, false, &mut copied).is_none(),
+            super::decode_title_meshlet_ib_read(mesh, 3, 5000, false, false, &mut copied).is_none(),
             "the copy crosses into the third page, so it is refused"
         );
         let mut in_place = Vec::new();
-        let from_map = super::decode_title_meshlet_ib_in_place(mesh, 3, 5000, false, &mut in_place);
-        assert_eq!(from_map, Some((0, 3)), "the read in place still decodes the triangle");
+        let from_map =
+            super::decode_title_meshlet_ib_in_place(mesh, 3, 5000, false, false, &mut in_place);
+        assert_eq!(from_map, Some((0, 3, 0, 0)), "the read in place still decodes the triangle");
         assert_eq!(in_place, [0u8; 6], "as degenerate: past its readable pages");
         // SAFETY: our reservation.
         unsafe { VirtualFree(base as _, 0, MEM_RELEASE) };
@@ -6452,6 +7928,101 @@ mod tests {
         drop(in_tlas);
         assert_eq!(ledger.freed.load(super::Ordering::Relaxed), 4096 + 512);
         assert_eq!(ledger.freed_evicted.load(super::Ordering::Relaxed), 4096, "not evicted");
+    }
+
+    /// The plan's §5.2: the bytes the line has always printed stay the BLAS
+    /// total, and the per-kind split adds the counts and the TLAS side.
+    #[test]
+    fn the_ledger_splits_freed_counts_and_bytes_by_kind() {
+        use super::AsKind;
+        let ledger: &'static Ledger = Box::leak(Box::default());
+        drop(BlasMemory::new(4096, ledger));
+        assert_eq!(ledger.freed.load(super::Ordering::Relaxed), 4096, "the old BLAS byte figure");
+        assert_eq!(ledger.freed_n[0].load(super::Ordering::Relaxed), 1, "one BLAS freed");
+        assert_eq!(ledger.freed_bytes[0].load(super::Ordering::Relaxed), 4096);
+        assert_eq!(ledger.freed_n[1].load(super::Ordering::Relaxed), 0, "no TLAS yet");
+        assert_eq!(ledger.freed_bytes[1].load(super::Ordering::Relaxed), 0);
+        ledger.note_freed(AsKind::Tlas, 8192);
+        assert_eq!(ledger.freed_n[1].load(super::Ordering::Relaxed), 1, "one TLAS freed");
+        assert_eq!(ledger.freed_bytes[1].load(super::Ordering::Relaxed), 8192);
+        assert_eq!(ledger.freed.load(super::Ordering::Relaxed), 4096, "TLAS bytes are not the BLAS figure");
+        ledger.note_freed(AsKind::Blas, 1024);
+        assert_eq!(ledger.freed_n[0].load(super::Ordering::Relaxed), 2);
+        assert_eq!(ledger.freed_bytes[0].load(super::Ordering::Relaxed), 5120);
+        assert_eq!(ledger.freed.load(super::Ordering::Relaxed), 5120, "BLAS bytes stay the figure");
+    }
+
+    /// The §5.4 threshold: run #5's TLAS churn alone ran at 60.1 a second, so
+    /// 64 is the line between a scene's mapping pressure and a quiet second.
+    #[test]
+    fn the_mapping_burst_threshold_sits_above_the_measured_scene_rate() {
+        use super::{MAPPING_BURST_LEAST, mapping_burst_wanted};
+        assert_eq!(MAPPING_BURST_LEAST, 64, "the chosen threshold");
+        assert!(!mapping_burst_wanted(0), "an idle second says nothing");
+        assert!(!mapping_burst_wanted(60), "run #5's average alone is below it");
+        assert!(!mapping_burst_wanted(63));
+        assert!(mapping_burst_wanted(64), "at the threshold the line is made");
+        assert!(mapping_burst_wanted(1000));
+    }
+
+    /// The window's ends are written from the Unix epoch in UTC, so a line
+    /// can be matched to `journalctl -k --utc` by eye.
+    #[test]
+    fn the_mapping_burst_window_is_written_in_utc() {
+        use super::utc_text;
+        assert_eq!(utc_text(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(utc_text(1_796_644_106_512), "2026-12-07T11:48:26.512Z");
+        assert_eq!(utc_text(1_709_210_096_789), "2024-02-29T12:34:56.789Z", "a leap day");
+        assert_eq!(utc_text(946_684_799_999), "1999-12-31T23:59:59.999Z");
+    }
+
+    #[test]
+    fn the_mapping_burst_line_names_its_window_and_the_as_split() {
+        use super::{BurstTotals, burst_since, mapping_burst_text};
+        let d = BurstTotals {
+            made_n: 61,
+            made_bytes: 12 << 20,
+            as_made: [[40, 1 << 20], [20, 8 << 20]],
+            reused: [0, 3],
+            host_n: 9,
+            host_bytes: 3 << 20,
+        };
+        let elapsed = std::time::Duration::from_millis(1010);
+        let text = mapping_burst_text(&d, elapsed, 1_796_644_106_512, 1_796_644_107_522, true);
+        assert_eq!(
+            text,
+            "mapping burst: 70 committed buffers, 15 MB in the last 1.01 s, window \
+             2026-12-07T11:48:26.512Z to 2026-12-07T11:48:27.522Z UTC (AS TLAS 20 made (8 MB), 3 reused; \
+             AS BLAS 40 made (1 MB), 0 reused; other hwrt buffers 1 made (3 MB); host buffers 9 made (3 MB))"
+        );
+        // With the pool off there are no reuses to name.
+        let text = mapping_burst_text(&d, elapsed, 1_796_644_106_512, 1_796_644_107_522, false);
+        assert_eq!(
+            text,
+            "mapping burst: 70 committed buffers, 15 MB in the last 1.01 s, window \
+             2026-12-07T11:48:26.512Z to 2026-12-07T11:48:27.522Z UTC (AS TLAS 20 made (8 MB); \
+             AS BLAS 40 made (1 MB); other hwrt buffers 1 made (3 MB); host buffers 9 made (3 MB))"
+        );
+        // One tick's difference: every counter, the per-kind pairs included.
+        let before = BurstTotals {
+            made_n: 10,
+            made_bytes: 2 << 20,
+            as_made: [[2, 512 << 10], [1, 1 << 20]],
+            reused: [1, 2],
+            host_n: 4,
+            host_bytes: 1 << 20,
+        };
+        let mut now = before;
+        now.made_n += 61;
+        now.made_bytes += 12 << 20;
+        now.as_made[0][0] += 40;
+        now.as_made[0][1] += 1 << 20;
+        now.as_made[1][0] += 20;
+        now.as_made[1][1] += 8 << 20;
+        now.reused[1] += 3;
+        now.host_n += 9;
+        now.host_bytes += 3 << 20;
+        assert_eq!(burst_since(&now, &before), d, "the delta is the line's input");
     }
 
     #[test]
@@ -6607,7 +8178,8 @@ mod tests {
         ib.extend((0..203u16).flat_map(|i| i.to_le_bytes()));
         put(mesh, &ib);
         let mut stage = Vec::new();
-        let (off, fill) = super::stage_meshlet_late(&mut stage, mesh, 9, 1000, false).expect("reserved");
+        let (off, fill) =
+            super::stage_meshlet_late(&mut stage, mesh, 9, 1000, false, false).expect("reserved");
         assert_eq!(off, 0);
         assert_eq!(stage.len(), 18, "three triangles of 6 bytes, from the count alone");
         assert!(stage.iter().all(|&b| b == 0), "nothing read at translation");
@@ -6615,7 +8187,7 @@ mod tests {
         // SAFETY: the reserved region is inside `upload`.
         unsafe { fill.fill(upload.as_mut_ptr()) };
         let mut direct = Vec::new();
-        super::decode_title_meshlet_ib(mesh, 9, 1000, false, &mut direct).expect("decoded");
+        super::decode_title_meshlet_ib(mesh, 9, 1000, false, false, &mut direct).expect("decoded");
         assert_eq!(direct.len(), 12, "two packed triangles of the three asked for");
         assert_eq!(&upload[..12], direct.as_slice(), "the fill gives the decode's triangles");
         assert_eq!(&upload[12..], &[0u8; 6], "the triangle past the packed count stays 0,0,0");
@@ -6637,5 +8209,475 @@ mod tests {
             VirtualFree(base as _, 0, MEM_RELEASE);
             VirtualFree(gone as _, 0, MEM_RELEASE);
         }
+    }
+
+    /// A structural count is a title number, not a promise. Above the bound
+    /// the decoding path refuses, the late reservation is refused too, and
+    /// the stage is left untouched.
+    #[test]
+    fn a_late_read_refuses_a_count_above_the_sanitise_cap() {
+        let cap = super::SANITIZE_MOST;
+
+        let mut stage = Vec::new();
+        assert!(
+            super::stage_quant24_late(&mut stage, 0x1000, cap + 1, 8).is_none(),
+            "one vertex past the cap"
+        );
+        assert!(stage.is_empty(), "a refused count reserves nothing");
+        assert!(super::stage_quant24_late(&mut stage, 0x1000, cap, 8).is_some(), "at the cap");
+        assert_eq!(stage.len(), cap as usize * 12);
+
+        let mut stage = Vec::new();
+        assert!(
+            super::stage_meshlet_late(&mut stage, 0x2000, cap * 3 + 3, 1000, false, false).is_none(),
+            "one triangle past the cap"
+        );
+        assert!(stage.is_empty(), "a refused count reserves nothing");
+        assert!(
+            super::stage_meshlet_late(&mut stage, 0x2000, cap * 3, 1000, false, false).is_some(),
+            "at the cap"
+        );
+        assert_eq!(stage.len(), cap as usize * 6);
+    }
+
+    /// The reservation is fallible: bytes that cannot be allocated answer
+    /// `None` and leave the stage untouched, rather than aborting on a bogus
+    /// title count; a normal reservation still lands at its aligned offset.
+    #[test]
+    fn a_reservation_that_cannot_be_made_is_refused() {
+        let mut stage = Vec::new();
+        assert!(super::reserve_stage(&mut stage, u64::MAX / 2).is_none(), "half the address space");
+        assert!(stage.is_empty(), "a refused reservation leaves the stage untouched");
+
+        assert_eq!(super::reserve_stage(&mut stage, 24), Some(0), "an empty stage reserves at its start");
+        assert_eq!(stage.len(), 24);
+        assert_eq!(super::reserve_stage(&mut stage, 8), Some(32), "the next reservation is 16-byte aligned");
+        assert_eq!(stage.len(), 40, "8 bytes of padding and the 8 reserved");
+        assert!(stage.iter().all(|&b| b == 0), "reserved bytes are zeroed");
+    }
+
+    /// `LVINUX_HW_RT_MESHLET_CHECK`: a decode found in the cache is used only
+    /// while title memory holds the bytes it was decoded from. The 16-byte
+    /// header is looked at every frame (a reused address is caught at once),
+    /// and the full stamp when due.
+    #[test]
+    fn a_cached_meshlet_decode_is_refused_when_its_title_bytes_change() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        // SAFETY: plain allocation, freed below.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 1 << 12, MEM_RESERVE, PAGE_READWRITE) } as u64;
+        assert_ne!(base, 0);
+        // SAFETY: inside the reservation.
+        assert!(!unsafe { VirtualAlloc(base as _, 1 << 12, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        let at = base + 0x100;
+        let put = |bytes: &[u8]| {
+            // SAFETY: the whole page is committed and ours.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len()) };
+        };
+
+        // What a decode read: a 16-byte header and a body behind it.
+        let first: [u8; 16] = core::array::from_fn(|i| i as u8);
+        let mut source = first.to_vec();
+        source.extend_from_slice(&[7u8; 48]);
+        put(&source);
+        let head16 = super::title_bytes_fixed::<16>(at).expect("the header");
+        let stamp = super::stamp_of([&source[..]]);
+        assert!(super::meshlet_entry_still(&head16, Some(head16), false, None, stamp), "the same bytes");
+        assert!(
+            super::meshlet_entry_still(
+                &head16,
+                super::title_bytes_fixed::<16>(at),
+                true,
+                super::meshlet_stamp(at, source.len() as u64),
+                stamp
+            ),
+            "the full stamp matches when due"
+        );
+
+        // The title's allocator gives the address to another mesh: the
+        // header differs, and the cached decode is refused before the body
+        // is looked at.
+        let mut changed_header = first;
+        changed_header[4] = changed_header[4].wrapping_add(1);
+        let mut other = changed_header.to_vec();
+        other.extend_from_slice(&[9u8; 48]);
+        put(&other);
+        assert!(
+            !super::meshlet_entry_still(
+                &head16,
+                super::title_bytes_fixed::<16>(at),
+                false,
+                None,
+                stamp
+            ),
+            "a changed header at the same VA is refused"
+        );
+
+        // The same header, other bytes: caught when the full check is due.
+        put(&source);
+        let mut changed_body = source.clone();
+        changed_body[20] ^= 0x40;
+        put(&changed_body);
+        assert!(
+            !super::meshlet_entry_still(
+                &head16,
+                super::title_bytes_fixed::<16>(at),
+                true,
+                super::meshlet_stamp(at, source.len() as u64),
+                stamp
+            ),
+            "a changed body is refused by the full stamp"
+        );
+        assert!(
+            super::meshlet_entry_still(
+                &head16,
+                super::title_bytes_fixed::<16>(at),
+                false,
+                None,
+                stamp
+            ),
+            "the header alone is trusted until the full check is due"
+        );
+        assert!(!super::meshlet_entry_still(&head16, None, false, None, stamp), "an unreadable header is refused");
+
+        // SAFETY: our reservation.
+        unsafe { VirtualFree(base as _, 0, MEM_RELEASE) };
+    }
+
+    /// A refit's topology carries the meshlet bytes' stamp: the same address
+    /// with other bytes is another topology, built again. A late fill that
+    /// gives no stamp (unreadable) forces a build rather than trusting a
+    /// stale address.
+    #[test]
+    fn a_refit_topology_differs_when_the_bytes_at_the_same_address_do() {
+        use std::sync::atomic::Ordering;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        let va = 0x1_0000;
+        assert_eq!(super::refit_topology(true, va, 0), va, "without a stamp: the title's address, as before");
+        assert_eq!(super::refit_topology(false, va, 7), 0, "no index buffer: no topology");
+        let one = super::stamp_of([&b"one mesh"[..]]);
+        let two = super::stamp_of([&b"two mesh"[..]]);
+        assert_ne!(one, two);
+        assert_ne!(
+            super::refit_topology(true, va, one),
+            super::refit_topology(true, va, two),
+            "same address, other bytes: built again, not refitted"
+        );
+        assert_eq!(super::late_topology(va, one), Some(super::refit_topology(true, va, one)));
+        assert_eq!(super::late_topology(va, 0), None, "a fill that gave no stamp forces a build");
+
+        // The real late-read path: stage a meshlet buffer, fill it as the
+        // list is submitted, and write it anew at the same address.
+        // SAFETY: plain allocation, freed below.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 1 << 12, MEM_RESERVE, PAGE_READWRITE) } as u64;
+        assert_ne!(base, 0);
+        // SAFETY: inside the reservation.
+        assert!(!unsafe { VirtualAlloc(base as _, 1 << 12, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        let mesh = base + 0x600;
+        let put = |bytes: &[u8]| {
+            // SAFETY: the whole page is committed and ours.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), mesh as *mut u8, bytes.len()) };
+        };
+        let mut ib = Vec::new();
+        for w in [2u32, 2, 0, 0, 100, 0, 0, 0, 200, 0, 0, 32_896, 2_113_538] {
+            ib.extend_from_slice(&w.to_le_bytes());
+        }
+        ib.extend((0..203u16).flat_map(|i| i.to_le_bytes()));
+        put(&ib);
+        let fill_stamp = |stage: &mut Vec<u8>| {
+            let (_, fill) =
+                super::stage_meshlet_late(stage, mesh, 9, 1000, false, true).expect("reserved");
+            let slot = fill.stamp.clone().expect("a stamp slot");
+            let mut upload = stage.clone();
+            // SAFETY: the reserved region is inside `upload`.
+            unsafe { fill.fill(upload.as_mut_ptr()) };
+            slot.load(Ordering::Relaxed)
+        };
+        let mut stage = Vec::new();
+        let first_stamp = fill_stamp(&mut stage);
+        assert_ne!(first_stamp, 0, "the fill stamped the bytes it read");
+        assert_eq!(
+            super::late_topology(mesh, first_stamp),
+            Some(super::refit_topology(true, mesh, first_stamp))
+        );
+
+        // The title writes the buffer again at the same address (the first
+        // vertex index's bytes): another stamp, another topology.
+        let mut changed = ib.clone();
+        changed[52] ^= 0x01;
+        put(&changed);
+        let mut stage = Vec::new();
+        let second_stamp = fill_stamp(&mut stage);
+        assert_ne!(second_stamp, 0, "the second fill stamped its bytes");
+        assert_ne!(first_stamp, second_stamp, "same address, other bytes: another stamp");
+        assert_ne!(
+            super::late_topology(mesh, first_stamp),
+            super::late_topology(mesh, second_stamp),
+            "another topology: built, not refitted"
+        );
+
+        // Title memory gone: the fill gives no stamp, which forces a build.
+        // SAFETY: plain reservation, freed below; nothing is committed.
+        let gone = unsafe { VirtualAlloc(std::ptr::null(), 1 << 12, MEM_RESERVE, PAGE_READWRITE) } as u64;
+        assert_ne!(gone, 0);
+        let mut stage = Vec::new();
+        let (_, fill) =
+            super::stage_meshlet_late(&mut stage, gone + 0x100, 9, 1000, false, true).expect("reserved");
+        let slot = fill.stamp.clone().expect("a stamp slot");
+        let mut upload = stage.clone();
+        // SAFETY: the reserved region is inside `upload`.
+        unsafe { fill.fill(upload.as_mut_ptr()) };
+        assert_eq!(slot.load(Ordering::Relaxed), 0, "unreadable: no stamp");
+        assert_eq!(super::late_topology(gone + 0x100, 0), None, "no stamp: a build is forced");
+
+        // SAFETY: our reservations.
+        unsafe {
+            VirtualFree(base as _, 0, MEM_RELEASE);
+            VirtualFree(gone as _, 0, MEM_RELEASE);
+        }
+    }
+
+    /// `LVINUX_HW_RT_TX_MISSING_OUT`: a geometry whose transform could not be
+    /// read is given inactive in its place (`None`; the caller pushes
+    /// `inactive_geometry`), not built with the identity at the origin of its
+    /// BLAS. With the switch off, the identity `0`, as before.
+    #[test]
+    fn a_geometry_whose_transform_cannot_be_read_is_given_inactive() {
+        assert_eq!(super::missing_transform_out(true), None, "switch on: inactive in its place");
+        assert_eq!(super::missing_transform_out(false), Some(0), "switch off: the identity, as before");
+    }
+
+    /// The artefact counters move only on their evidence: a cached decode
+    /// refused revalidation, and a refit refused because the same index
+    /// buffer address holds other bytes. A passing check and a different
+    /// address leave them.
+    #[test]
+    fn the_artefact_counters_move_only_on_their_evidence() {
+        use std::sync::atomic::Ordering;
+        let refused = || super::SANITY[8].load(Ordering::Relaxed);
+        let refits = || super::SANITY[9].load(Ordering::Relaxed);
+
+        let head16: [u8; 16] = core::array::from_fn(|i| i as u8);
+        let stamp = super::stamp_of([&head16[..]]);
+        let before = refused();
+        assert!(
+            super::meshlet_entry_counted(&head16, Some(head16), true, Some(stamp), stamp),
+            "the same bytes"
+        );
+        assert_eq!(refused(), before, "a passing revalidation is not refused");
+        assert!(
+            !super::meshlet_entry_counted(&head16, Some(head16), true, Some(stamp ^ 1), stamp),
+            "other bytes"
+        );
+        assert_eq!(refused(), before + 1, "a failed revalidation is counted");
+        assert!(!super::meshlet_entry_counted(&head16, None, false, None, stamp), "unreadable");
+        assert_eq!(refused(), before + 2, "an unreadable header is counted");
+
+        let tri = |index_buffer: u64, index_va: u64| super::GeomKey::Triangles {
+            flags: 0,
+            has_transform: false,
+            index_format: 0,
+            vertex_format: 0,
+            index_count: 3,
+            vertex_count: 3,
+            index_buffer,
+            index_va,
+        };
+        let before = refits();
+        let old = [tri(0x1000 ^ 0xAA, 0x1000)];
+        super::note_refit_topology_refusal(&old, &[tri(0x1000 ^ 0xAA, 0x1000)]);
+        assert_eq!(refits(), before, "a refit that can proceed is not counted");
+        super::note_refit_topology_refusal(&old, &[tri(0x1000 ^ 0xBB, 0x1000)]);
+        assert_eq!(refits(), before + 1, "the same address with other bytes is counted");
+        super::note_refit_topology_refusal(&old, &[tri(0x2000 ^ 0xBB, 0x2000)]);
+        assert_eq!(refits(), before + 1, "another address is not the rewrite hazard");
+        assert!(super::topology_only_changed(&old, &[tri(0x1000 ^ 0xBB, 0x1000)]));
+        assert!(!super::topology_only_changed(&old, &[tri(0x1000 ^ 0xAA, 0x1000)]));
+    }
+
+    /// Off parity (audit §1): with both switches `0` the port must be the
+    /// baseline: the refit topology is the plain index buffer, a decode
+    /// takes no stamp (so no extra title reads) and stages byte-identical
+    /// triangles, and an unreadable transform is the identity. The switch
+    /// values themselves are `toggled!`-cached and read once; these pure
+    /// decisions are what the cached values feed.
+    #[test]
+    fn with_both_switches_off_the_baseline_paths_are_unchanged() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        let va = 0x1_0000;
+        // Off: the topology is the title's index buffer, no XOR.
+        assert_eq!(super::refit_topology(true, va, 0), va, "off: the plain index buffer");
+        assert_eq!(super::refit_topology(false, va, 0), 0);
+        assert_eq!(super::transform_out(None, false), Some(0), "off: identity, as before");
+
+        // SAFETY: plain allocation, freed below.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 1 << 12, MEM_RESERVE, PAGE_READWRITE) } as u64;
+        assert_ne!(base, 0);
+        // SAFETY: inside the reservation.
+        assert!(!unsafe { VirtualAlloc(base as _, 1 << 12, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        let mesh = base + 0x100;
+        let mut ib = Vec::new();
+        for w in [2u32, 2, 0, 0, 100, 0, 0, 0, 200, 0, 0, 32_896, 2_113_538] {
+            ib.extend_from_slice(&w.to_le_bytes());
+        }
+        ib.extend((0..203u16).flat_map(|i| i.to_le_bytes()));
+        // SAFETY: the whole page is committed and ours.
+        unsafe { std::ptr::copy_nonoverlapping(ib.as_ptr(), mesh as *mut u8, ib.len()) };
+
+        // Off: no stamp asked for, so no source span and no stamp read.
+        let mut plain = Vec::new();
+        let (off, n, source, stamp) =
+            super::decode_title_meshlet_ib(mesh, 9, 1000, false, false, &mut plain).expect("decoded");
+        assert_eq!((source, stamp), (0, 0), "off: no stamp, no extra reads");
+        // On: the same triangles, byte for byte, with a stamp.
+        let mut stamped = Vec::new();
+        let (off_on, n_on, source_on, stamp_on) =
+            super::decode_title_meshlet_ib(mesh, 9, 1000, false, true, &mut stamped).expect("decoded");
+        assert_ne!(source_on, 0, "on: the source span");
+        assert_ne!(stamp_on, 0, "on: the stamp");
+        assert_eq!(n, n_on);
+        assert_eq!(
+            &plain[off as usize..off as usize + n as usize * 2],
+            &stamped[off_on as usize..off_on as usize + n_on as usize * 2],
+            "off and on stage the same triangles"
+        );
+
+        // SAFETY: our reservation.
+        unsafe { VirtualFree(base as _, 0, MEM_RELEASE) };
+    }
+
+    /// Audit §3.5 (S8/S9): a transform that reads is returned unchanged
+    /// whether `LVINUX_HW_RT_TX_MISSING_OUT` is on or off; the switch only
+    /// decides what an unreadable one gets. S8 (`missing_transform_out`
+    /// returning `None` unconditionally) and S9 (the off path returning
+    /// `None`) turn this red.
+    #[test]
+    fn a_readable_transform_is_returned_unchanged_under_both_switches() {
+        let readable = 0x1234_5670;
+        assert_eq!(super::transform_out(Some(readable), true), Some(readable), "on: unchanged");
+        assert_eq!(super::transform_out(Some(readable), false), Some(readable), "off: unchanged");
+        assert_eq!(super::transform_out(None, true), None, "on: unreadable is inactive");
+        assert_eq!(super::transform_out(None, false), Some(0), "off: unreadable is the identity");
+    }
+
+    /// `LVINUX_AS_POOL`: a buffer is the pool's only from the retire object's
+    /// `Drop` on; until then a build looking for one is given nothing. The
+    /// synthetic ids stand in for the resources, so no adapter is needed.
+    #[test]
+    fn a_buffer_is_pooled_only_once_its_retirement_has_run() {
+        use super::{AsKind, AsPool};
+        let pool = std::sync::Mutex::new(AsPool::<u64>::new());
+        // The `HostAs` dropped: the buffer is staged, its retire object made.
+        let token = pool.lock().unwrap().stage(AsKind::Tlas, 4 << 20, 7);
+        // A build at once: the buffer is still in the retire queue.
+        assert_eq!(
+            pool.lock().unwrap().take(AsKind::Tlas, 4 << 20),
+            None,
+            "still in the retire queue: a new build must get another buffer"
+        );
+        // The retire queue runs the return object's `Drop`: released with room.
+        pool.lock().unwrap().release(token, true);
+        assert_eq!(pool.lock().unwrap().take(AsKind::Tlas, 4 << 20), Some((4 << 20, 7)));
+    }
+
+    /// The pool takes the smallest buffer of its kind at least the need,
+    /// never one too small and never one of the other kind.
+    #[test]
+    fn the_pool_takes_the_smallest_buffer_big_enough_of_its_kind() {
+        use super::{AsKind, AsPool};
+        fn put(pool: &mut AsPool<u64>, kind: super::AsKind, size: u64, id: u64) {
+            let token = pool.stage(kind, size, id);
+            pool.release(token, true);
+        }
+        let mut pool = AsPool::<u64>::new();
+        put(&mut pool, AsKind::Tlas, 4 << 20, 4);
+        put(&mut pool, AsKind::Tlas, 16 << 20, 16);
+        put(&mut pool, AsKind::Tlas, 8 << 20, 8);
+        put(&mut pool, AsKind::Blas, 8 << 20, 108);
+        assert_eq!(pool.take(AsKind::Tlas, 5 << 20), Some((8 << 20, 8)), "the smallest at least the need");
+        assert_eq!(pool.take(AsKind::Tlas, 1), Some((4 << 20, 4)), "the smallest, whatever the need below it");
+        assert_eq!(pool.take(AsKind::Tlas, 9 << 20), Some((16 << 20, 16)));
+        assert_eq!(pool.take(AsKind::Tlas, 17 << 20), None, "nothing big enough: a new buffer");
+        assert_eq!(pool.take(AsKind::Blas, 1), Some((8 << 20, 108)), "its own kind");
+        assert_eq!(pool.take(AsKind::Tlas, 1), None, "a BLAS buffer is never a TLAS's, and sizes do not cross kinds");
+    }
+
+    /// The pool is bounded: no one size keeps more than
+    /// [`AS_POOL_PER_BUCKET`] buffers, a kind no more bytes than its cap (the
+    /// oldest go), and a buffer bigger than a kind's whole cap is let go when
+    /// the retire queue releases it.
+    #[test]
+    fn the_pool_is_bounded_by_kind_and_bucket() {
+        use super::{AS_POOL_PER_BUCKET, AsKind, AsPool, as_pool_cap, kind_index};
+        // One size bucket.
+        let mut pool = AsPool::<u64>::new();
+        for id in 0..(AS_POOL_PER_BUCKET as u64 + 2) {
+            let token = pool.stage(AsKind::Tlas, 4 << 20, id);
+            pool.release(token, true);
+        }
+        assert_eq!(pool.ready_len(AsKind::Tlas), AS_POOL_PER_BUCKET, "one size keeps no more");
+        assert_eq!(pool.take(AsKind::Tlas, 4 << 20), Some((4 << 20, 2)), "the oldest two went");
+        // A kind's bytes: 8 x 16 MiB is the TLAS cap, so the ninth lets the
+        // oldest go.
+        let mut pool = AsPool::<u64>::new();
+        for id in 0..9u64 {
+            let token = pool.stage(AsKind::Tlas, 16 << 20, 100 + id);
+            pool.release(token, true);
+        }
+        assert!(pool.ready_bytes(AsKind::Tlas) <= as_pool_cap(AsKind::Tlas), "the byte cap holds");
+        assert_eq!(pool.ready_len(AsKind::Tlas), 8, "the ninth release let the oldest go");
+        assert_eq!(pool.take(AsKind::Tlas, 1), Some((16 << 20, 101)), "the oldest of the eight");
+        // Bigger than the whole cap: let go at the release, not kept then
+        // trimmed.
+        let mut pool = AsPool::<u64>::new();
+        let token = pool.stage(AsKind::Tlas, as_pool_cap(AsKind::Tlas) + 1, 1);
+        pool.release(token, true);
+        assert_eq!(pool.ready_len(AsKind::Tlas), 0);
+        assert_eq!(pool.let_go[kind_index(AsKind::Tlas)], 1);
+    }
+
+    /// With the card over its budget when the retire queue runs, the buffer is
+    /// let go at the moment it would have been freed without the pool; when
+    /// the card goes over later, the drain empties the pool.
+    #[test]
+    fn a_buffer_with_no_room_is_let_go_and_over_budget_drains_the_pool() {
+        use super::{AsKind, AsPool, kind_index};
+        let mut pool = AsPool::<u64>::new();
+        let token = pool.stage(AsKind::Tlas, 4 << 20, 1);
+        pool.release(token, false);
+        assert_eq!(pool.ready_len(AsKind::Tlas), 0, "no room at the release: let go");
+        assert_eq!(pool.take(AsKind::Tlas, 1), None);
+        let token = pool.stage(AsKind::Tlas, 4 << 20, 2);
+        pool.release(token, true);
+        assert_eq!(pool.ready_len(AsKind::Tlas), 1);
+        pool.drain();
+        assert_eq!(pool.ready_len(AsKind::Tlas), 0, "over budget: nothing held");
+        assert_eq!(pool.take(AsKind::Tlas, 4 << 20), None);
+        assert_eq!(pool.let_go[kind_index(AsKind::Tlas)], 2, "both let go counted");
+    }
+
+    /// Off parity: with the switch unset or not exactly `1`, no request asks
+    /// the pool, so `alloc_or_reuse_as` takes the branch it took before (one
+    /// `create_default_buffer`, no counter); a BLAS is never pooled at all;
+    /// and the pool keeps nothing at or over the budget the pools are sized
+    /// from.
+    #[test]
+    fn the_pool_asks_nothing_when_off_and_keeps_nothing_over_budget() {
+        use super::{AsKind, as_pool_admits, as_pool_asks, switched_on};
+        use std::ffi::OsStr;
+        assert!(!as_pool_asks(switched_on(None), AsKind::Tlas), "unset: off");
+        assert!(!as_pool_asks(switched_on(Some(OsStr::new("0"))), AsKind::Tlas), "0: off");
+        assert!(!as_pool_asks(switched_on(Some(OsStr::new("true"))), AsKind::Tlas), "not exactly 1: off");
+        assert!(as_pool_asks(switched_on(Some(OsStr::new("1"))), AsKind::Tlas), "1: on");
+        assert!(!as_pool_asks(true, AsKind::Blas), "a BLAS buffer is never pooled yet");
+        assert!(as_pool_admits(Some([8000 << 20, 7999 << 20, 0, 0])), "under the budget: room");
+        assert!(!as_pool_admits(Some([8000 << 20, 8000 << 20, 0, 0])), "at it: empty");
+        assert!(!as_pool_admits(Some([8000 << 20, 8001 << 20, 0, 0])), "over it: empty");
+        assert!(!as_pool_admits(None), "no answer (no host, or a removed device): empty");
     }
 }

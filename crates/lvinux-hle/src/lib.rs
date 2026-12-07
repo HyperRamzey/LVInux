@@ -70,6 +70,10 @@ pub use lvinux_gpu::replay;
 pub use lvinux_gpu::pipeline::known as known_pipelines;
 #[cfg(windows)]
 pub use lvinux_gpu::heap_hooks;
+/// The heap's check (`LVINUX_HEAP_CHECK=1`): the announcer in
+/// `apps/lvinux` tells it, the host checks at each submission.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub use lvinux_gpu::heapfeed;
 
 use lvinux_loader::{ImportResolver, Provenance, Resolution};
 use lvinux_pe::ImportSymbol;

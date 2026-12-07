@@ -827,6 +827,15 @@ fn counted(piece: Piece, small: u64, made: bool) {
     }
 }
 
+/// The stats line's free bytes by pool: texture, staging and upload, each in MiB with the number
+/// of its blocks that are wholly empty. Split out so the split has a test.
+fn free_by_pool(texture: (u64, u64), staging: (u64, u64), upload: (u64, u64)) -> String {
+    format!(
+        "; free by pool: texture {} MB ({} empty), staging {} MB ({} empty), upload {} MB ({} empty)",
+        texture.0, texture.1, staging.0, staging.1, upload.0, upload.1
+    )
+}
+
 /// The log's line of [`stats_on`].
 fn stats() {
     // (Both pools of textures: a small texture's block is a block too, and
@@ -834,6 +843,8 @@ fn stats() {
     // (One lock at a time: the guards of a single expression live to its end.)
     let textures = lock(&TEXTURES).census();
     let c = textures.plus(lock(&SMALL).census());
+    let staging = lock(&STAGING).census();
+    let uploads = lock(&UPLOADS).census();
     let live: [[u64; 2]; 5] = std::array::from_fn(|i| std::array::from_fn(|j| LIVE[i][j].load(Ordering::Relaxed)));
     let smaller: [u64; 3] = std::array::from_fn(|i| SMALLER[i].load(Ordering::Relaxed));
     let mb = |bytes: u64| bytes >> 20;
@@ -842,7 +853,7 @@ fn stats() {
          {} KB; {} MB of it in ranges of 1 MiB and more), {} MB resting, {} blocks empty; blocks by how full: {} under a quarter, {} \
          under a half, {} under three quarters, {} above; textures by their piece: {} of 64 KiB ({} MB), {} to 256 KiB ({} MB), {} to \
          1 MiB ({} MB), {} to 4 MiB ({} MB), {} larger ({} MB); {} of them could lie at multiples of 4 KiB and would hold {} MB where \
-         they hold {} MB",
+         they hold {} MB{}",
         c.blocks,
         mb(c.blocks * BLOCK),
         mb(HELD.load(Ordering::Relaxed)),
@@ -870,6 +881,7 @@ fn stats() {
         smaller[0],
         mb(smaller[2]),
         mb(smaller[1]),
+        free_by_pool((mb(c.free), c.empty), (mb(staging.free), staging.empty), (mb(uploads.free), uploads.empty)),
     );
 }
 
@@ -2662,5 +2674,14 @@ mod tests {
             tight.1.SizeInBytes, tight.1.Alignment, at_64k.1.SizeInBytes, at_64k.1.Alignment
         );
         assert!(tight.1.SizeInBytes <= at_64k.1.SizeInBytes, "the flag asked for more than 64 KiB multiples");
+    }
+
+    /// The stats line's tail splits free bytes by pool, with each pool's empty-block count.
+    #[test]
+    fn the_stats_line_splits_free_bytes_by_pool() {
+        assert_eq!(
+            free_by_pool((2048, 3), (512, 1), (64, 0)),
+            "; free by pool: texture 2048 MB (3 empty), staging 512 MB (1 empty), upload 64 MB (0 empty)"
+        );
     }
 }

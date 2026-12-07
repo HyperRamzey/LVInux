@@ -84,6 +84,12 @@ mod gpudetile;
 mod heap_marks;
 #[cfg(windows)]
 pub mod heap_hooks;
+/// The heap's check (stage 1 of the heap feed): a model of every byte the
+/// title's announcements carry, compared with title memory at each flip and
+/// at each list's submission. Diagnostics builds, `LVINUX_HEAP_CHECK=1`;
+/// no transport. Built in tests on any host (injected readers).
+#[cfg(any(test, all(windows, feature = "diagnostics")))]
+pub mod heapfeed;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]

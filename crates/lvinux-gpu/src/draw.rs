@@ -157,6 +157,110 @@ enum Root {
     View(u64),
 }
 
+/// The bytes of a constant buffer the constant probe hashes: the first 256,
+/// which hold the flags, indices and distances a title-side quality ramp
+/// would move (`docs/optimizations.md:63-88`).
+const CONST_PROBE_BYTES: usize = 256;
+
+/// `LVINUX_CONST_HASH`'s on-change state: the last hash logged for each
+/// (pipeline short hash, root slot), the views found unreadable, and how
+/// many misses there were. The state is a list's own, so a pipeline
+/// dispatched from several lists logs its first hash once per list, and a
+/// list's reset starts the probe afresh.
+#[derive(Default)]
+struct ConstProbe {
+    /// Stage hash → root slot → the last hash a line was logged for.
+    seen: std::collections::HashMap<String, std::collections::HashMap<u8, u64>>,
+    /// (stage hash, root slot) pairs already reported unreadable.
+    missed: std::collections::HashSet<(String, u8)>,
+    /// Views found unreadable, repeats included.
+    misses: u64,
+}
+
+impl ConstProbe {
+    /// Notes `hash` for `pipeline`'s root slot `slot`; whether it is a
+    /// change to log (the first sight of a slot is).
+    fn note(&mut self, pipeline: &str, slot: u8, hash: u64) -> bool {
+        match self.seen.get_mut(pipeline).and_then(|slots| slots.get_mut(&slot)) {
+            Some(last) => {
+                let changed = *last != hash;
+                *last = hash;
+                changed
+            }
+            None => {
+                self.seen.entry(pipeline.to_owned()).or_default().insert(slot, hash);
+                true
+            }
+        }
+    }
+
+    /// Notes a view of `pipeline`'s root slot `slot` that could not be
+    /// read; whether to say so (once per slot). The last hash stands: a view
+    /// that reads as it did before the miss is no change.
+    fn miss(&mut self, pipeline: &str, slot: u8) -> bool {
+        self.misses += 1;
+        self.missed.insert((pipeline.to_owned(), slot))
+    }
+}
+
+/// FNV-1a, 64 bits, of `bytes`: the constant probe's fingerprint, the same
+/// shape as the diagnostics listing's `print_4k`.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for b in bytes {
+        hash = (hash ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+#[cfg(test)]
+mod const_probe_tests {
+    use super::{CONST_PROBE_BYTES, ConstProbe, fnv1a};
+
+    /// FNV-1a 64's published vectors, and the empty input (the basis).
+    #[test]
+    fn the_fingerprint_is_fnv_1a_64() {
+        assert_eq!(fnv1a(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a(b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(fnv1a(b"foobar"), 0x8594_4171_f739_67e8);
+    }
+
+    /// The probe logs a slot's first hash, says nothing while the bytes hash
+    /// the same, and logs once when they change: two synthetic constant
+    /// buffers, the second one byte apart.
+    #[test]
+    fn a_slots_first_hash_and_each_change_are_logged_once() {
+        let mut probe = ConstProbe::default();
+        let mut a = [0u8; CONST_PROBE_BYTES];
+        a[..4].copy_from_slice(b"prb\0");
+        a[64] = 3;
+        a[CONST_PROBE_BYTES - 1] = 0x5a;
+        let mut b = a;
+        b[200] = 1;
+        let (a, b) = (fnv1a(&a), fnv1a(&b));
+        assert!(probe.note("d9978c76c746d809", 3, a), "the first sight of a slot is a line");
+        assert!(!probe.note("d9978c76c746d809", 3, a), "the same bytes are no change");
+        assert!(probe.note("d9978c76c746d809", 3, b), "one changed byte is one line");
+        assert!(!probe.note("d9978c76c746d809", 3, b));
+        assert!(probe.note("d9978c76c746d809", 4, a), "another slot is another line");
+        assert!(probe.note("f22a76fcb967ee59", 3, a), "another pipeline is another line");
+    }
+
+    /// A view that cannot be read is counted, told once per slot, and leaves
+    /// the last hash alone: bytes that read as before the miss are no change.
+    #[test]
+    fn a_miss_is_counted_once_and_leaves_the_last_hash() {
+        let mut probe = ConstProbe::default();
+        let a = fnv1a(b"readable");
+        assert!(probe.note("d9978c76c746d809", 0, a));
+        assert!(probe.miss("d9978c76c746d809", 0), "the first miss is told");
+        assert!(!probe.miss("d9978c76c746d809", 0), "the same miss is not told again");
+        assert_eq!(probe.misses, 2, "both misses counted");
+        assert!(!probe.note("d9978c76c746d809", 0, a), "the last hash stands");
+        assert!(probe.miss("d9978c76c746d809", 1), "another slot is another miss");
+    }
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct VertexView {
@@ -734,6 +838,8 @@ pub(crate) struct State {
     recording: u64,
     /// See [`State::rebinds`].
     rebinds: [u64; 2],
+    /// `LVINUX_CONST_HASH`'s on-change state ([`ConstProbe`]).
+    const_probe: ConstProbe,
     /// Calls to `SetGraphicsRootSignature` / `SetComputeRootSignature` on the host list (tests).
     #[cfg(test)]
     pub(crate) root_binds: [u64; 2],
@@ -7060,6 +7166,83 @@ impl State {
         Some((scratch, at, SLOT, true))
     }
 
+    /// `LVINUX_CONST_HASH`, the flip's E2 (`docs/optimizations.md:63-88`):
+    /// hashes the first [`CONST_PROBE_BYTES`] of every root constant-buffer
+    /// view the dispatch's pipeline reads and leaves one line per change per
+    /// (stage hash, root slot). The question the dispatch count leaves open:
+    /// whether d9978's 4-16 ms to 105-445 ms a binding is its constants
+    /// changing, rather than its group count growing (E1). The switch is
+    /// read once; with `LVINUX_CONST_HASH` unset this is one `OnceLock` read
+    /// per dispatch and nothing else.
+    ///
+    /// Reads go through the kernel (`crate::watch::materialize`, then
+    /// `crate::host::read_into`): a view it cannot read (GPU-heap-only
+    /// memory, or none of it mapped) is counted and told once per (pipeline,
+    /// slot), never touched raw, and no readback is recorded. The length is
+    /// the view's: the list's cached root view (`root_views`) where the bind
+    /// recorded one, else `shadow::find_root_cbv`'s window — for an aligned
+    /// loose view whose window has gone, that lookup can make one again, the
+    /// bind's own route.
+    fn const_probe(&mut self, p: &HostPipeline, max: u32) {
+        if !crate::asked_for!("LVINUX_CONST_HASH") {
+            return;
+        }
+        for stage in &p.stages {
+            for &RootViewBinding { slot, .. } in &stage.root_cbvs {
+                let address = match self.roots_ref(true).get(usize::from(slot)) {
+                    Some(Root::View(address)) => *address,
+                    _ => continue,
+                };
+                if address == 0 {
+                    continue;
+                }
+                let cached = self.root_views.get(&(address, 0)).map(|&(_, _, _, len)| len);
+                let len = match cached {
+                    Some(len) => len,
+                    None => match crate::shadow::find_root_cbv(address) {
+                        Some(crate::shadow::RootCbv::Shadow(shadow)) => {
+                            shadow.left(address).min(crate::shadow::ROOT_CBV_LEN)
+                        }
+                        Some(crate::shadow::RootCbv::Scratch(len)) => len,
+                        None => {
+                            self.const_probe_miss(&stage.shader.hash, slot, "no host copy");
+                            continue;
+                        }
+                    },
+                };
+                let n = len.min(CONST_PROBE_BYTES as u64) as usize;
+                if n == 0 {
+                    self.const_probe_miss(&stage.shader.hash, slot, "no bytes");
+                    continue;
+                }
+                let mut bytes = [0u8; CONST_PROBE_BYTES];
+                crate::watch::materialize(address as usize, n);
+                if !crate::host::read_into(address as *const u8, &mut bytes[..n]) {
+                    self.const_probe_miss(&stage.shader.hash, slot, "read failed");
+                    continue;
+                }
+                let hash = fnv1a(&bytes[..n]);
+                if self.const_probe.note(&stage.shader.hash, slot, hash) {
+                    tracing::info!(
+                        "const probe: pipeline {} slot {} {hash:016x} of {n} bytes max {max}",
+                        stage.shader.hash,
+                        slot
+                    );
+                }
+            }
+        }
+    }
+
+    /// [`ConstProbe::miss`] and its once-per-(pipeline, slot) line.
+    fn const_probe_miss(&mut self, pipeline: &str, slot: u8, why: &str) {
+        if self.const_probe.miss(pipeline, slot) {
+            let misses = self.const_probe.misses;
+            tracing::info!(
+                "const probe: pipeline {pipeline} slot {slot} unreadable ({why}); {misses} misses"
+            );
+        }
+    }
+
     /// Indirect execution of a one-argument signature of `kind` (PC
     /// numbering: 0 draw, 1 indexed draw, 2 dispatch, 10 mesh dispatch) with
     /// records `stride` bytes apart at title address `arguments`, and the
@@ -7408,8 +7591,14 @@ impl State {
         // The scratch buffer stays readable as arguments: the next draw of
         // the window reads it with no barrier, and the next clamp moves it
         // back (`crate::indirect`).
+        // The frame line's compute count (`crate::indirect`): only an
+        // execution that ran, and only a compute dispatch, moves it.
+        crate::indirect::note_dispatch(kind);
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            // The flip's E2 (`LVINUX_CONST_HASH`): what the dispatch's
+            // constant buffers hold, when it changes.
+            self.const_probe(p, max);
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }

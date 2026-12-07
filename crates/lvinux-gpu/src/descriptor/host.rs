@@ -108,6 +108,72 @@ impl Slots {
         }
         out
     }
+
+    /// The slots this set can hold: a whole word per 64, so the last word's
+    /// tail holds slots past a count that is not a multiple of 64.
+    fn capacity(&self) -> usize {
+        self.0.len() * 64
+    }
+}
+
+/// Notes (or forgets) heap slot `index` for [`HostHeap::refresh_tlas`], and
+/// says whether it took `slots`' lock to forget it.
+///
+/// [`Slots`] `marked` mirrors "`slots` holds `index`" so a write of a slot
+/// that holds no ray-tracing view — the common case, ~75k buffer/CBV
+/// descriptor commits a frame from sixteen translation threads — skips the
+/// lock in O(1) (port of ReTerry/SandBar `tlas_marked`, VIctory-NVIDIA v0.7).
+///
+/// Ordering: `slots` and `marked` change together only while `slots`' lock
+/// is held — the bit is set before the insert releases it and cleared before
+/// the removal releases it — so anyone holding the lock sees the map and the
+/// bits agree. The lock-free read of `marked` is safe because every caller
+/// holds the slot's own lock of `made` (`mirror_inner`'s `held`), and the
+/// same index maps to the same `Made` stripe: an insert or removal of this
+/// slot that precedes the read released that lock before the read acquired
+/// it, publishing the bit. `has_slots` is the coarse gate: it is set under
+/// the map's lock with the first insert and cleared under it when the last
+/// entry goes, so `false` cannot mask an entry that was inserted before the
+/// caller took the slot's lock.
+///
+/// Two writers of the *same* index are serialized by that slot lock in
+/// production, so the fast path's pre-lock check cannot go stale against a
+/// same-index insert or removal. The map's lock is what keeps the bit and
+/// the map equal in any case: both change inside it, and the `remove` under
+/// the lock is the re-check of what the pre-lock `contains` filtered on.
+/// (The tests call the function with one thread per index, so they hold the
+/// same serialization.)
+fn note_tlas_slot_in(
+    has_slots: &std::sync::atomic::AtomicBool,
+    marked: &Slots,
+    slots: &Mutex<std::collections::HashMap<u32, u64>>,
+    index: u32,
+    console_va: Option<u64>,
+) -> bool {
+    use std::sync::atomic::Ordering::{Acquire, Release};
+    if index as usize >= marked.capacity() {
+        // Past the slots the set was made for (a sampler heap: none): no
+        // bit could be set, so nothing may be kept either — the map stays a
+        // subset of the bits.
+        return false;
+    }
+    if let Some(va) = console_va {
+        let mut held = slots.lock().unwrap_or_else(|e| e.into_inner());
+        held.insert(index, va);
+        marked.put(index);
+        has_slots.store(true, Release);
+        false
+    } else if has_slots.load(Acquire) && marked.contains(index) {
+        let mut held = slots.lock().unwrap_or_else(|e| e.into_inner());
+        held.remove(&index);
+        marked.remove(index);
+        if held.is_empty() {
+            has_slots.store(false, Release);
+        }
+        true
+    } else {
+        false
+    }
 }
 
 /// The record each slot of a heap was last made from, and a lock for every
@@ -368,6 +434,12 @@ pub(crate) struct HostHeap {
     /// is built or made again elsewhere. (Ported from
     /// Leslie-d-a/VIctory-NVIDIA-HWRT 61e389e0; original by dakisback2 ecc49d5b.)
     has_tlas_slots: std::sync::atomic::AtomicBool,
+    /// Per-slot bitset of the slots present in `tlas_slots`, so a write of a
+    /// slot with no ray-tracing view (the common case) skips `tlas_slots`'
+    /// lock in O(1) lock-free. Sized to the heap's own `count` (none in a
+    /// sampler heap, which `refresh_tlas` refuses anyway): set and cleared
+    /// under `tlas_slots`' lock by [`note_tlas_slot_in`].
+    tlas_marked: Slots,
     tlas_slots: Mutex<std::collections::HashMap<u32, u64>>,
 }
 
@@ -3764,6 +3836,7 @@ impl HostHeap {
             spanned: Slots::new((count + extra) as usize),
             remap_cursor: Mutex::new(REMAPPED.lock().unwrap_or_else(|e| e.into_inner()).latest),
             has_tlas_slots: std::sync::atomic::AtomicBool::new(false),
+            tlas_marked: Slots::new(if sampler { 0 } else { count as usize }),
             tlas_slots: Mutex::default(),
         };
         // A slot never written is undefined: shaders reading one (a slot
@@ -6487,18 +6560,15 @@ impl HostHeap {
     /// Notes (or forgets) a slot holding a ray-tracing structure's view, for
     /// [`HostHeap::refresh_tlas`]. Only with hardware ray tracing.
     fn note_tlas_slot(&self, index: u32, console_va: Option<u64>) {
-        use std::sync::atomic::Ordering::{Acquire, Release};
-        if let Some(va) = console_va.filter(|_| crate::hwrt::active()) {
-            let mut slots = self.tlas_slots.lock().unwrap_or_else(|e| e.into_inner());
-            slots.insert(index, va);
-            self.has_tlas_slots.store(true, Release);
-        } else if self.has_tlas_slots.load(Acquire) {
-            let mut slots = self.tlas_slots.lock().unwrap_or_else(|e| e.into_inner());
-            slots.remove(&index);
-            if slots.is_empty() {
-                self.has_tlas_slots.store(false, Release);
-            }
-        }
+        // The fast path's lock is observable through the return value (tests
+        // count it); production has no use for it.
+        let _ = note_tlas_slot_in(
+            &self.has_tlas_slots,
+            &self.tlas_marked,
+            &self.tlas_slots,
+            index,
+            console_va.filter(|_| crate::hwrt::active()),
+        );
     }
 
     /// Makes every slot whose view names the console structure at
@@ -10309,6 +10379,189 @@ void main() {
         assert!(set.remove(64) && !set.remove(64) && !set.remove(5));
         assert_eq!(set.take(), [0, 63, 130, 199]);
         assert!(set.take().is_empty());
+    }
+
+    /// The bitset's capacity boundary: `Slots::new(n)` holds slots `0..n`
+    /// (rounded up to whole words), and `put`/`contains`/`remove` past it do
+    /// nothing. `tlas_marked` must never be asked to hold a slot it cannot.
+    #[test]
+    fn a_set_of_slots_holds_only_the_slots_it_was_made_for() {
+        let set = Slots::new(64);
+        assert_eq!(set.capacity(), 64);
+        set.put(63);
+        assert!(set.contains(63));
+        set.put(64);
+        assert!(!set.contains(64), "a set of 64 slots holds none at 64");
+        assert!(!set.remove(64));
+        // A count that is not a multiple of 64 rounds up to whole words.
+        let set = Slots::new(65);
+        assert_eq!(set.capacity(), 128);
+        set.put(64);
+        assert!(set.contains(64));
+        // The empty set (a sampler heap) holds none.
+        let empty = Slots::new(0);
+        empty.put(0);
+        assert!(!empty.contains(0));
+    }
+
+    /// A write of a slot whose bit is clear must not take `tlas_slots`' lock
+    /// — the fast path. Sabotage: make the `marked.contains(index)` filter
+    /// say `true` and the second count below is 1,000, not 0.
+    #[test]
+    fn a_write_with_no_tlas_view_does_not_take_the_slot_lock() {
+        let has = std::sync::atomic::AtomicBool::new(false);
+        let marked = Slots::new(16);
+        let slots = Mutex::new(std::collections::HashMap::new());
+        let mut locks = 0;
+        // Nothing is marked: no write takes the lock.
+        for _ in 0..1000 {
+            locks += usize::from(note_tlas_slot_in(&has, &marked, &slots, 3, None));
+        }
+        assert_eq!(locks, 0, "an absent slot must not take the lock");
+        // One slot with a view turns the coarse gate on; a write of another
+        // slot still skips the lock, because that slot's bit is clear.
+        assert!(!note_tlas_slot_in(&has, &marked, &slots, 7, Some(0x1234)));
+        assert!(has.load(Ordering::Acquire));
+        for _ in 0..1000 {
+            locks += usize::from(note_tlas_slot_in(&has, &marked, &slots, 3, None));
+        }
+        assert_eq!(locks, 0, "a slot whose bit is clear must not take the lock");
+        // The marked slot's own write takes it once, and forgets the slot.
+        assert!(note_tlas_slot_in(&has, &marked, &slots, 7, None), "a marked slot's write takes the lock");
+        assert!(!has.load(Ordering::Acquire));
+        assert!(slots.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+        assert!(!marked.contains(7));
+    }
+
+    /// The map stays a subset of the bitset at its capacity boundary: a slot
+    /// past the set is not kept (it could never be marked, so nothing could
+    /// ever forget it), and a set made for no slots (a sampler heap) keeps
+    /// nothing.
+    #[test]
+    fn tlas_slots_keeps_a_map_entry_only_where_a_bit_can_be_set() {
+        let has = std::sync::atomic::AtomicBool::new(false);
+        let marked = Slots::new(64);
+        let slots = Mutex::new(std::collections::HashMap::new());
+        assert!(!note_tlas_slot_in(&has, &marked, &slots, 64, Some(1)));
+        assert!(slots.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+        assert!(!has.load(Ordering::Acquire));
+        assert!(!note_tlas_slot_in(&has, &marked, &slots, 64, None));
+        let none = Slots::new(0);
+        assert!(!note_tlas_slot_in(&has, &none, &slots, 0, Some(1)));
+        assert!(slots.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+    }
+
+    /// Insert and remove 4,096 slots from four threads whose slots share
+    /// 64-bit words (a lost read-modify-write loses adjacent bits), with a
+    /// reader that, under the map's lock, must always see the map and the
+    /// bitset agree. Sabotage: make `put` a plain `store` (or drop the
+    /// `fetch_or`'s read) and the lost-bit check after the inserts fails.
+    #[test]
+    fn tlas_marked_agrees_with_the_map_under_its_lock_across_threads() {
+        const SLOTS: u32 = 4096;
+        const THREADS: u32 = 4;
+        /// Watch under the map's lock: both are updated inside it, so a
+        /// writer is never caught between them. `try_lock` and a yield, not
+        /// a blocking lock: a reader that went straight back in could starve
+        /// the workers (Windows locks do not queue writers).
+        fn watch(
+            slots: &Mutex<std::collections::HashMap<u32, u64>>,
+            marked: &Slots,
+            done: &std::sync::atomic::AtomicBool,
+            count: u32,
+        ) -> u64 {
+            let mut checks = 0u64;
+            while !done.load(Ordering::Acquire) {
+                let Ok(held) = slots.try_lock() else {
+                    std::thread::yield_now();
+                    continue;
+                };
+                for index in 0..count {
+                    assert_eq!(
+                        held.contains_key(&index),
+                        marked.contains(index),
+                        "slot {index}: map and bit disagree"
+                    );
+                }
+                drop(held);
+                checks += 1;
+                std::thread::yield_now();
+            }
+            checks
+        }
+
+        /// Stops the watcher even when a worker panics: `thread::scope`
+        /// waits for every thread before it re-raises, so a watcher left
+        /// looping would turn a failing assert into a hang.
+        struct DoneOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for DoneOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let has = std::sync::atomic::AtomicBool::new(false);
+        let marked = Slots::new(SLOTS as usize);
+        let slots = Mutex::new(std::collections::HashMap::new());
+        // Insert, each thread on a stripe so all four write the same words.
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let (has, marked, slots) = (&has, &marked, &slots);
+            let workers: Vec<_> = (0..THREADS)
+                .map(|t| {
+                    scope.spawn(move || {
+                        for index in (t..SLOTS).step_by(THREADS as usize) {
+                            note_tlas_slot_in(has, marked, slots, index, Some(u64::from(index) + 1));
+                        }
+                    })
+                })
+                .collect();
+            let reader = scope.spawn(|| watch(slots, marked, &done, SLOTS));
+            let stopped = DoneOnDrop(&done);
+            for worker in workers {
+                worker.join().expect("insert worker must not panic");
+            }
+            drop(stopped);
+            assert!(reader.join().expect("reader must not panic") > 0);
+        });
+        assert!(has.load(Ordering::Acquire));
+        {
+            let held = slots.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(held.len(), SLOTS as usize, "an insert was lost");
+            for index in 0..SLOTS {
+                assert!(marked.contains(index), "bit {index} was lost");
+                assert_eq!(held.get(&index), Some(&(u64::from(index) + 1)));
+            }
+        }
+        // Remove: every write now finds its own bit set and takes the lock.
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let (has, marked, slots) = (&has, &marked, &slots);
+            let workers: Vec<_> = (0..THREADS)
+                .map(|t| {
+                    scope.spawn(move || {
+                        for index in (t..SLOTS).step_by(THREADS as usize) {
+                            assert!(
+                                note_tlas_slot_in(has, marked, slots, index, None),
+                                "slot {index} was marked, so its write takes the lock"
+                            );
+                        }
+                    })
+                })
+                .collect();
+            let reader = scope.spawn(|| watch(slots, marked, &done, SLOTS));
+            let stopped = DoneOnDrop(&done);
+            for worker in workers {
+                worker.join().expect("remove worker must not panic");
+            }
+            drop(stopped);
+            assert!(reader.join().expect("reader must not panic") > 0);
+        });
+        assert!(!has.load(Ordering::Acquire));
+        assert!(slots.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+        for index in 0..SLOTS {
+            assert!(!marked.contains(index), "bit {index} was left set");
+        }
     }
 
     #[test]

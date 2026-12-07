@@ -154,7 +154,172 @@ fn next_asking() -> u64 {
 /// submitting thread (i7-13700K, the office and the boat of the opening;
 /// the time follows the megabytes, not the number of askings), to find the
 /// few pages `crate::memory` itself had just written.
+///
+/// This is the plain list, under a read lock on every ask; [`OWNED_RANGES`]
+/// is the same set for lock-free asks (`LVINUX_MEMORY_RANGES=1`). [`own`]
+/// and [`disown`] keep both in step, so `LVINUX_AB` can alternate the two
+/// while the title runs.
 static OWNED: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+
+/// How many ranges [`OWNED_RANGES`] keeps inline: 19-22 are live with the
+/// title's ray tracing on (the directory and its 18-21 arenas), so 32
+/// leaves the overflow unvisited.
+const RANGES_INLINE: usize = 32;
+
+/// [`OWNED`] for lock-free asks (`LVINUX_MEMORY_RANGES=1`, off by default;
+/// the reference fork's #868). Up to `INLINE` ranges live in atomic
+/// `(first, last)` slots, published by one `Release` store to `count`, so
+/// [`RangeSet::contains`] takes no lock and no atomic read-modify-write: an
+/// `Acquire` load of `state`, relaxed loads of the slots, and a retry when a
+/// [`RangeSet::remove`] moved `state` meanwhile. Past `INLINE` ranges,
+/// `overflow` holds them under the read lock they had before.
+struct RangeSet<const INLINE: usize> {
+    /// `(first, last)` page of each inline range; a slot is written before
+    /// `count` publishes it.
+    slots: [(std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicUsize); INLINE],
+    /// How many ranges there are: the first `INLINE` in `slots`, the rest in
+    /// `overflow`, so `count > INLINE` says the overflow has something.
+    count: std::sync::atomic::AtomicUsize,
+    /// Odd while a writer rebuilds the slots ([`RangeSet::remove`]); an ask
+    /// that saw an odd value, or a change across its scan, tries again.
+    state: std::sync::atomic::AtomicUsize,
+    /// Ranges past the inline slots.
+    overflow: RwLock<Vec<(usize, usize)>>,
+    /// The writers' lock: adds and removals change the table, and a removal
+    /// rewrites it; asks never take it.
+    writers: Mutex<()>,
+}
+
+impl<const INLINE: usize> RangeSet<INLINE> {
+    const fn new() -> Self {
+        use std::sync::atomic::AtomicUsize;
+        Self {
+            slots: [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; INLINE],
+            count: AtomicUsize::new(0),
+            state: AtomicUsize::new(0),
+            overflow: RwLock::new(Vec::new()),
+            writers: Mutex::new(()),
+        }
+    }
+
+    /// Adds the page range `[first, last)`, as [`own`] does: appended, even
+    /// where an existing range covers it (the plain list does the same).
+    fn add(&self, first: usize, last: usize) {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+        let _writers = self.writers.lock().unwrap_or_else(|e| e.into_inner());
+        let count = self.count.load(Acquire);
+        if count < INLINE {
+            self.slots[count].0.store(first, Relaxed);
+            self.slots[count].1.store(last, Relaxed);
+            // The slot writes are in place before the count publishes them.
+            self.count.store(count + 1, Release);
+        } else {
+            let mut overflow = self.overflow.write().unwrap_or_else(|e| e.into_inner());
+            overflow.push((first, last));
+            self.count.store(INLINE + overflow.len(), Release);
+        }
+    }
+
+    /// Removes the ranges starting at `first`, as [`disown`] does: the
+    /// inline slots and the overflow are rebuilt under the writers' lock
+    /// while asks see the odd `state` and try again.
+    fn remove(&self, first: usize) {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
+        let _writers = self.writers.lock().unwrap_or_else(|e| e.into_inner());
+        self.state.fetch_add(1, AcqRel);
+        let count = self.count.load(Acquire);
+        let mut kept: Vec<(usize, usize)> = Vec::with_capacity(count);
+        for slot in &self.slots[..count.min(INLINE)] {
+            let range = (slot.0.load(Relaxed), slot.1.load(Relaxed));
+            if range.0 != first {
+                kept.push(range);
+            }
+        }
+        {
+            let mut overflow = self.overflow.write().unwrap_or_else(|e| e.into_inner());
+            for &range in overflow.iter() {
+                if range.0 != first {
+                    kept.push(range);
+                }
+            }
+            let inline = kept.len().min(INLINE);
+            *overflow = kept[inline..].to_vec();
+        }
+        let inline = kept.len().min(INLINE);
+        for (slot, &(a, b)) in self.slots[..inline].iter().zip(&kept[..inline]) {
+            slot.0.store(a, Relaxed);
+            slot.1.store(b, Relaxed);
+        }
+        self.count.store(kept.len(), Release);
+        self.state.fetch_add(1, Release);
+    }
+
+    /// Whether all of `[first, last)` lies inside one range, as [`owned_in`]
+    /// over [`OWNED`] says: an `Acquire` load of `count`, relaxed slot
+    /// loads, the overflow's read lock only past `INLINE` ranges, and a
+    /// retry when a concurrent [`Self::remove`] moved `state`.
+    fn contains(&self, first: usize, last: usize) -> bool {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        loop {
+            let state = self.state.load(Acquire);
+            if state & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let count = self.count.load(Acquire);
+            let mut found = false;
+            for slot in &self.slots[..count.min(INLINE)] {
+                let (a, b) = (slot.0.load(Relaxed), slot.1.load(Relaxed));
+                if a <= first && last <= b {
+                    found = true;
+                    break;
+                }
+            }
+            if !found && count > INLINE {
+                let overflow = self.overflow.read().unwrap_or_else(|e| e.into_inner());
+                found = owned_in(&overflow, first, last);
+            }
+            if self.state.load(Acquire) == state {
+                return found;
+            }
+        }
+    }
+
+    /// All the ranges in add order (as [`owned_snapshot`] gives them): slots
+    /// and overflow, retried as [`Self::contains`] is.
+    fn snapshot(&self) -> Vec<(usize, usize)> {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        loop {
+            let state = self.state.load(Acquire);
+            if state & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let count = self.count.load(Acquire);
+            let mut ranges = Vec::with_capacity(count);
+            for slot in &self.slots[..count.min(INLINE)] {
+                ranges.push((slot.0.load(Relaxed), slot.1.load(Relaxed)));
+            }
+            if count > INLINE {
+                ranges.extend_from_slice(&self.overflow.read().unwrap_or_else(|e| e.into_inner()));
+            }
+            if self.state.load(Acquire) == state {
+                return ranges;
+            }
+        }
+    }
+}
+
+/// [`OWNED`] as a [`RangeSet`]: the same ranges, kept in step by [`own`] and
+/// [`disown`].
+static OWNED_RANGES: RangeSet<RANGES_INLINE> = RangeSet::new();
+
+/// Whether the owned ranges are asked lock-free (`LVINUX_MEMORY_RANGES=1`,
+/// off by default): [`OWNED_RANGES`] instead of the read lock over [`OWNED`]
+/// on every ask about title memory ([`owned`], [`owned_snapshot`]).
+fn ranges_on() -> bool {
+    crate::asked_for!("LVINUX_MEMORY_RANGES")
+}
 
 /// Whether memory of ours is taken out of the kernel's askings when its
 /// owner tells its writes (`LVINUX_MEMORY_OWNED=0`: asked of the kernel, as
@@ -171,20 +336,26 @@ pub(crate) fn own(start: usize, len: usize) -> bool {
     if !owned_on() || len == 0 || !start.is_multiple_of(PAGE) || !len.is_multiple_of(PAGE) {
         return false;
     }
-    let mut owned = OWNED.write().unwrap_or_else(|e| e.into_inner());
-    owned.push((start / PAGE, (start + len) / PAGE));
+    let range = (start / PAGE, (start + len) / PAGE);
+    OWNED_RANGES.add(range.0, range.1);
+    let mut owned = owned_write();
+    owned.push(range);
     true
 }
 
 /// [`own`] undone: the memory is given back.
 pub(crate) fn disown(start: usize) {
-    let mut owned = OWNED.write().unwrap_or_else(|e| e.into_inner());
+    OWNED_RANGES.remove(start / PAGE);
+    let mut owned = owned_write();
     owned.retain(|r| r.0 != start / PAGE);
 }
 
 /// Whether the pages `[first, last)` lie in one range that is [`own`]ed.
 fn owned(first: usize, last: usize) -> bool {
-    let owned = OWNED.read().unwrap_or_else(|e| e.into_inner());
+    if ranges_on() {
+        return OWNED_RANGES.contains(first, last);
+    }
+    let owned = owned_read();
     owned_in(&owned, first, last)
 }
 
@@ -194,7 +365,28 @@ fn owned_in(owned: &[(usize, usize)], first: usize, last: usize) -> bool {
 }
 
 fn owned_snapshot() -> Vec<(usize, usize)> {
-    OWNED.read().unwrap_or_else(|e| e.into_inner()).clone()
+    if ranges_on() {
+        return OWNED_RANGES.snapshot();
+    }
+    owned_read().clone()
+}
+
+/// [`OWNED`]'s read lock, its waits counted ([`WAITS`] slot 4) as the
+/// journal's are: the lock is the off path's (`LVINUX_MEMORY_RANGES=1` takes
+/// it not at all, so that slot stays zero).
+fn owned_read() -> std::sync::RwLockReadGuard<'static, Vec<(usize, usize)>> {
+    match OWNED.try_read() {
+        Ok(owned) => owned,
+        Err(_) => waited(4, || OWNED.read().unwrap_or_else(|e| e.into_inner())),
+    }
+}
+
+/// [`OWNED`]'s write lock, its waits counted as [`owned_read`]'s are.
+fn owned_write() -> std::sync::RwLockWriteGuard<'static, Vec<(usize, usize)>> {
+    match OWNED.try_write() {
+        Ok(owned) => owned,
+        Err(_) => waited(4, || OWNED.write().unwrap_or_else(|e| e.into_inner())),
+    }
 }
 
 /// The owner of memory wrote `[at, at + len)` of it: noted as a write found
@@ -551,10 +743,12 @@ fn journal_mut() -> std::sync::RwLockWriteGuard<'static, Journal> {
 }
 
 /// Since the last line: waits and nanoseconds of waiting, of all threads, for
-/// the ranges held ([`ASKING`]), the journal to read it, the journal to note
-/// in it, and the guards (faults of the title's among them).
+/// the ranges held ([`ASKING`]), the memory owned ([`OWNED`], none with
+/// `LVINUX_MEMORY_RANGES=1`: its asks take no lock), the journal to read it,
+/// the journal to note in it, and the guards (faults of the title's among
+/// them).
 #[cfg(feature = "diagnostics")]
-static WAITS: [[std::sync::atomic::AtomicU64; 2]; 4] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 4];
+static WAITS: [[std::sync::atomic::AtomicU64; 2]; 5] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 5];
 
 #[cfg(feature = "diagnostics")]
 fn waited<T>(what: usize, f: impl FnOnce() -> T) -> T {
@@ -581,10 +775,11 @@ pub(crate) fn lock_waits(frames: f64) -> String {
     let [locked, waiting, holding, unlocked, opening, fell] =
         std::array::from_fn(|i| FAULTS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
     format!(
-        "ranges held {}, journal read {}, journal noted in {}, guards {}; write faults opened under the guards' lock {locked:.0} \
+        "ranges held {}, memory owned {}, journal read {}, journal noted in {}, guards {}; write faults opened under the guards' lock {locked:.0} \
          ({:.2} ms waiting for it, {:.2} ms holding it), without it {unlocked:.0} ({:.2} ms), going the locked way after all \
          {fell:.0} (LVINUX_FAULT_UNLOCKED)",
         of(0),
+        of(4),
         of(1),
         of(2),
         of(3),
@@ -6621,6 +6816,108 @@ mod tests {
 
         disown(start);
         assert!(!owned(start / PAGE, start / PAGE + 1));
+    }
+
+    /// [`RangeSet`] answers what the plain list does, adds and removals
+    /// included, with the inline capacity crossed both ways (a small
+    /// capacity here, so the overflow is exercised too).
+    #[test]
+    fn the_range_set_answers_what_the_plain_list_does() {
+        let set = RangeSet::<2>::new();
+        let mut list: Vec<(usize, usize)> = Vec::new();
+        // Five ranges: three past the inline capacity from the start.
+        for first in 0..5usize {
+            set.add(first, first + 1);
+            list.push((first, first + 1));
+        }
+        assert_eq!(set.snapshot(), list);
+        assert!(set.contains(3, 4) && !set.contains(5, 6), "an overflow range is answered");
+        set.remove(1);
+        list.retain(|r| r.0 != 1);
+        assert_eq!(set.snapshot(), list);
+        assert!(set.contains(3, 4) && !set.contains(1, 2), "the rebuilt table keeps the rest");
+        let mut seed = 0x1234_5678_9ABC_DEF0u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..10_000 {
+            match next() % 4 {
+                0 | 1 => {
+                    let first = (next() % 64) as usize;
+                    let last = first + 1 + (next() % 8) as usize;
+                    set.add(first, last);
+                    list.push((first, last));
+                }
+                2 => {
+                    let first = (next() % 64) as usize;
+                    set.remove(first);
+                    list.retain(|r| r.0 != first);
+                }
+                _ => {
+                    let first = (next() % 64) as usize;
+                    let last = first + 1 + (next() % 9) as usize;
+                    assert_eq!(set.contains(first, last), owned_in(&list, first, last), "round {round}: {first}..{last}");
+                    assert_eq!(set.snapshot(), list, "round {round}");
+                }
+            }
+        }
+    }
+
+    /// Eight threads ask a [`RangeSet`] of random ranges while one owns and
+    /// disowns another: each answer equals a scan of the plain list, held
+    /// still under the same lock as the change; and an unrelated range stays
+    /// answered through every rebuild.
+    #[test]
+    fn the_range_set_holds_its_answers_under_asks_and_rebuilds() {
+        let set = RangeSet::<4>::new();
+        let list = std::sync::Mutex::new(Vec::<(usize, usize)>::new());
+        // Never removed: the range a rebuild must not lose.
+        let (always, cycled) = ((100, 110), (200, 205));
+        set.add(always.0, always.1);
+        list.lock().unwrap_or_else(|e| e.into_inner()).push(always);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..2_000 {
+                    let mut list = list.lock().unwrap_or_else(|e| e.into_inner());
+                    set.add(cycled.0, cycled.1);
+                    list.push(cycled);
+                    assert!(set.contains(cycled.0, cycled.1), "owned: not answered");
+                    set.remove(cycled.0);
+                    list.retain(|r| r.0 != cycled.0);
+                    assert!(!set.contains(cycled.0, cycled.1), "disowned: still answered");
+                    assert!(set.contains(always.0, always.1), "a rebuild lost an unrelated range");
+                }
+            });
+            let (set, list) = (&set, &list);
+            for reader in 0..8u64 {
+                scope.spawn(move || {
+                    let mut seed = 0x9E37_79B9_7F4A_7C15u64 ^ (reader << 32);
+                    let mut next = move || {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 7;
+                        seed ^= seed << 17;
+                        seed
+                    };
+                    for round in 0..5_000 {
+                        let first = 90 + (next() % 130) as usize;
+                        let last = first + 1 + (next() % 12) as usize;
+                        let held = list.lock().unwrap_or_else(|e| e.into_inner());
+                        let answered = set.contains(first, last);
+                        let reference = owned_in(&held, first, last);
+                        drop(held);
+                        assert_eq!(answered, reference, "reader {reader} round {round}: {first}..{last}");
+                        assert!(set.contains(always.0, always.1), "reader {reader} round {round}: the steady range went missing");
+                    }
+                });
+            }
+        });
+        // The final state is the writer's last removal.
+        assert!(!set.contains(cycled.0, cycled.1));
+        assert!(set.contains(always.0, always.1));
+        assert_eq!(set.snapshot(), [(always.0, always.1)]);
     }
 
     #[test]

@@ -1009,11 +1009,12 @@ fn memory_now(video: Option<[u64; 4]>) {
         String::new()
     };
     tracing::info!(
-        "memory now: committed {} MB, the card's own {} MB in use of a budget of {} MB, the PC's shared with the card {} MB in use{}",
+        "memory now: committed {} MB, the card's own {} MB in use of a budget of {} MB, the PC's shared with the card {} MB in use, over budget by {} MB{}",
         c.PagefileUsage >> 20,
         used >> 20,
         budget >> 20,
         shared >> 20,
+        crate::residency::over_budget_mb(budget, used),
         breakdown
     );
     // Every 10 s: the card's memory by what holds it, to find what grows
@@ -5218,6 +5219,11 @@ struct Deferred {
     /// once the list has run its last time: let go when it is reset
     /// ([`HostList::hold`]).
     held: Vec<Box<dyn Send>>,
+    /// With the heap's check (`crate::heapfeed`, `LVINUX_HEAP_CHECK=1`):
+    /// the ranges of the graphics heap this list's binds asked for, compared
+    /// with the heap's model at submission.
+    #[cfg(feature = "diagnostics")]
+    heap_reads: crate::heapfeed::Reads,
 }
 
 impl Deferred {
@@ -5287,6 +5293,8 @@ impl Deferred {
         self.placed_written.clear();
         self.placed_cbv = None;
         self.held.clear();
+        #[cfg(feature = "diagnostics")]
+        self.heap_reads.reuse();
     }
 }
 
@@ -6341,6 +6349,10 @@ struct Handoff {
     heaps: crate::descriptor::SyncedHeaps,
     /// The slots its steps on the card fill ([`off_line`]).
     slots: Option<card_steps::Slots>,
+    /// The heap's feed run this submission carries (`heapfeed`,
+    /// `LVINUX_HEAP_FEED=1`): its copies go up before the lists.
+    #[cfg(feature = "diagnostics")]
+    feed: Option<heapfeed::Run>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; a handoff is touched by the
@@ -8508,6 +8520,8 @@ mod card_steps;
 #[cfg(feature = "diagnostics")]
 mod fill_wait;
 #[cfg(feature = "diagnostics")]
+pub(crate) mod heapfeed;
+#[cfg(feature = "diagnostics")]
 pub(crate) mod indirects;
 mod font;
 mod lazy;
@@ -8790,6 +8804,8 @@ fn read_backs(list: &HostList) {
                     let source = from.add((slice * rows + line) * stride);
                     let destination = (*at as *mut u8).add(slice * slice_pitch + line * pitch);
                     std::ptr::copy_nonoverlapping(source, destination, row);
+                    #[cfg(feature = "diagnostics")]
+                    crate::heapfeed::layer_wrote(destination as usize, row);
                 }
             }
             // The walls trace: what the title is handed (one row of at
@@ -11045,6 +11061,14 @@ impl Host {
         } else {
             Err(h.lists)
         };
+        // The heap's feed run this submission carries: its copies go up on
+        // the copy queue behind all that is on the drawing queue, and the
+        // drawing queue waits for them before its lists
+        // (`LVINUX_HEAP_FEED=1`).
+        #[cfg(feature = "diagnostics")]
+        if let Some(run) = h.feed.take() {
+            run.send(&self.queue);
+        }
         // SAFETY: closed lists; the fence is ours, and its value was given
         // under the submission lock, in the order of this thread's sends.
         let signalled = unsafe {
@@ -11293,6 +11317,13 @@ impl Host {
         late: bool,
         publish: bool,
     ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+        // The heap's check (`crate::heapfeed`, `LVINUX_HEAP_CHECK=1`): the
+        // ranges these lists' binds read of the graphics heap against the
+        // model, before this submission's preparation writes title memory.
+        #[cfg(feature = "diagnostics")]
+        for list in runs {
+            list.heap_check();
+        }
         // With `LVINUX_COMING_AT_SUBMIT=1`, what the heap pass beside the
         // recording finds is waited for here, ahead of the submission lock,
         // and not at the list's close, where a recording thread waited for
@@ -11680,6 +11711,16 @@ impl Host {
         };
         // (Before anything writes the copies again.)
         snapped(&mut snapping);
+        // The heap's feed (`heapfeed`, `LVINUX_HEAP_FEED=1`): the
+        // announcements taken since the last submission become one run of
+        // copies now, beside the card takes above; announcements after this
+        // point belong to the next submission (`target/heap-feed-plan.md`
+        // §3.4.2). Its copies go up before this submission's lists, on the
+        // copy queue (`Run::send`).
+        #[cfg(feature = "diagnostics")]
+        // SAFETY: the feed's buffers are its own and live while it is; the
+        // run it returns is sent before this submission's lists.
+        let mut feed_run = unsafe { heapfeed::prepare(self) };
         // `LVINUX_SEND_BESIDE=1` copies `Shadow::data` asynchronously in `card_take`;
         // join it before `placed_copy` or the next submission mutates those CPU sides.
         if let Some(own) = take.as_ref().and_then(|t| t.own.as_ref()) {
@@ -11726,6 +11767,8 @@ impl Host {
                 flown,
                 heaps: heaps_synced,
                 slots: own.as_mut().and_then(card_steps::Taken::slots),
+                #[cfg(feature = "diagnostics")]
+                feed: feed_run.take(),
             };
             let sent = Sent {
                 number: this_submission,
@@ -11783,6 +11826,12 @@ impl Host {
             }
             if !put_beside.is_empty() {
                 beside::send(&self.device, &self.queue, runs, &put_beside);
+            }
+            // The heap's feed run: its copies go up before the lists that
+            // may read them (`LVINUX_HEAP_FEED=1`).
+            #[cfg(feature = "diagnostics")]
+            if let Some(run) = feed_run.take() {
+                run.send(&self.queue);
             }
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
@@ -11842,6 +11891,12 @@ impl Host {
         #[cfg(not(feature = "diagnostics"))]
         let groups = [&lists[..]];
         submitting(2, runs.len());
+        // The heap's feed run: its copies go up before the groups' lists
+        // (`LVINUX_HEAP_FEED=1`).
+        #[cfg(feature = "diagnostics")]
+        if let Some(run) = feed_run.take() {
+            run.send(&self.queue);
+        }
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
             let started = std::time::Instant::now();
@@ -11962,6 +12017,8 @@ impl Host {
             read_backs(list);
             for &(at, what, bytes) in &list.deferred().writes {
                 what.write(at as *mut u8, bytes);
+                #[cfg(feature = "diagnostics")]
+                crate::heapfeed::layer_wrote(at, bytes);
             }
         }
         self.log_messages();
@@ -13582,6 +13639,27 @@ impl HostList {
             deferred
                 .copies
                 .push(Step::Refresh(shadow.clone(), address, len));
+        }
+    }
+
+    /// A bind of the list asks for `len` bytes of the graphics heap at title
+    /// address `address` ([`crate::shadow::Shadow::refresh`]): with the
+    /// heap's check on, noted for the comparison at submission
+    /// ([`crate::heapfeed::Reads`]). Nothing when the check is off (two
+    /// loads, no lock).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn note_heap_read(&self, address: u64, len: u64) {
+        if crate::heapfeed::on() {
+            self.deferred().heap_reads.note(true, address, len);
+        }
+    }
+
+    /// With the heap's check on: the heap's ranges this list's binds read,
+    /// compared with the model now, ahead of the submission's preparation.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn heap_check(&self) {
+        if crate::heapfeed::on() {
+            self.deferred().heap_reads.check(true);
         }
     }
 
@@ -15632,6 +15710,10 @@ impl Batch {
         crate::port::copied(dst, src, len);
         copy_mapped(dst as *mut u8, src as *const u8, len, true);
         crate::watch::wrote(dst, len);
+        // Our own write into title memory is an announcement as any other:
+        // the heap's model takes the bytes as we leave them.
+        #[cfg(feature = "diagnostics")]
+        crate::heapfeed::layer_wrote(dst, len);
         if send::own() {
             crate::shadow::send_copied(dst, len);
         }
@@ -17606,6 +17688,12 @@ impl Meter {
         if elapsed < std::time::Duration::from_secs(1) {
             return;
         }
+        // The periodic residency census, if `LVINUX_RESIDENCY_EVERY` asks for one (inert unset).
+        crate::residency::periodic_census(|| host().and_then(Host::video_memory_groups));
+        // The mapping-burst line, if `LVINUX_MAPPING_BURST=1` (inert unset):
+        // the committed buffers made since the last tick, with the window in
+        // UTC so it lines up with `journalctl -k --utc`.
+        crate::hwrt::mapping_burst(elapsed);
         #[cfg(feature = "diagnostics")]
         self.each.add(&self.intervals);
         frame_times_line(&mut self.intervals);
@@ -17658,12 +17746,13 @@ impl Meter {
         let left_out = crate::pipeline::take_left_out() as f64 / frames;
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
         let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
+        let compute_dispatches = crate::indirect::take_compute_dispatches() as f64 / frames;
         let compute_largest = COMPUTE_GROUPS[0].swap(0, Ordering::Relaxed);
         let compute_groups = COMPUTE_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
         let refused = BUDGET_NOTES[0].swap(0, Ordering::Relaxed) as f64 / frames;
         let biggest = BUDGET_NOTES[1].swap(0, Ordering::Relaxed);
         tracing::info!(
-            "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame; compute dispatches: the largest group count asked for {compute_largest}, {compute_groups:.0} groups asked per frame; {refused:.2} indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one {biggest} (0: under 2^22)"
+            "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame; compute dispatches: {compute_dispatches:.0} a frame, the largest group count asked for {compute_largest}, {compute_groups:.0} groups asked per frame; {refused:.2} indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one {biggest} (0: under 2^22)"
         );
         crate::indirect::merge::line(frames);
         upq::line(frames);
@@ -17681,6 +17770,10 @@ impl Meter {
         spans::line(frames);
         crate::shadow::back_line(frames);
         submit_split_line(frames);
+        #[cfg(feature = "diagnostics")]
+        crate::heapfeed::line(frames);
+        #[cfg(feature = "diagnostics")]
+        heapfeed::line(frames);
         fresh_open_line(frames);
         crate::mesh_rest::line(frames);
         crate::heap_marks::line(frames);

@@ -13,6 +13,7 @@
 //! ([`critical_commit`]), the upload refusal and the admission rules all read a live sample, not
 //! this flag, and below the floor or with little free RAM the backoff never engages.
 //! `LVINUX_RECLAIM_BACKOFF=0` turns it off.
+use std::ffi::OsStr;
 use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -845,11 +846,51 @@ fn fallback_mib(bytes: u64) -> u64 {
     bytes >> 20
 }
 
+/// How often the residency census repeats, in whole seconds (`LVINUX_RESIDENCY_EVERY`; unset,
+/// empty, `0` or not a number: off, and the line prints only as it always did). Read once.
+fn census_every(value: Option<&OsStr>) -> Option<u64> {
+    let seconds = value?.to_str()?.parse::<u64>().ok()?;
+    (seconds != 0).then_some(seconds)
+}
+
+fn every_seconds() -> Option<u64> {
+    static EVERY: OnceLock<Option<u64>> = OnceLock::new();
+    *EVERY.get_or_init(|| census_every(std::env::var_os("LVINUX_RESIDENCY_EVERY").as_deref()))
+}
+
+/// The prefix that separates the periodic census from the final/forced line.
+fn census_prefix(every: Option<u64>) -> String {
+    every.map_or_else(String::new, |seconds| format!("periodic residency census every {seconds}s: "))
+}
+
+/// Whether the placement line prints this time: `LVINUX_MEMORY_REPORT=0` silences it; any other
+/// value of that variable, or [`every_seconds`], forces it; otherwise only while a fallback or
+/// directly backed copy is alive.
+fn census_wanted(asked: Option<&OsStr>, every: Option<u64>, live_bytes: u64, live_direct: u64) -> bool {
+    if asked.is_some_and(|value| value == "0") {
+        return false;
+    }
+    asked.is_some() || every.is_some() || live_bytes != 0 || live_direct != 0
+}
+
+/// The memory line's `over budget by X MB`: the card's own use past its budget, in MiB (0 while
+/// under it). Both figures are the ones the line prints.
+pub(crate) fn over_budget_mb(budget: u64, used: u64) -> u64 {
+    used.saturating_sub(budget) >> 20
+}
+
 /// The placement line: what the API reported for the host buffers made since the start, the copies
 /// still living in system memory because no device-local side was available and why, and the
 /// system's DXGI groups to compare with. Logged every 5 seconds while `LVINUX_MEMORY_REPORT=1` is
 /// set or a fallback copy is alive.
 pub(crate) fn placement_line(memory: Option<[[u64; 4]; 2]>) {
+    placement_line_every(memory, None);
+}
+
+/// [`placement_line`] with `every` naming a periodic repeat ([`periodic_census`]): the same line
+/// and target, prefixed ([`census_prefix`]), printed whether or not a copy is alive. `None` is
+/// the line as it always was.
+fn placement_line_every(memory: Option<[[u64; 4]; 2]>, every: Option<u64>) {
     /// Most useful first.
     const ORDER: [Fallback; FALLBACKS] = [
         Fallback::Budget,
@@ -860,18 +901,15 @@ pub(crate) fn placement_line(memory: Option<[[u64; 4]; 2]>) {
         Fallback::SwitchOff,
         Fallback::ViewCopy,
     ];
-    // `LVINUX_MEMORY_REPORT=0` silences the line; =1 forces it when no copy is in system memory;
-    // unset prints it only while such a copy is alive.
+    // `LVINUX_MEMORY_REPORT=0` silences the line; any other value forces it when no copy is in
+    // system memory; unset prints it only while such a copy is alive. `LVINUX_RESIDENCY_EVERY`
+    // forces it too, for the periodic census ([`periodic_census`]).
     let asked = std::env::var_os("LVINUX_MEMORY_REPORT");
-    if asked.as_deref().is_some_and(|v| v == "0") {
-        return;
-    }
-    let forced = asked.is_some();
     let live_bytes = fallback_live_bytes();
     // Also while copies are directly backed: the line is then the measurement of how much of the
     // copy machinery the direct path replaced (LVINUX_INPLACE / LVINUX_PORT_CONSTANTS runs).
     let live_direct = direct_live_bytes();
-    if !forced && live_bytes == 0 && live_direct == 0 {
+    if !census_wanted(asked.as_deref(), every, live_bytes, live_direct) {
         return;
     }
     let (mut live_count, mut total_count, mut total_bytes) = (0u64, 0u64, 0u64);
@@ -932,13 +970,29 @@ pub(crate) fn placement_line(memory: Option<[[u64; 4]; 2]>) {
     };
     let (live_mb, total_mb) = (fallback_mib(live_bytes), fallback_mib(total_bytes));
     let detail = if reasons.is_empty() { String::new() } else { format!(": {reasons}") };
+    let prefix = census_prefix(every);
     tracing::info!(
-        "memory placement: host buffers the copy and transfer machinery made since the start, as the API reports them: \
+        "{prefix}memory placement: host buffers the copy and transfer machinery made since the start, as the API reports them: \
          device-local {dl_n} ({dl_mb} MB), CPU-visible {cv_n} ({cv_mb} MB), staging {up_n} ({up_mb} MB), \
          readback {rb_n} ({rb_mb} MB), CPU-mapped VRAM {mv_n} ({mv_mb} MB), other {ot_n} ({ot_mb} MB); copies whose \
          GPU-visible side is system memory, alive {live_count} ({live_mb} MB){detail}, {total_count} ({total_mb} MB) \
          made since the start{direct_detail}; DXGI local {local_used}/{local_budget} MB, shared {shared_used}/{shared_budget} MB"
     );
+}
+
+/// Called once a second by the presenter: with `LVINUX_RESIDENCY_EVERY=N` set, prints the
+/// placement census every N seconds (the first at the first tick), prefixed so a grep separates
+/// it from the final/forced line. Inert when unset: one cached `None`, no clock read, and the
+/// memory query (the closure) is not called.
+pub(crate) fn periodic_census(memory: impl FnOnce() -> Option<[[u64; 4]; 2]>) {
+    let Some(every) = every_seconds() else { return };
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    if now < NEXT.load(Ordering::Relaxed) {
+        return;
+    }
+    NEXT.store(now.saturating_add(every.saturating_mul(1_000)), Ordering::Relaxed);
+    placement_line_every(memory(), Some(every));
 }
 
 #[cfg(test)]
@@ -1209,5 +1263,57 @@ mod tests {
         // `=1`: pressure from the first frame, measured or not.
         assert!(pressure_reported(true, false));
         assert!(pressure_reported(true, true));
+    }
+
+    /// An environment value as the reader hands it to the parser.
+    fn os(value: Option<&str>) -> Option<&std::ffi::OsStr> {
+        value.map(std::ffi::OsStr::new)
+    }
+
+    /// `LVINUX_RESIDENCY_EVERY` is whole seconds; unset, zero or anything else is off.
+    #[test]
+    fn the_census_repeat_is_whole_seconds_or_off() {
+        assert_eq!(census_every(os(None)), None);
+        assert_eq!(census_every(os(Some(""))), None, "empty is off");
+        assert_eq!(census_every(os(Some("0"))), None, "zero is off");
+        for value in ["-5", "1.5", "30s", " 30", "30 "] {
+            assert_eq!(census_every(os(Some(value))), None, "{value:?}");
+        }
+        assert_eq!(census_every(os(Some("1"))), Some(1));
+        assert_eq!(census_every(os(Some("30"))), Some(30));
+        assert_eq!(census_every(os(Some("3600"))), Some(3600));
+    }
+
+    /// The periodic census is the placement line with a prefix a grep can find; the final line
+    /// has none.
+    #[test]
+    fn the_periodic_census_is_prefixed() {
+        assert_eq!(census_prefix(None), "");
+        assert_eq!(census_prefix(Some(30)), "periodic residency census every 30s: ");
+    }
+
+    /// The line prints when forced or when a copy is alive; `LVINUX_MEMORY_REPORT=0` silences it,
+    /// the periodic switch included.
+    #[test]
+    fn the_placement_line_prints_when_asked_or_alive() {
+        assert!(!census_wanted(os(None), None, 0, 0), "nothing to say, nothing asked");
+        assert!(census_wanted(os(None), None, 1, 0), "a fallback copy is alive");
+        assert!(census_wanted(os(None), None, 0, 1), "a directly backed copy is alive");
+        assert!(census_wanted(os(Some("1")), None, 0, 0), "LVINUX_MEMORY_REPORT forces it");
+        assert!(census_wanted(os(None), Some(30), 0, 0), "LVINUX_RESIDENCY_EVERY forces it");
+        assert!(!census_wanted(os(Some("0")), Some(30), 1, 1), "=0 silences it, periodic included");
+    }
+
+    /// The memory line's over-budget figure: the plan's run #5 (9,820 MB in use of a 7,970 MB
+    /// budget), zero under the budget, and whole MiB.
+    #[test]
+    fn over_budget_is_the_use_past_the_budget_in_mib() {
+        const MB: u64 = 1 << 20;
+        assert_eq!(over_budget_mb(7970 * MB, 9820 * MB), 1850);
+        assert_eq!(over_budget_mb(7970 * MB, 7970 * MB), 0, "at the budget");
+        assert_eq!(over_budget_mb(7970 * MB, 7969 * MB), 0, "under the budget");
+        assert_eq!(over_budget_mb(0, 0), 0);
+        assert_eq!(over_budget_mb(0, MB - 1), 0, "part of a MiB over is 0 MB");
+        assert_eq!(over_budget_mb(0, MB), 1);
     }
 }
