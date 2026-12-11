@@ -21,7 +21,7 @@ use windows_sys::Win32::System::Threading::{
 
 use crate::crash::{MAX_FRAMES, locate, unwind_copy};
 
-/// The most of a stack copied for a walk ([rames_of]), and the zeros after.
+/// The most of a stack copied for a walk ([`frames_of`]), and the zeros after.
 const COPY_BYTES: usize = 512 << 10;
 const COPY_SLACK: usize = 64 << 10;
 
@@ -184,8 +184,7 @@ pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize)) {
     // unwinding the live stack read pages the thread had not committed and
     // faulted. The read goes through the kernel, which fails where memory is
     // missing instead of faulting; the buffer was made before the suspend.
-    let _ = (low, high);
-    let copied = COPY.with(|copy| {
+    COPY.with(|copy| {
         let mut copy = copy.borrow_mut();
         let mut got = None;
         // SAFETY: reads and resumes the thread suspended above; nothing until
@@ -206,9 +205,7 @@ pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize)) {
             copy[len..].fill(0);
             unwind_copy(context.0, &copy, len, &mut frames);
         }
-        got.is_some()
     });
-    let _ = copied;
     (frames, (info.priority, info.base_priority, info.affinity))
 }
 

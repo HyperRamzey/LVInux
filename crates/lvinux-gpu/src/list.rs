@@ -457,7 +457,13 @@ fn fresh_list() -> Option<crate::host::HostList> {
     };
     match idle {
         Some(Idle(list, _, _)) => Some(list),
-        None => crate::host::host().and_then(|h| h.new_list().ok()),
+        None => crate::host::host().and_then(|h| {
+            let mut list = h.new_list().ok()?;
+            // Title-owned: an empty one may be left out of its submission
+            // (`LVINUX_EMPTY_SUBMIT`; CNF `d964563` marked the same lists).
+            list.mark_title();
+            Some(list)
+        }),
     }
 }
 
@@ -890,7 +896,12 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         closed: AtomicBool::new(false),
         #[cfg(windows)]
         host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
-            Ok(list) => Some(list),
+            Ok(mut list) => {
+                // Title-owned: an empty one may be left out of its
+                // submission (`LVINUX_EMPTY_SUBMIT`; CNF `d964563`).
+                list.mark_title();
+                Some(list)
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "no host command list");
                 None
@@ -1005,6 +1016,11 @@ extern "system" fn close(this: This) -> HRESULT {
 }
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
     if allocator.is_null() {
+        return E_INVALIDARG;
+    }
+    if this.is_null() {
+        // No list to reset: the derefs below would fault (`close` and
+        // `clear_state` guard a null list the same way).
         return E_INVALIDARG;
     }
     let _called = crate::timeline::span("the title's list Reset");
@@ -1318,6 +1334,9 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                     slice.len(),
                 )
             };
+            // A barrier is work: an empty submission must keep this list
+            // (`LVINUX_EMPTY_SUBMIT`; CNF `d964563` noted the same here).
+            list.noted_barrier();
             // SAFETY: an open list and live resources.
             unsafe { crate::barstat::rb(&list.list, host) };
         };
@@ -1447,6 +1466,7 @@ pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: 
     if let Some((texture, before)) = list.transition(resource, state) {
         let state = crate::host::legal_state(texture, state);
         let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
+        list.noted_barrier();
         // SAFETY: an open list and a live texture.
         unsafe { crate::barstat::rb(&list.list, &[barrier]) };
     }
@@ -1569,6 +1589,24 @@ impl CopyLaps {
     }
 }
 
+/// Whether a whole [`copy_resource`] may also be made into `twin`
+/// ([`crate::resource::placed_twins`]): `dst`'s level count, read as
+/// [`crate::resource::mip_count`] reads a description (`MipLevels` 0 is the
+/// full chain), equal to the twin's resolved count, and a format of the
+/// same family. `dst_words` and `twin_words` are the two descriptions as
+/// their 14 words.
+#[cfg(windows)]
+fn whole_copy_twin(
+    dst: &crate::resource::ResourceDesc,
+    dst_words: &[u32; 14],
+    twin_words: &[u32; 14],
+    twin_levels: u32,
+) -> bool {
+    crate::resource::mip_count(dst) == twin_levels
+        && crate::resource::family(crate::resource::pc_format(dst_words[8]))
+            == crate::resource::family(crate::resource::pc_format(twin_words[8]))
+}
+
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     #[cfg(windows)]
     with_state(this, |_, state| state.wrote());
@@ -1631,13 +1669,12 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             for (twin, twin_levels) in crate::resource::placed_twins(dst) {
                 // A whole copy only into a twin of as many levels and a format
                 // of the same family; others get region copies only.
-                let same = crate::resource::texture_memory(dst).zip(crate::resource::texture_memory(twin)).is_some_and(|((_, a), (_, b))| {
+                let same = crate::resource::texture_memory(dst).zip(crate::resource::texture_memory(twin)).is_some_and(|((_, desc), (_, twin_desc))| {
                     // SAFETY: 56 bytes in the description's layout each.
                     let (a, b) = unsafe {
-                        (std::ptr::from_ref(&a).cast::<[u32; 14]>().read_unaligned(), std::ptr::from_ref(&b).cast::<[u32; 14]>().read_unaligned())
+                        (std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned(), std::ptr::from_ref(&twin_desc).cast::<[u32; 14]>().read_unaligned())
                     };
-                    a[7] >> 16 == twin_levels
-                        && crate::resource::family(crate::resource::pc_format(a[8])) == crate::resource::family(crate::resource::pc_format(b[8]))
+                    whole_copy_twin(&desc, &a, &b, twin_levels)
                 });
                 if !same {
                     continue;
@@ -2201,6 +2238,7 @@ extern "system" fn clear_rtv(
         unsafe {
             if let Some((_, before)) = list.transition(record.resource, RENDER_TARGET) {
                 use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
+                list.noted_barrier();
                 crate::barstat::rb(&list.list, &[crate::host::transition(
                     texture,
                     State(before as i32),
@@ -2703,6 +2741,7 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
             if wait_needed(this) && !wait_shared(list) {
                 // SAFETY: the same layout; no resource named.
                 let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+                list.noted_barrier();
                 // SAFETY: an open list.
                 unsafe { crate::barstat::rb(&list.list, &[barrier]) };
             }
@@ -4118,6 +4157,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
             if wait_needed(this) && !wait_shared(list) {
                 // SAFETY: the same layout; no resource named.
                 let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+                list.noted_barrier();
                 // SAFETY: an open list.
                 unsafe { crate::barstat::rb(&list.list, &[barrier]) };
             }
@@ -5050,6 +5090,60 @@ mod tests {
         for table in [&THIN_FUNCTIONS, &NEWER_THIN_FUNCTIONS] {
             assert_eq!(table.0[0x58 / 8], thin::clear_state as *const ());
         }
+    }
+
+    /// A null list is refused before any of its memory is read: `Reset` with
+    /// no list is an invalid argument, as a null allocator is, not a fault.
+    /// (Sabotage: drop the `this.is_null()` guard in `reset` and this test
+    /// takes an access violation.)
+    #[test]
+    fn reset_of_no_list_is_an_invalid_argument() {
+        let dummy = std::ptr::dangling::<crate::object::Object>();
+        assert_eq!(reset(std::ptr::null_mut(), dummy, dummy), E_INVALIDARG);
+    }
+
+    /// A destination whose `MipLevels` is 0 (the full chain) is a whole-copy
+    /// twin of a view of as many levels: the compare reads the count as
+    /// `mip_count` does, not the raw word. (Sabotage: compare
+    /// `dst_words[7] >> 16` with `twin_levels` and the 0-level destination
+    /// falls through: its twin mirror is skipped.)
+    #[cfg(windows)]
+    #[test]
+    fn a_whole_copy_twin_reads_a_zero_level_destination_as_the_full_chain() {
+        let desc = crate::resource::ResourceDesc {
+            dimension: 3, // TEXTURE_2D
+            alignment: 0,
+            width: 64,
+            height: 64,
+            depth_or_array_size: 1,
+            mip_levels: 0,
+            format: 28, // R8G8B8A8_UNORM
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        // The same description as words: dimension 0, width 4/5, height 6,
+        // depth|levels 7, format 8.
+        let words = {
+            let mut words = [0u32; 14];
+            words[0] = 3;
+            words[4] = 64;
+            words[6] = 64;
+            words[7] = 1; // depth 1, MipLevels 0
+            words[8] = 28;
+            words
+        };
+        assert!(whole_copy_twin(&desc, &words, &words, 7), "64x64 with no level count is the seven-level chain");
+        assert!(!whole_copy_twin(&desc, &words, &words, 6), "six levels is another layout");
+        assert!(!whole_copy_twin(&desc, &words, &words, 0), "zero is not a resolved count");
+        // A twin of another format family is not copied whole.
+        let mut other = words;
+        other[8] = 10; // R16G16B16A16_FLOAT
+        assert!(!whole_copy_twin(&desc, &words, &other, 7), "another family");
+        // A destination that names its levels reads the same count.
+        let named = crate::resource::ResourceDesc { mip_levels: 7, ..desc };
+        assert!(whole_copy_twin(&named, &words, &words, 7), "seven levels named");
     }
 }
 

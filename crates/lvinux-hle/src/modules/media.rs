@@ -87,22 +87,24 @@ fn local(url: &[u16]) -> Result<Vec<u16>, (String, String)> {
         if scheme != "file" {
             return Err((scheme, authority.map(host_of).unwrap_or_default()));
         }
-        let (path, this_machine) = match authority {
+        let path = match authority {
             Some(rest) => {
                 let host = host_of(rest);
                 if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
                     return Err((scheme, host));
                 }
-                (&rest[host.len()..], !host.is_empty())
+                &rest[host.len()..]
             }
-            None => (rest, false),
+            None => rest,
         };
         let whole = percent_decode(path);
         let path = percent_decode(path.trim_start_matches(['/', '\\'])).replace('/', "\\");
         if !drive(&path) {
-            // With no host named, a path that starts with two separators
-            // names one: `file:////server/share` is `\\server\share`.
-            if !this_machine && share(&whole) {
+            // A path that starts with two separators names a share, whether
+            // or not the URL also says `localhost`: the host drops the
+            // `localhost` authority and reads `file:////server/share` and
+            // `file://localhost//server/share` as the same `\\server\share`.
+            if share(&whole) {
                 return Err((scheme, host_of(whole.trim_start_matches(['/', '\\']))));
             }
             // A local file without a drive: the host resolves it as is.
@@ -837,16 +839,20 @@ mod tests {
             assert_eq!(asked(url), Err(("file".into(), "server".into())), "{url}");
         }
         // Local files that look alike still pass: one leading separator, a
-        // drive after the slashes, a drive after the object prefix, and the
-        // path of a URL that names this machine.
+        // drive after the slashes, and a drive after the object prefix.
         for local_file in [
             r"\movies\a.mp4",
             "file:///movies/a.mp4",
             r"\??\C:\Windows\a.wav",
-            "file://localhost//server/share/a.mp4",
         ] {
             assert_eq!(asked(local_file), Ok(local_file.into()), "{local_file}");
         }
+        // `localhost` names no other machine, but it does not make the two
+        // separators after it a local path: the host reads them as a share.
+        assert_eq!(
+            asked("file://localhost//server/share/a.mp4"),
+            Err(("file".into(), "server".into()))
+        );
         assert_eq!(
             asked("file:////C:/Windows/a.wav"),
             Ok(r"C:\Windows\a.wav".into())

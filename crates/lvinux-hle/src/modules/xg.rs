@@ -546,6 +546,16 @@ extern "system" fn tiling(
         _ => 0,
     };
     let block = l.desc.block;
+    // A count asking for entries needs a place to put them: refuse a null
+    // buffer rather than write through it (the other outputs may be null).
+    // SAFETY: the title passes a count, null tolerated.
+    if out.is_null() && unsafe { count.as_ref() }.is_some_and(|n| *n > 0) {
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        if !WARNED.swap(true, Ordering::Relaxed) {
+            tracing::warn!("tiling: a null tilings buffer with a non-zero count");
+        }
+        return E_INVALIDARG;
+    }
     // SAFETY: each output is null or room for its value; `out` has room
     // for `*count` entries.
     unsafe {
@@ -1619,6 +1629,37 @@ mod tests {
         assert_eq!(out, 0x105);
         d.dimension = 1;
         assert_eq!(XGSuggestSwizzleMode(&d, 0, &mut out), E_INVALIDARG, "a buffer");
+    }
+
+    /// A count asking for entries needs a buffer to put them in: a null one
+    /// is refused with `E_INVALIDARG` (and the count left alone), not
+    /// written through. A count query (zero) stays safe with no buffer.
+    #[test]
+    fn tiling_refuses_a_null_buffer_with_a_count() {
+        let c = create(&desc(512, 512, 0, 28, 0x109));
+        type Tiling = extern "system" fn(
+            This,
+            *mut u32,
+            *mut PackedMips,
+            *mut [u32; 3],
+            *mut u32,
+            u32,
+            *mut SubresourceTiling,
+        ) -> HRESULT;
+        let tiling: Tiling = slot(c, 10);
+        let n = std::ptr::null_mut::<u8>();
+        let mut wanted = 1u32;
+        assert_eq!(
+            tiling(c, n.cast(), n.cast(), n.cast(), &mut wanted, 0, n.cast()),
+            E_INVALIDARG,
+            "a count with no buffer"
+        );
+        assert_eq!(wanted, 1, "the count is left as it was");
+        let mut zero = 0u32;
+        assert_eq!(tiling(c, n.cast(), n.cast(), n.cast(), &mut zero, 0, n.cast()), S_OK);
+        assert_eq!(zero, 0);
+        let release: extern "system" fn(This) -> u32 = slot(c, 1);
+        assert_eq!(release(c), 0);
     }
 
     /// A D3D11-style 2D description lays out as the D3D12-style one of the

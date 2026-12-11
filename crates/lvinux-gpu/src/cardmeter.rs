@@ -13,7 +13,7 @@
 //!
 //! Here a list gets one timestamp where it begins and one where it ends,
 //! both resolved into one read-back buffer by the list itself. The card
-//! writes them when it gets there; a pair is read a second and a half
+//! writes them when it gets there; a pair is read a second
 //! after it was recorded, when every flight of that time has long landed,
 //! and its length goes to the totals by kind. So the frame-rate
 //! line's card figures are of the frames of a moment ago: right for the

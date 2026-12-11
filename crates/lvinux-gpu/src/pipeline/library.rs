@@ -1213,11 +1213,18 @@ fn store_waiting(library: &Library) {
     }
 }
 
-/// Whether [`save_library`]'s answer is a written library: a positive
-/// serialised size. `Ok(0)` means there was nothing to write (compacted,
-/// nothing added, or the writer lock was held); an error is a failed write.
-fn wrote_library(saved: &std::io::Result<usize>) -> bool {
-    matches!(saved, Ok(bytes) if *bytes > 0)
+/// What [`save_report`] made of the library's file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Saved {
+    /// The file was written and holds every pipeline stored so far.
+    Written,
+    /// Nothing had to be written: the file already holds every pipeline
+    /// stored (a compaction had just written it, or nothing was added).
+    NothingNew,
+    /// The file was not written (no cache folder, a write deferred to the next
+    /// interval or held by another run's lock, or an error; the log says why),
+    /// so a "done" mark would promise what it does not hold.
+    Failed,
 }
 
 /// Saves the adapter's library and shared scheduling lists when they change,
@@ -1231,13 +1238,21 @@ fn wrote_library(saved: &std::io::Result<usize>) -> bool {
 /// faults. The save at exit (`now`) is unchanged, so nothing made is lost
 /// unless the process ends without one.
 ///
-/// Returns whether the library's file itself was written: `false` when there
-/// is no cache folder, the write would be a no-op ([`save_library`]'s
-/// `Ok(0)`), or it failed.
+/// Returns whether the library's file itself was written; [`save_report`] has
+/// the three-way answer, which tells "nothing new to write" from a failure.
 pub(crate) fn save(now: bool) -> bool {
+    save_report(now) == Saved::Written
+}
+
+/// As [`save`], and says what came of it: [`Saved::Written`] (the file holds
+/// every pipeline stored), [`Saved::NothingNew`] (the file already held them),
+/// or [`Saved::Failed`] (the write was needed and did not happen; the log says
+/// why). A caller that marks work done may keep its marks for `NothingNew`:
+/// the file is as it was, and every stored pipeline is in it.
+pub(crate) fn save_report(now: bool) -> Saved {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     const SAVE_EVERY_PRESSURED: std::time::Duration = std::time::Duration::from_secs(600);
-    let Some(dir) = DIR.get() else { return false };
+    let Some(dir) = DIR.get() else { return Saved::Failed };
     // Keep periodic and shutdown saves in order through publication.
     let mut last = if now {
         LAST.lock().unwrap_or_else(|e| e.into_inner())
@@ -1245,7 +1260,7 @@ pub(crate) fn save(now: bool) -> bool {
         match LAST.try_lock() {
             Ok(last) => last,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return false,
+            Err(std::sync::TryLockError::WouldBlock) => return Saved::Failed,
         }
     };
     let every = if crate::residency::pressured() {
@@ -1257,27 +1272,25 @@ pub(crate) fn save(now: bool) -> bool {
     if !now && (last.is_some_and(|t| t.elapsed() < every)
         || quiet > 0 && crate::host::now_ms() < LOADED_AT.load(Ordering::Relaxed) + quiet)
     {
-        return false;
+        // Deferred, not written: a mark made now would promise what the file
+        // does not hold. (`keep_library` saves with `now`, which never lands here.)
+        return Saved::Failed;
     }
     *last = Some(std::time::Instant::now());
     let library = library();
     if let Some(library) = library {
         store_waiting(library);
     }
-    let saved = library.map_or(Ok(0), |library| save_library(library, now));
+    let (saved, bytes) = match library {
+        Some(library) => save_library(library, now),
+        None => (Saved::Failed, 0),
+    };
     if let Some(library) = library {
         store_waiting(library);
     }
-    let wrote = wrote_library(&saved);
-    let bytes = match saved {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            tracing::warn!(%error, "host pipeline library not saved");
-            0
-        }
-    };
+    let wrote = saved == Saved::Written;
     if !USED_CHANGED.swap(false, Ordering::Relaxed) && !wrote {
-        return wrote;
+        return saved;
     }
     // Both lists describe title pipelines and stay shared across adapters.
     let used: Vec<String> = used().iter().flatten().cloned().collect();
@@ -1301,22 +1314,25 @@ pub(crate) fn save(now: bool) -> bool {
             tracing::warn!(%error, "shared pipeline lists not saved");
         }
     }
-    wrote
+    saved
 }
 
-fn save_library(library: &Library, now: bool) -> std::io::Result<usize> {
-    let Some(dir) = library.cache.as_deref() else { return Ok(0) };
+fn save_library(library: &Library, now: bool) -> (Saved, usize) {
+    let Some(dir) = library.cache.as_deref() else { return (Saved::Failed, 0) };
     let _all = one_call();
     // No store between asking the size and writing; loads go on.
     let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
     if COMPACTED.load(Ordering::Relaxed) || library.added.load(Ordering::Relaxed) == 0 {
-        return Ok(0);
+        return (Saved::NothingNew, 0);
     }
-    std::fs::create_dir_all(dir)?;
+    if let Err(error) = std::fs::create_dir_all(dir) {
+        tracing::warn!(%error, "host pipeline library not saved");
+        return (Saved::Failed, 0);
+    }
     let wait = std::time::Duration::from_secs(if now { 30 } else { 0 });
     let Some(_writer) = writer(dir, wait) else {
         tracing::warn!("host pipeline library not saved this time: could not acquire the writer lock");
-        return Ok(0);
+        return (Saved::Failed, 0);
     };
     let tmp = dir.join(format!("host-pipelines.tmp-{}", std::process::id()));
     // SAFETY: a plain query.
@@ -1332,7 +1348,8 @@ fn save_library(library: &Library, now: bool) -> std::io::Result<usize> {
         Ok(in_place) => in_place,
         Err(error) => {
             let _ = std::fs::remove_file(&tmp);
-            return Err(error);
+            tracing::warn!(%error, "host pipeline library not saved");
+            return (Saved::Failed, 0);
         }
     };
     library.added.store(0, Ordering::Relaxed);
@@ -1347,7 +1364,7 @@ fn save_library(library: &Library, now: bool) -> std::io::Result<usize> {
             if in_place { "renamed over the library's file" } else { "left beside the library's file for the next start" }
         )
     });
-    Ok(size)
+    (Saved::Written, size)
 }
 
 /// Deduplicated set of live pipelines keyed by library name.
@@ -2028,7 +2045,9 @@ mod tests {
             let mut library = open(&device.cast().unwrap(), Blob::None).expect("D3D12 pipeline library");
             library.cache = Some(path.to_path_buf());
             library.added.store(1, Ordering::Relaxed);
-            assert!(save_library(&library, false).unwrap() > 0);
+            let (saved, bytes) = save_library(&library, false);
+            assert_eq!(saved, Saved::Written);
+            assert!(bytes > 0);
             std::fs::read(path.join(LIBRARY_FILE)).unwrap()
         };
         let hardware_bytes = save(&hardware, &hardware_path);
@@ -2077,15 +2096,6 @@ mod tests {
         assert!(blob.bytes().is_empty());
         assert_eq!(save_to, Some(scoped));
         assert!(found);
-    }
-
-    /// Only a positive serialised size is a saved library: `Ok(0)` (compacted,
-    /// nothing added, or the writer lock held) and an error are not.
-    #[test]
-    fn only_a_positive_serialised_size_is_a_saved_library() {
-        assert!(!wrote_library(&Ok(0)));
-        assert!(wrote_library(&Ok(1)));
-        assert!(!wrote_library(&Err(std::io::Error::other("disk full"))));
     }
 
     #[test]

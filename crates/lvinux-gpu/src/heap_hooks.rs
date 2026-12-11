@@ -171,7 +171,8 @@ pub fn hooked(base: usize, size: usize, stubs: Vec<(usize, usize, usize)>, mirro
 }
 
 /// The image at `base` (`size` bytes) and stubs of hooked stores in it (span, stub, its
-/// bytes), for the names of places ([`place`]): the heap hooks', `crate::pool_hooks`'.
+/// bytes), for the names of places ([`place`]): the heap hooks' (the pool hooks that
+/// named places through it were retired).
 pub(crate) fn stubs_made(base: usize, size: usize, stubs: Vec<(usize, usize, usize)>) {
     let mut image = IMAGE.write().unwrap_or_else(|e| e.into_inner());
     match image.as_mut() {
@@ -301,9 +302,9 @@ fn heap() -> (usize, usize) {
     (CELLS.base.load(Relaxed) as usize, len)
 }
 
-/// The hooked heap's first byte and length (0: none), for `crate::pool_hooks`.
-/// (Kept as the donor has it. The pool hooks, its only caller, are not ported:
-/// they note what they wrote in a journal this fork does not have.)
+/// The hooked heap's first byte and length (0: none), for the pool hooks.
+/// (Kept as the donor has it. The pool hooks were retired and nothing calls
+/// this: they noted what they wrote in a journal this fork does not have.)
 #[allow(dead_code)]
 pub(crate) fn hooked_heap() -> (usize, usize) {
     heap()
@@ -692,7 +693,7 @@ fn strict() -> bool {
 }
 
 /// A writer of hooked memory that no hook took, by what it wrote (0: the
-/// hooked heap, 1: the pools of `crate::pool_hooks`), its place and its
+/// hooked heap, 1: the pools the retired pool hooks covered), its place and its
 /// caller's: the stack of its first faults, how often it faulted (in all and
 /// since the last line), the blocks, the frames of its first and last fault,
 /// an address it wrote, and where that lies (the pools': which pool).
@@ -860,7 +861,7 @@ pub(crate) fn writers_line(kind: u8) -> String {
 
 /// Writes the traces of the writers no hook took: the heap's
 /// (`heap-writers.tsv`) and the pools' (`pool-writers.tsv` beside it, of
-/// `crate::pool_hooks`).
+/// the pool hooks, retired).
 pub fn write_trace() {
     let Some(path) = TRACE.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
         return;

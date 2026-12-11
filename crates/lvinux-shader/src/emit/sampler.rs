@@ -17,7 +17,7 @@
 /// A static sampler in D3D12 terms; the integers are the `D3D12_FILTER`,
 /// `D3D12_TEXTURE_ADDRESS_MODE`, `D3D12_COMPARISON_FUNC` and
 /// `D3D12_STATIC_BORDER_COLOR` values.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy)]
 pub struct StaticSampler {
     pub filter: u32,
     /// U, V, W.
@@ -30,7 +30,25 @@ pub struct StaticSampler {
     pub max_lod: f32,
 }
 
-// The floats come from fixed-point fields: never NaN.
+// Equality is bitwise on the floats as well as the integers: `Eq` (which
+// `HostShader`'s derive needs over a `Vec<StaticSampler>`) must stay
+// reflexive, and a value comparison would make a hand-built NaN sampler
+// unequal to itself. `from_words` decodes fixed-point fields and never
+// produces a NaN, so for every sampler it makes this is value equality.
+impl PartialEq for StaticSampler {
+    fn eq(&self, other: &Self) -> bool {
+        let float = |a: f32, b: f32| a.to_bits() == b.to_bits();
+        self.filter == other.filter
+            && self.address == other.address
+            && float(self.mip_lod_bias, other.mip_lod_bias)
+            && self.max_anisotropy == other.max_anisotropy
+            && self.comparison == other.comparison
+            && self.border == other.border
+            && float(self.min_lod, other.min_lod)
+            && float(self.max_lod, other.max_lod)
+    }
+}
+
 impl Eq for StaticSampler {}
 
 impl StaticSampler {
@@ -218,5 +236,31 @@ mod tests {
             ..StaticSampler::from_words([0; 4])
         };
         assert_eq!(nan.mip_lod_bias_for_host(), 0.0);
+    }
+
+    /// `Eq` promises reflexivity, and a hand-built sampler may hold a NaN
+    /// (`from_words` never makes one): equality is bitwise, so a sampler
+    /// equals itself even with NaN fields, one NaN bit pattern differs from
+    /// another, and `0.0` differs from `-0.0`.
+    #[test]
+    fn equality_is_reflexive_for_a_hand_built_nan_sampler() {
+        let nan = StaticSampler {
+            mip_lod_bias: f32::NAN,
+            min_lod: f32::NAN,
+            ..StaticSampler::from_words([0; 4])
+        };
+        let same = nan;
+        assert_eq!(nan, same);
+        assert_eq!(same, nan);
+        let other = StaticSampler { filter: 1, ..same };
+        assert_ne!(nan, other);
+        let other_nan = StaticSampler {
+            mip_lod_bias: f32::from_bits(0x7fc0_0001),
+            ..same
+        };
+        assert_ne!(nan, other_nan);
+        let zero = StaticSampler { mip_lod_bias: 0.0, ..same };
+        let neg_zero = StaticSampler { mip_lod_bias: -0.0, ..same };
+        assert_ne!(zero, neg_zero);
     }
 }

@@ -12,28 +12,38 @@
 //! (a copy queue's copies leave it there), from which the card's shaders read
 //! it as any texture.
 //!
+//! A batch whose copies fail writes nothing: its jobs settle FAILED rather
+//! than DONE ([`FAILED`]), so nothing waits for them, [`there`] does not
+//! claim their textures, and none of their `then` callbacks runs. The next
+//! list uploads each texture from its staging buffer.
+//!
 //! The RTX 4070 run found that a dedicated upload COPY queue could double
 //! DIRECT pass times (findings-rtx4070 §5.6). The optional admission control
 //! uses the submitter's GPU wait share as a proxy for this contention, keeping
 //! the first-upload path but limiting its backlog and spacing COPY submissions.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed}};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
-use super::Staging;
+use super::{Digest, Staging};
 use crate::object::This;
 use crate::resource::HostTexture;
 
 /// [`HostTexture::ahead`]: no upload was asked for yet; one is on its way
-/// here; it has run; one was recorded into a list.
+/// here; it has run; one was recorded into a list; its copies ran not.
 pub(crate) const NONE: u8 = 0;
 const PENDING: u8 = 1;
+/// The copies ran: the texture holds what the staging buffer held
+/// ([`there`]).
 const DONE: u8 = 2;
 pub(crate) const LISTED: u8 = 3;
+/// Terminal like [`DONE`], but the copies did not run: nothing was written,
+/// so [`there`] is false and the next list uploads the texture itself.
+const FAILED: u8 = 4;
 
 /// Bytes of title memory on their way at most: past it uploads go into the
 /// lists, as before.
@@ -179,26 +189,76 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("LVINUX_UPLOAD_AHEAD").is_some_and(|v| v != "0"))
 }
 
+/// A job's `then` callbacks ([`Job::then`]): queued while its copies are on
+/// their way, run when they have run, dropped when the batch's copies did
+/// not run.
+struct Then(Mutex<Option<Vec<Box<dyn FnOnce() + Send>>>>);
+
+impl Then {
+    /// Open: the copies are on their way.
+    fn pending() -> Then {
+        Then(Mutex::new(Some(Vec::new())))
+    }
+
+    /// Calls `f` when the copy has run: now if it has. A callback arriving
+    /// after a failed batch is dropped: the slot it would flip would show a
+    /// texture that was never written ([`copies_ran`]).
+    ///
+    /// The state is loaded under this queue's lock, in the settled arm:
+    /// [`completed`] stores DONE or FAILED before [`settle`] takes the lock,
+    /// so a caller that finds the queue settled reads the state the worker
+    /// stored. (A load before the lock could read PENDING after the worker
+    /// had stored DONE and settled an empty queue: the callback was then
+    /// dropped although the copy ran, and the slot stayed neutral until its
+    /// next preparation.)
+    fn queue(&self, f: impl FnOnce() + Send + 'static, ahead: &AtomicU8) {
+        let mut then = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match then.as_mut() {
+            Some(then) => then.push(Box::new(f)),
+            None => {
+                let copied = copies_ran(ahead.load(Acquire));
+                drop(then);
+                if copied {
+                    f();
+                }
+            }
+        }
+    }
+
+    /// The batch is done: runs the callbacks if its copies ran, drops them
+    /// if they did not. A failed batch uploaded nothing, and the slots its
+    /// callbacks would flip would show a texture that was never written.
+    fn settle(&self, copied: bool) {
+        let queued = self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if !copied {
+            return;
+        }
+        for f in queued.into_iter().flatten() {
+            f();
+        }
+    }
+}
+
 /// An upload on its way.
 pub(crate) struct Job {
     staging: Arc<Staging>,
     copy: Arc<HostTexture>,
+    /// The title texture it fills: a host copy or resolve of it recorded
+    /// while the job is on its way must be the last write to the host
+    /// texture, and the completion must not claim the staging's bytes
+    /// ([`written`], [`finish`]).
+    resource: usize,
     asked: std::time::Instant,
-    /// What to do when it has run; `None`: it has.
-    then: Mutex<Option<Vec<Box<dyn FnOnce() + Send>>>>,
+    /// What to do when it has run; settled (`None`): it has.
+    then: Then,
 }
 
 impl Job {
-    /// Calls `f` when the copy has run: now if it has.
+    /// Calls `f` when the copy has run: now if it has. The state is read by
+    /// [`Then::queue`] under its lock, not here: a caller may take this
+    /// path after the worker has stored DONE and settled the queue.
     pub(crate) fn then(&self, f: impl FnOnce() + Send + 'static) {
-        let mut then = self.then.lock().unwrap_or_else(|e| e.into_inner());
-        match then.as_mut() {
-            Some(then) => then.push(Box::new(f)),
-            None => {
-                drop(then);
-                f();
-            }
-        }
+        self.then.queue(f, &self.copy.ahead);
     }
 }
 
@@ -239,7 +299,6 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     }
     let most = if crate::residency::limited_host_ram() { 32 << 20 } else { MOST };
     if !crate::residency::allow_staging_growth(false)
-        || BYTES.load(Relaxed) >= most
         || copy.flags() & 0x7 != 0
         || copy.state.load(Relaxed) != 0
         || copy.grown.load(Relaxed)
@@ -265,21 +324,32 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     };
     let bytes = staging.read as u64;
     let contained = CONTENDED.load(Relaxed) && admit();
-    if contained {
-        let limit = most.min(admit_bytes());
-        if BYTES.try_update(Relaxed, Relaxed, |used| reservation(used, bytes, limit)).is_err() {
-            DEFERRED_BYTES.fetch_add(bytes, Relaxed);
-            copy.ahead.store(LISTED, Relaxed);
-            return turned_down();
-        }
+    let limit = if contained { most.min(admit_bytes()) } else { most };
+    // The check and the add are one atomic step ([`reservation`]): a load
+    // before the add let two claims on different threads both pass the line,
+    // so the backlog could exceed the cap it states. Production-only, and
+    // deliberately untested: with one thread a load-then-add and this loop
+    // admit exactly the same claims, so no single-threaded test can tell
+    // them apart, and a two-thread test that interleaves them in the window
+    // between the load and the add could only pass by timing luck, not
+    // discriminate. The revert breaks the cap: two claims that each fit
+    // alone can together pass `limit`, and the backlog stays over it until a
+    // completion brings it back down.
+    if BYTES.try_update(Relaxed, Relaxed, |used| reservation(used, bytes, limit)).is_err() {
+        DEFERRED_BYTES.fetch_add(bytes, Relaxed);
+        copy.ahead.store(LISTED, Relaxed);
+        return turned_down();
     }
     if super::no_wait() && super::fill_unlocked() {
         staging.expected.store(if there == u64::MAX { super::mapped_bytes(staging.memory, staging.read) } else { there }, Relaxed);
     }
-    let job = Arc::new(Job { staging, copy, asked: std::time::Instant::now(), then: Mutex::new(Some(Vec::new())) });
-    if !contained {
-        BYTES.fetch_add(bytes, Relaxed);
-    }
+    let job = Arc::new(Job {
+        staging,
+        copy,
+        resource: resource as usize,
+        asked: std::time::Instant::now(),
+        then: Then::pending(),
+    });
     {
         let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
         way.push((job.copy.serial, job.clone()));
@@ -295,7 +365,9 @@ pub(crate) fn send(job: &Arc<Job>) {
 }
 
 /// Waits until every upload currently on its way here has finished copying
-/// and run its completion callbacks (queuing slot flips into `FLIPS`).
+/// and settled its completion callbacks — run when the batch's copies ran,
+/// dropped when they did not (queuing slot flips into `FLIPS`) — which
+/// [`finish`] does before it takes the job off the way list this waits on.
 /// Returns how many jobs were waited for.
 pub(crate) fn drain() -> usize {
     if IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire) == 0 {
@@ -322,9 +394,117 @@ pub(crate) fn listed(copy: &HostTexture) {
     STATS[5].fetch_add(1, Relaxed);
     let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
     let started = std::time::Instant::now();
-    while way.iter().any(|(serial, _)| *serial == copy.serial) && started.elapsed().as_millis() < 1000 {
+    while way.iter().any(|(serial, _)| *serial == copy.serial) && started.elapsed() < WAIT_MOST {
         way = LANDED.wait_timeout(way, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
     }
+}
+
+/// A host copy or resolve of `resource` is being recorded
+/// ([`super::host_written`]): an upload of it on its way must have run before
+/// this copy's list is submitted, so the copy's bytes are the last ones
+/// written to the host texture. Its completion must not mark the staging
+/// buffer clean either (the texture then holds the copy's bytes, not the
+/// staging's; [`finish`]).
+pub(crate) fn written(resource: This) {
+    let Some(copy) = crate::resource::host_copy(resource) else { return };
+    // No upload starts from here on. One that already passed its own
+    // host-write check (recorded after that check, before the write was
+    // noted) is waited for below.
+    let _ = copy.ahead.compare_exchange(NONE, LISTED, Relaxed, Relaxed);
+    let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+    // `finish` notifies once the job has left the way list; a claim that was
+    // turned down after its state turned PENDING notifies no one, hence the
+    // timeout.
+    let (_way, stuck) = wait_for_upload(
+        |way: &std::sync::MutexGuard<'_, Vec<(u64, Arc<Job>)>>| {
+            (copy.ahead.load(Relaxed), way.iter().any(|(serial, _)| *serial == copy.serial))
+        },
+        way,
+        |way| {
+            LANDED
+                .wait_timeout(way, std::time::Duration::from_millis(50))
+                .unwrap_or_else(|e| e.into_inner())
+                .0
+        },
+    );
+    if stuck {
+        // A copy that has not run in a second is the card's, not the
+        // recording thread's: the host copy proceeds rather than stall it.
+        // Should the upload land after the copy all the same, the texture
+        // shows the staging's bytes (the one case the wait does not cover);
+        // this line says it happened.
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(
+                resource = format_args!("{:#x}", resource as usize),
+                "a host copy waited a second for an upload of its texture on its way"
+            );
+        });
+    }
+}
+
+/// The wait of [`written`] for an upload of its texture on its way: while
+/// `state` (given the way list) says the job must be waited for and
+/// [`WAIT_MOST`] has not passed, `pause` waits for it. Returns the way list as
+/// `pause` left it, and whether the job was still unsettled when the wait
+/// ended — the case [`written`] warns once about.
+///
+/// The wait is its own function so that a test can drive it with a synthetic
+/// job that never settles: the tests that call [`written`] need a device, and
+/// on a runner without an adapter they return early, which would leave the
+/// deadline untested.
+fn wait_for_upload<T, S, P>(mut state: S, mut way: T, mut pause: P) -> (T, bool)
+where
+    S: FnMut(&T) -> (u8, bool),
+    P: FnMut(T) -> T,
+{
+    let started = std::time::Instant::now();
+    loop {
+        let (ahead, on_way) = state(&way);
+        if !waits_more(ahead, on_way, started.elapsed()) {
+            break;
+        }
+        way = pause(way);
+    }
+    let (ahead, on_way) = state(&way);
+    (way, waits(ahead, on_way))
+}
+
+/// The deadline of [`written`]'s wait and of [`listed`]'s: a second. Both
+/// read it, so the test that pins this value pins both.
+const WAIT_MOST: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Whether a host copy recorded now must wait for an upload of the texture:
+/// its job is in [`ON_THEIR_WAY`] (its copies may not have run, or `finish`
+/// has not taken it off), or it was taken (PENDING) and has not pushed its
+/// job onto the way list yet. `LISTED` with a job on the way cannot arise:
+/// `listed` leaves PENDING, DONE or FAILED, and a claim turned down after
+/// PENDING sets LISTED only when it has given the job up.
+fn waits(ahead: u8, on_way: bool) -> bool {
+    on_way || ahead == PENDING
+}
+
+/// Whether the wait of [`written`] goes on: the job is not settled, and
+/// [`WAIT_MOST`] has not passed.
+fn waits_more(ahead: u8, on_way: bool, waited: std::time::Duration) -> bool {
+    waits(ahead, on_way) && waited < WAIT_MOST
+}
+
+/// Whether a completion may mark the staging buffer clean: the copy was
+/// recorded from the buffer a later list would upload ([`Staging::once`]),
+/// and no host copy or resolve of the texture was recorded while the job was
+/// on its way ([`written`]: the host texture then holds the host's bytes, and
+/// claiming the staging's would be false).
+fn cleans(once: bool, host_wrote: bool) -> bool {
+    once && !host_wrote
+}
+
+/// Whether the copies of an upload ran ([`DONE`]). [`there`] claims a
+/// texture only then, and a `then` callback arriving after its job settled
+/// acts only then: a failed batch ([`FAILED`]) wrote nothing, and its
+/// retry is the next list's upload of the texture.
+fn copies_ran(ahead: u8) -> bool {
+    ahead == DONE
 }
 
 /// The copy queue and its threads, made on first use.
@@ -404,10 +584,14 @@ impl Worker {
                 }
             }
             value += 1;
-            if let Err(e) = self.copy(&jobs, value) {
-                tracing::warn!(error = %e, "uploads ahead did not run");
-            }
-            finish(jobs);
+            let copied = match self.copy(&jobs, value) {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::warn!(error = %e, "uploads ahead did not run");
+                    false
+                }
+            };
+            finish(jobs, copied);
         }
     }
 
@@ -482,8 +666,48 @@ impl Job {
     }
 }
 
-/// The jobs' copies have run.
-fn finish(jobs: Vec<Arc<Job>>) {
+/// One job's completion: the staging-buffer state it may clean, and how it
+/// judges it.
+struct Completion<'a> {
+    /// Whether the batch's copies ran. After a failure the staging stays
+    /// dirty and the next list uploads the texture itself.
+    copied: bool,
+    /// [`Staging::once`] and whether a host copy or resolve of the texture
+    /// was recorded while the job was on its way ([`cleans`]).
+    once: bool,
+    host_wrote: bool,
+    /// Set DONE when the batch's copies ran, FAILED when they did not: from
+    /// here the job is settled and sends no more waits of its own, but it
+    /// may still be on the way list until [`finish`] removes it, and a host
+    /// copy recorded while it is still there waits for that removal
+    /// ([`waits`]: a moment, not a copy).
+    ahead: &'a AtomicU8,
+    uploaded: &'a AtomicBool,
+    dirty: &'a AtomicBool,
+    holds: &'a Mutex<Option<(u32, Digest)>>,
+    hash: Option<Digest>,
+    first: u32,
+}
+
+/// A job's completion. Only a copy that ran may mark the staging buffer
+/// clean ([`cleans`]): a failed one leaves it dirty and ends FAILED, so the
+/// job still settles (lists waiting for it are not stuck) but [`there`]
+/// does not claim the texture was written: the next list uploads it from
+/// the staging buffer.
+fn completed(c: Completion<'_>) {
+    if c.copied && cleans(c.once, c.host_wrote) {
+        c.uploaded.store(true, Relaxed);
+        c.dirty.store(false, Relaxed);
+        *c.holds.lock().unwrap_or_else(|e| e.into_inner()) = c.hash.map(|hash| (c.first, hash));
+    }
+    c.ahead.store(if c.copied { DONE } else { FAILED }, Relaxed);
+}
+
+/// The jobs' copies have run — `copied` says whether the batch's did. A
+/// failed batch still settles its jobs (FAILED, off the way list), but marks
+/// none clean and runs none of their `then` callbacks: the slots those would
+/// flip show a texture that was never written.
+fn finish(jobs: Vec<Arc<Job>>, copied: bool) {
     for job in &jobs {
         let staging = &job.staging;
         {
@@ -493,18 +717,28 @@ fn finish(jobs: Vec<Arc<Job>>) {
             // that refresh detiles under this lock. Only the buffer the copy
             // was recorded from may be marked clean: a refresh that ran after
             // the copy left newer contents here, which the copy never brought.
-            // (From darner `ahead.rs:515-532`.)
-            if staging.once.load(Relaxed) {
-                staging.uploaded.store(true, Relaxed);
-                staging.dirty.store(false, Relaxed);
-                *staging.holds.lock().unwrap_or_else(|e| e.into_inner()) =
-                    last.hash.map(|hash| (staging.first, hash));
-            }
+            // (From darner `ahead.rs:515-532`.) Nor may a completion whose
+            // texture a host copy or resolve was recorded into while the job
+            // was on its way ([`written`]): the host texture holds the copy's
+            // bytes now, and a clean mark would claim the staging's. Nor may
+            // one whose copies did not run ([`Completion::copied`]).
+            completed(Completion {
+                copied,
+                once: staging.once.load(Relaxed),
+                host_wrote: copied && super::host_wrote(job.resource),
+                ahead: &job.copy.ahead,
+                uploaded: &staging.uploaded,
+                dirty: &staging.dirty,
+                holds: &staging.holds,
+                hash: last.hash,
+                first: staging.first,
+            });
         }
-        job.copy.ahead.store(DONE, Relaxed);
-        BYTES.fetch_sub(job.staging.read as u64, Relaxed);
+        BYTES.fetch_sub(staging.read as u64, Relaxed);
     }
-    for job in &jobs {
+    // The stats are of copies that ran: a failed batch uploaded nothing.
+    let counted: &[Arc<Job>] = if copied { &jobs } else { &[] };
+    for job in counted {
         let us = job.asked.elapsed().as_micros() as u64;
         let n = STATS[0].fetch_add(1, Relaxed) + 1;
         let bytes = STATS[1].fetch_add(job.staging.read as u64, Relaxed) + job.staging.read as u64;
@@ -520,10 +754,13 @@ fn finish(jobs: Vec<Arc<Job>>) {
                 STATS[5].load(Relaxed)
             );
         }
-        let then = job.then.lock().unwrap_or_else(|e| e.into_inner()).take();
-        for f in then.into_iter().flatten() {
-            f();
-        }
+    }
+    // The callbacks too: a failed batch's would flip slots to a texture that
+    // was never written, so [`Then::settle`] drops them. Every job is
+    // settled, so callbacks queued between the state store above and here
+    // are dropped now rather than held until the job is released.
+    for job in &jobs {
+        job.then.settle(copied);
     }
     // Remove from `ON_THEIR_WAY` only after `job.then` callbacks have queued
     // their `FLIPS` entries so `drain()` observes every flip ready to apply.
@@ -537,9 +774,10 @@ fn finish(jobs: Vec<Arc<Job>>) {
 }
 
 /// Whether `resource`'s host copy was filled here: no list still brings what
-/// it shows.
+/// it shows. Only an upload whose copies ran says so ([`copies_ran`]): one
+/// whose batch failed wrote nothing, and the next list uploads it.
 pub(crate) fn there(resource: This) -> bool {
-    crate::resource::made_copy(resource).is_some_and(|copy| copy.ahead.load(Relaxed) == DONE)
+    crate::resource::made_copy(resource).is_some_and(|copy| copies_ran(copy.ahead.load(Relaxed)))
 }
 
 /// The state of [`HostTexture::ahead`] of a new host copy.
@@ -550,6 +788,23 @@ pub(crate) fn fresh() -> AtomicU8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The host device, or `None` on a runner without an adapter. Prints
+    /// which happened: a device test that early-returns looks exactly like
+    /// one that ran in a plain `cargo test` line, so the logs of a rig run
+    /// say it.
+    fn device(what: &str) -> Option<&'static crate::host::Host> {
+        match crate::host::host() {
+            Some(host) => {
+                eprintln!("texture::ahead: {what} runs on the D3D12 adapter");
+                Some(host)
+            }
+            None => {
+                eprintln!("texture::ahead: {what} early-returns: no D3D12 adapter on this runner");
+                None
+            }
+        }
+    }
 
     #[test]
     fn a_quiet_card_admits_everything() {
@@ -598,13 +853,231 @@ mod tests {
         assert_eq!(remaining_gap(33_100, Some(100), gap), 0);
     }
 
+    /// A host copy or resolve recorded while an upload is on its way waits for
+    /// the job's copies to run: they then complete before the copy's list is
+    /// submitted, and the copy's bytes are the last ones written (no
+    /// cross-queue ordering is relied on). A job taken but not yet on the way
+    /// list (a claim sets PENDING before it pushes, and may be preempted
+    /// between the two) is waited for too.
+    #[test]
+    fn a_recorded_host_copy_waits_for_an_upload_on_its_way() {
+        assert!(waits(PENDING, true), "a job on its way has not copied yet");
+        assert!(waits(PENDING, false), "taken, not yet pushed to the way list");
+        // Defence for a state the machine cannot reach (`listed` leaves PENDING,
+        // DONE or FAILED; a turn-down sets LISTED only when it has given the
+        // job up), but a wait there costs nothing and a miss would reorder a
+        // copy.
+        assert!(waits(LISTED, true), "unreachable; kept as defence");
+        assert!(!waits(NONE, false), "nothing was taken");
+        assert!(!waits(LISTED, false), "taken and turned down: nothing copies");
+        assert!(!waits(DONE, false), "the copies have run");
+        assert!(!waits(FAILED, false), "the copies did not run, and no other will");
+        // (`finish` sets DONE or FAILED before it removes the job; waiting
+        // for the removal is a moment, not a copy.)
+        assert!(waits(DONE, true));
+        assert!(waits(FAILED, true));
+    }
+
+    /// The wait a host copy makes for an upload on its way gives up after
+    /// [`WAIT_MOST`], as [`listed`]'s wait does (both read the constant): a
+    /// job that never leaves the way list (a dropped `Taken::New`, a callback
+    /// that panicked before the removal) delays the copy by a second, not
+    /// forever.
+    #[test]
+    fn a_host_copy_waits_for_an_upload_on_its_way_for_at_most_a_second() {
+        assert_eq!(
+            WAIT_MOST,
+            std::time::Duration::from_secs(1),
+            "the deadline `written` waits and `listed` gives a list is this one second; both read WAIT_MOST"
+        );
+        let due = WAIT_MOST - std::time::Duration::from_millis(1);
+        let gone = WAIT_MOST;
+        assert!(waits_more(PENDING, false, due), "a job taken, inside the deadline");
+        assert!(waits_more(DONE, true, due), "a job `finish` has not removed, inside it");
+        assert!(!waits_more(PENDING, false, gone), "the deadline expires PENDING");
+        assert!(!waits_more(DONE, true, gone), "the deadline expires with a job stuck on the way list");
+        assert!(!waits_more(NONE, false, std::time::Duration::ZERO), "nothing to wait for");
+        assert!(!waits_more(LISTED, false, std::time::Duration::ZERO));
+    }
+
+    /// [`WAIT_MOST`] ends [`written`]'s wait even when the job never settles:
+    /// a job taken and never sent, or left on the way list by a `finish` that
+    /// never ran, delays the host copy by a second, not forever. The device
+    /// tests that call [`written`] return early without an adapter, so this
+    /// drives [`wait_for_upload`] with a state that never settles; the worker
+    /// thread and `recv_timeout` make a missing deadline fail this test rather
+    /// than hang the suite. The returned flag is the condition on which
+    /// [`written`] fires its once-per-process warning.
+    #[test]
+    fn a_host_copy_stops_waiting_for_a_stuck_upload_at_the_deadline() {
+        let started = std::time::Instant::now();
+        let (told, heard) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let (_, stuck) = wait_for_upload(
+                |_: &()| (PENDING, true),
+                (),
+                |()| std::thread::sleep(std::time::Duration::from_millis(2)),
+            );
+            told.send(stuck).unwrap();
+        });
+        let stuck = heard
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the wait did not end within 10 s: unbounded, or WAIT_MOST far past a second");
+        let waited = started.elapsed();
+        assert!(stuck, "the deadline expired with the job unsettled: the once-warning case");
+        assert!(waited >= WAIT_MOST, "returned after {waited:?}, before the deadline {WAIT_MOST:?}");
+        assert!(
+            waited < std::time::Duration::from_secs(2),
+            "returned after {waited:?}: the wait is bounded by the one-second deadline"
+        );
+        worker.join().unwrap();
+    }
+
+    /// A completion may mark the staging buffer clean only when the buffer it
+    /// was recorded from is the one a later list would upload, and no host
+    /// copy or resolve of the texture was recorded while it was on its way:
+    /// after one, the host texture holds the host's bytes, not the staging's.
+    #[test]
+    fn a_host_write_while_the_copy_was_on_its_way_keeps_the_staging_unclean() {
+        assert!(cleans(true, false), "a plain one-shot completion marks clean");
+        assert!(!cleans(true, true), "a host write while on its way: the staging's bytes are not held");
+        assert!(!cleans(false, false), "a buffer a list took over is never marked by a completion");
+        assert!(!cleans(false, true));
+    }
+
+    /// A completion whose copies did not run must mark neither the staging
+    /// buffer clean nor the texture as here: the texture was never written,
+    /// and a clean mark (`uploaded && !dirty`) makes every later list skip
+    /// its upload (`texture.rs`: "The host texture has the staging buffer's
+    /// contents"), leaving it wrong for the run. The job still settles
+    /// (FAILED, so nothing waits for it), but [`there`]'s predicate is false
+    /// and the next list uploads the texture itself.
+    #[test]
+    fn a_failed_copy_leaves_the_staging_dirty_for_a_later_list() {
+        let ahead = AtomicU8::new(PENDING);
+        let uploaded = AtomicBool::new(false);
+        let dirty = AtomicBool::new(true);
+        let holds: Mutex<Option<(u32, Digest)>> = Mutex::new(None);
+        let hash = Digest(0x1234_5678_9abc_def0_1122_3344_5566_7788);
+        let decide = |copied| {
+            completed(Completion {
+                copied,
+                once: true,
+                host_wrote: false,
+                ahead: &ahead,
+                uploaded: &uploaded,
+                dirty: &dirty,
+                holds: &holds,
+                hash: Some(hash),
+                first: 3,
+            });
+        };
+        decide(false);
+        assert_eq!(ahead.load(Relaxed), FAILED, "the job is settled even though its copy did not run");
+        assert!(
+            !copies_ran(ahead.load(Relaxed)),
+            "`there` must not claim a texture no copy wrote: the next list uploads it"
+        );
+        assert!(!uploaded.load(Relaxed), "a copy that did not run must not mark the staging uploaded");
+        assert!(dirty.load(Relaxed), "the staging stays dirty: the next list uploads it");
+        assert_eq!(
+            *holds.lock().unwrap_or_else(|e| e.into_inner()),
+            None,
+            "the host texture was not given the staging's hash"
+        );
+        // A copy that ran still marks it clean and the texture as here.
+        decide(true);
+        assert_eq!(ahead.load(Relaxed), DONE, "a copy that ran settles DONE");
+        assert!(copies_ran(ahead.load(Relaxed)), "`there` claims a texture whose copies ran");
+        assert!(uploaded.load(Relaxed), "a copy that ran marks the staging uploaded");
+        assert!(!dirty.load(Relaxed), "a copy that ran marks the staging clean");
+        assert_eq!(*holds.lock().unwrap_or_else(|e| e.into_inner()), Some((3, hash)));
+    }
+
+    /// A batch that failed runs none of its jobs' `then` callbacks: they flip
+    /// slots to the texture (`HostHeap::texture_slot_show_ahead`), and the
+    /// batch wrote none of it, so the slots would show a texture that was
+    /// never written. A batch that ran runs every callback queued before it
+    /// settled, and one queued afterwards acts on [`copies_ran`]: at once
+    /// after a copy that ran, never after one that did not.
+    #[test]
+    fn a_failed_batch_runs_none_of_its_then_callbacks() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let ahead = AtomicU8::new(PENDING);
+        let then = Then::pending();
+        let (first, second) = (runs.clone(), runs.clone());
+        then.queue(move || { first.fetch_add(1, Relaxed); }, &ahead);
+        then.queue(move || { second.fetch_add(1, Relaxed); }, &ahead);
+        then.settle(false);
+        assert_eq!(
+            runs.load(Relaxed),
+            0,
+            "a failed batch ran a `then` callback: its slot would show a texture that was never written"
+        );
+        // Its queue is settled: a callback arriving now reads the state the
+        // worker stored (FAILED) under the lock and does not run either.
+        ahead.store(FAILED, Relaxed);
+        let late = runs.clone();
+        then.queue(move || { late.fetch_add(1, Relaxed); }, &ahead);
+        assert_eq!(runs.load(Relaxed), 0, "a callback queued after a failed batch ran");
+        // A batch that ran runs every callback queued before it settled.
+        let done = Then::pending();
+        let counted = runs.clone();
+        done.queue(move || { counted.fetch_add(1, Relaxed); }, &ahead);
+        done.settle(true);
+        assert_eq!(runs.load(Relaxed), 1, "a callback queued before a batch that ran did not run");
+        // And a callback arriving after a copy that ran runs at once.
+        ahead.store(DONE, Relaxed);
+        let now = runs.clone();
+        done.queue(move || { now.fetch_add(1, Relaxed); }, &ahead);
+        assert_eq!(runs.load(Relaxed), 2, "a callback queued after a copy that ran did not run at once");
+    }
+
+    /// The state a callback acts on is read under the queue's lock, in the
+    /// settled arm: [`completed`] stores DONE or FAILED and then
+    /// [`Then::settle`] takes the (possibly empty) queue and releases the
+    /// lock, so a callback queued after `settle` reads the store. A load
+    /// made before the lock (as `Job::then` did before round 7) read
+    /// PENDING in this window and dropped a callback whose copy had run,
+    /// leaving the slot neutral until its next preparation. `queue` takes
+    /// the atomic rather than a value, so that load is not expressible now;
+    /// this test pins the decision in both arms.
+    #[test]
+    fn a_callback_queued_after_the_batch_settled_reads_the_stored_state() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        // The worker's order with an empty queue: store, then settle.
+        let ahead = AtomicU8::new(PENDING);
+        let then = Then::pending();
+        ahead.store(DONE, Relaxed);
+        then.settle(true);
+        let ran = runs.clone();
+        then.queue(move || { ran.fetch_add(1, Relaxed); }, &ahead);
+        assert_eq!(
+            runs.load(Relaxed),
+            1,
+            "a callback queued after a copy that ran was dropped: its slot would stay neutral"
+        );
+        // The failure side of the same window.
+        let ahead = AtomicU8::new(PENDING);
+        let then = Then::pending();
+        ahead.store(FAILED, Relaxed);
+        then.settle(false);
+        let ran = runs.clone();
+        then.queue(move || { ran.fetch_add(1, Relaxed); }, &ahead);
+        assert_eq!(
+            runs.load(Relaxed),
+            1,
+            "a callback queued after a failed batch ran: its slot would show a texture that was never written"
+        );
+    }
+
     /// The texels of a placed texture arrive by the copy queue, all levels of
     /// them, and what waits for them is called then; a second asking finds the
     /// first on its way, and a later one is the list's.
     #[test]
     fn a_placed_texture_is_filled_ahead_of_the_lists() {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
-        let Some(host) = crate::host::host() else { return };
+        let Some(host) = device("a_placed_texture_is_filled_ahead_of_the_lists") else { return };
         // 256x256 BC7, nine levels.
         let desc = [3u32, 0, 0, 0, 256, 0, 256, 0x9_0001, 98, 1, 0, 0x105, 0, 0];
         let whole = crate::resource::placed_bytes(&desc).unwrap() as usize;
@@ -616,6 +1089,7 @@ mod tests {
         crate::resource::want_level(texture, 0);
         let copy = crate::resource::host_copy(texture).unwrap();
         if !crate::pool::fresh(&copy.texture) {
+            eprintln!("texture::ahead: a_placed_texture_is_filled_ahead_of_the_lists early-returns: the host copy is not fresh");
             return;
         }
         assert!(!there(texture));
@@ -678,11 +1152,63 @@ mod tests {
         }
     }
 
+    /// A host copy or resolve of a texture recorded while an upload of it is
+    /// on its way waits for the job's copies to run ([`written`]): here
+    /// `claim` has taken the job and pushed it onto the way list, but it is
+    /// not sent yet, so its copies have not run; the host write is recorded on
+    /// another thread, and it must not return until the job is sent and its
+    /// copy has run. That the staging buffer is left unclean is the other
+    /// half: the host texture holds the copy's bytes, not the staging's, so
+    /// the completion must not claim them.
+    #[test]
+    fn a_host_write_waits_for_an_unsent_ahead_job() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let Some(_host) = device("a_host_write_waits_for_an_unsent_ahead_job") else { return };
+        let desc = [3u32, 0, 0, 0, 128, 0, 128, 0x8_0001, 98, 1, 0, 0x105, 0, 0];
+        let whole = crate::resource::placed_bytes(&desc).unwrap() as usize;
+        // SAFETY: memory of our own that stays for the test.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), whole, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        // SAFETY: as above.
+        unsafe { std::ptr::write_bytes(at, 0x3c, whole) };
+        let texture = crate::resource::texture_at(at as u64, &desc).unwrap();
+        crate::resource::want_level(texture, 0);
+        let copy = crate::resource::host_copy(texture).unwrap();
+        if !crate::pool::fresh(&copy.texture) {
+            eprintln!("texture::ahead: a_host_write_waits_for_an_unsent_ahead_job early-returns: the host copy is not fresh");
+            return;
+        }
+        let Some(Taken::New(job)) = claim(texture, 0, u64::MAX) else { panic!("not taken") };
+        // A `This` is a raw pointer, so the writer gets its address; the
+        // texture lives for the test and the writer returns before the test
+        // does.
+        let address = texture as usize;
+        let (begun, started) = std::sync::mpsc::channel();
+        let (done, returned) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            begun.send(()).unwrap();
+            // SAFETY: the texture above, alive until this thread has joined.
+            crate::texture::host_written(address as *const crate::object::Object);
+            done.send(()).unwrap();
+        });
+        started.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        // A wait, not a return: the job was taken and its copies have not run.
+        assert_eq!(
+            returned.recv_timeout(std::time::Duration::from_millis(250)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+            "a host write returned before the upload it must follow"
+        );
+        send(&job);
+        returned.recv_timeout(std::time::Duration::from_secs(20)).expect("the write returns once the copy has run");
+        writer.join().unwrap();
+        assert!(there(texture), "the copies have run by the time the write returns");
+        assert!(!job.staging.uploaded.load(Relaxed), "a completion after a host write does not mark the staging clean");
+    }
+
     #[test]
     fn drain_waits_until_then_callbacks_have_run() {
         use std::sync::atomic::AtomicBool;
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
-        let Some(_host) = crate::host::host() else { return };
+        let Some(_host) = device("drain_waits_until_then_callbacks_have_run") else { return };
         let desc = [3u32, 0, 0, 0, 128, 0, 128, 0x8_0001, 98, 1, 0, 0x105, 0, 0];
         let whole = crate::resource::placed_bytes(&desc).unwrap() as usize;
         // SAFETY: memory of our own that stays for the test.
@@ -693,6 +1219,7 @@ mod tests {
         crate::resource::want_level(texture, 0);
         let copy = crate::resource::host_copy(texture).unwrap();
         if !crate::pool::fresh(&copy.texture) {
+            eprintln!("texture::ahead: drain_waits_until_then_callbacks_have_run early-returns: the host copy is not fresh");
             return;
         }
         let Some(Taken::New(job)) = claim(texture, 0, u64::MAX) else { panic!("not taken") };
@@ -703,6 +1230,56 @@ mod tests {
         assert!(drain() >= 1);
         assert!(ran.load(std::sync::atomic::Ordering::Acquire), "job.then callback must run before drain() returns");
         assert_eq!(drain(), 0);
+    }
+
+    /// [`finish`]'s failure path: a batch whose copies did not run settles
+    /// every job FAILED (so nothing waits for it and [`there`] does not
+    /// claim the texture), marks the staging buffer neither uploaded nor
+    /// clean, and runs none of the jobs' `then` callbacks — the slots they
+    /// would flip show a texture that was never written. This is the call
+    /// site the pure tests cannot reach: `finish(vec![job], false)` is
+    /// device glue ([`claim`] makes a host copy), and passing `true` to
+    /// [`Then::settle`] there used to keep every test green.
+    ///
+    /// Needs a D3D12 adapter, so it is ignored on a bare runner; run with
+    /// `--ignored` it fails loudly instead of returning early.
+    #[test]
+    #[ignore = "needs a D3D12 adapter (claim makes a host copy); run on the Proton Experimental + vkd3d-proton rig"]
+    fn a_failed_batch_settles_its_jobs_and_drops_their_callbacks() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let _host = crate::host::host().expect("a D3D12 adapter is required: run on the Proton/vkd3d rig");
+        let desc = [3u32, 0, 0, 0, 128, 0, 128, 0x8_0001, 98, 1, 0, 0x105, 0, 0];
+        let whole = crate::resource::placed_bytes(&desc).unwrap() as usize;
+        // SAFETY: memory of our own that stays for the test.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), whole, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        // SAFETY: as above.
+        unsafe { std::ptr::write_bytes(at, 0x3c, whole) };
+        let texture = crate::resource::texture_at(at as u64, &desc).unwrap();
+        crate::resource::want_level(texture, 0);
+        let Some(Taken::New(job)) = claim(texture, 0, u64::MAX) else { panic!("not taken") };
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = ran.clone();
+        job.then(move || flag.store(true, Relaxed));
+        assert!(job.staging.dirty.load(Relaxed), "a new staging buffer is dirty until a copy that ran marks it clean");
+        // The worker's `copy` failed: its batch's copies did not run.
+        finish(vec![job.clone()], false);
+        assert_eq!(job.copy.ahead.load(Relaxed), FAILED, "a batch whose copies did not run settles FAILED");
+        assert!(!there(texture), "`there` must not claim a texture no copy wrote: the next list uploads it");
+        assert!(
+            !ran.load(Relaxed),
+            "a failed batch ran a `then` callback: its slot would show a texture that was never written"
+        );
+        assert!(!job.staging.uploaded.load(Relaxed), "a copy that did not run must not mark the staging uploaded");
+        assert!(job.staging.dirty.load(Relaxed), "the staging stays dirty: the next list uploads it");
+        assert!(
+            !ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(serial, _)| *serial == job.copy.serial),
+            "the settled job has left the way list, so no list waits for it"
+        );
+        // A callback queued after the failed batch is dropped too.
+        let late = Arc::new(AtomicBool::new(false));
+        let flag = late.clone();
+        job.then(move || flag.store(true, Relaxed));
+        assert!(!late.load(Relaxed), "a callback queued after a failed batch ran");
     }
 
     /// A list that keeps the staging buffer after `listed` times out refreshes
@@ -767,7 +1344,7 @@ mod tests {
         assert!(job.staging.dirty.load(Relaxed), "the newer contents must be marked dirty");
         let copy = job.copy.clone();
         let staging = job.staging.clone();
-        finish(vec![job]);
+        finish(vec![job], true);
         assert!(staging.dirty.load(Relaxed), "a completion after the refresh must not clean it");
         submit(&mut waited);
 

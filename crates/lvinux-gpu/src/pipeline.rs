@@ -9,9 +9,9 @@
 //! containers are shared by content hash and translated once, on first
 //! use (decision 0003).
 //!
-//! shortcut: only vertex plus pixel pipelines from streams and compute
-//! pipelines get host pipelines; mesh, tessellation and geometry stages,
-//! and the plain graphics description, keep their containers only. The 32-byte
+//! shortcut: only pipelines created from a stream (vertex plus pixel, or
+//! mesh) and compute pipelines get host pipelines; tessellation and geometry
+//! stages, and the plain graphics description, keep their containers only. The 32-byte
 //! packet after the header stays zero: titles only copy it inline, which
 //! our null command-list limits keep from running.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -608,6 +608,54 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&pipeline(this).host)
 }
 
+/// The denoise census's identity of a title pipeline (`crate::host::census`):
+/// the pipeline cache's own key and whether it is a compute pipeline. Read
+/// without making, binding or translating anything; nothing is hashed here
+/// (the key was computed once when the title described the pipeline).
+#[cfg(windows)]
+pub(crate) struct CensusIdentity<'a> {
+    pub(crate) key: &'a str,
+    pub(crate) compute: bool,
+}
+
+/// [`CensusIdentity`] of `this`; `None` for no pipeline.
+#[cfg(windows)]
+pub(crate) fn census_identity<'a>(this: This) -> Option<CensusIdentity<'a>> {
+    if this.is_null() {
+        return None;
+    }
+    let p = pipeline(this);
+    Some(CensusIdentity {
+        key: p.host.key(),
+        compute: p.host.compute(),
+    })
+}
+
+/// What the denoise census prints for a pipeline: its shaders' stage and
+/// 16-hex hash names (the ones `LVINUX_LEAVE_OUT` matches) and whether a skip
+/// heuristic already leaves it out. Called only for a pipeline not named yet.
+#[cfg(windows)]
+#[derive(Default)]
+pub(crate) struct CensusDetails {
+    pub(crate) shaders: Vec<(String, String)>,
+    pub(crate) left_out: Option<&'static str>,
+    pub(crate) leave_out_named: bool,
+}
+
+/// [`CensusDetails`] of `this`; all empty for no pipeline.
+#[cfg(windows)]
+pub(crate) fn census_details(this: This) -> CensusDetails {
+    if this.is_null() {
+        return CensusDetails::default();
+    }
+    let p = pipeline(this);
+    CensusDetails {
+        shaders: p.shaders.iter().map(|s| (s.stage.to_owned(), s.hash.clone())).collect(),
+        left_out: p.host.left_out_reason(),
+        leave_out_named: make::named_in_leave_out(&p.shaders),
+    }
+}
+
 /// The host pipeline of a title pipeline for a draw under the console's
 /// sample mask: its pixel shader discards the pixels the mask leaves out
 /// (`lvinux_shader::emit::with_pixel_mask`). `None` while it is being made
@@ -664,6 +712,103 @@ pub(crate) fn take_left_out() -> u64 {
 #[cfg(all(windows, feature = "diagnostics"))]
 static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
+/// The title's program name inside a shader container: the run of
+/// `[A-Za-z0-9_:]` that ends at the first `_Wrapped`, when at least four
+/// bytes long. The title labels each program `<group>:<NAME>_<8 hex
+/// digits>_Wrapped` (`CS_Tree_BatchCull`, `crates/lvinux-shader/src/emit/mod.rs:1140`;
+/// `BatchCullMeshlets`, `crates/lvinux-shader/src/emit/lower.rs:8612`), and
+/// this tree already reads names from these same container bytes elsewhere
+/// (`ambient::role`, `crates/lvinux-gpu/src/ambient.rs:98-111`; `mirror::part`;
+/// `make::named`).
+#[cfg(any(windows, test))]
+fn program_name(container: &[u8]) -> Option<&str> {
+    const END: &[u8] = b"_Wrapped";
+    let at = container.windows(END.len()).position(|w| w == END)?;
+    let start = container[..at]
+        .iter()
+        .rposition(|&b| !(b.is_ascii_alphanumeric() || b == b'_' || b == b':'))
+        .map_or(0, |i| i + 1);
+    if at - start < 4 {
+        return None;
+    }
+    std::str::from_utf8(&container[start..at]).ok()
+}
+
+/// `name` without its `group:` prefix (`g:CS_Foo` -> `CS_Foo`) and its
+/// 8-hex-digit variant suffix (`CS_Foo_0123abcd` -> `CS_Foo`).
+#[cfg(any(windows, test))]
+fn bare(name: &str) -> &str {
+    let name = name.rsplit(':').next().unwrap_or(name);
+    match name.rsplit_once('_') {
+        Some((head, tail)) if tail.len() == 8 && tail.bytes().all(|b| b.is_ascii_hexdigit()) => head,
+        _ => name,
+    }
+}
+
+/// Whether a program named `name` is in the title's depth-pyramid /
+/// batch-cull chain (the markers of gimmzy/larp `LARP_CULL_FIRST`, its
+/// `cullfirst.rs`).
+#[cfg(any(windows, test))]
+fn in_cull_chain(name: &str) -> bool {
+    let n = bare(name);
+    let has = |s: &str| n.contains(s);
+    has("DepthPyramid")
+        || has("DownsampleMinDepth")
+        || has("HiZ")
+        || has("Hiz")
+        || has("BatchCull")
+        || has("CullMeshlets")
+        || has("CulledMeshlet")
+        || has("BatchCSCull")
+        || has("BatchNoCull")
+        || has("CullMaskPass")
+        || n == "CS_Visibility"
+}
+
+/// The detection rule, over our pipeline metadata: a compute or pixel shader
+/// whose container carries a program name ([`program_name`]) in the culling
+/// chain ([`in_cull_chain`]). Nothing else is read (not the root signature,
+/// the graphics state, or what the pipeline draws into).
+///
+/// A dropped or late culling dispatch leaves the frame's indirect mesh
+/// dispatches reading another frame's counts (flicker): the title's compute
+/// list that builds the depth pyramid gates the meshlet culling of the same
+/// frame that reads it (`crates/lvinux-gpu/src/list.rs:4196-4198`).
+#[cfg(any(windows, test))]
+fn cull_container(stage: &str, container: &[u8]) -> bool {
+    matches!(stage, "compute" | "pixel") && program_name(container).is_some_and(in_cull_chain)
+}
+
+/// Whether one of `shaders` is in the culling chain ([`cull_container`]).
+#[cfg(any(windows, test))]
+pub(crate) fn cull_chain(shaders: &[Arc<Shader>]) -> bool {
+    shaders.iter().any(|shader| cull_container(shader.stage, &shader.container))
+}
+
+/// `LVINUX_CULL_FIRST=1`: the culling chain is never left out by
+/// `LVINUX_SKIP_PIPELINES`, and its pipelines are waited for however long
+/// they take to be made, outside the frame's budget (`make::ready`).
+///
+/// Ported from the gimmzy fork (`target/fork-review/gimmzy`, its
+/// `crates/larp-gpu/src/cullfirst.rs`, `LARP_CULL_FIRST`; GPL-3.0, ours
+/// GPL-3.0-or-later). Theirs is on by default; ours is off unless exactly
+/// `1`: the markers are substrings of program names read from container
+/// bytes, so a program merely named after one of them (not in the chain)
+/// cannot be excluded from the match.
+#[cfg(windows)]
+pub(crate) fn cull_first() -> bool {
+    let on = crate::asked_for!("LVINUX_CULL_FIRST");
+    static SAID: std::sync::Once = std::sync::Once::new();
+    if on {
+        SAID.call_once(|| {
+            tracing::info!(
+                "culling chain: never left out by a skip list and waited for however long (LVINUX_CULL_FIRST)"
+            );
+        });
+    }
+    on
+}
+
 /// Shader hashes as printed in the pipeline diagnostics.
 #[cfg(all(windows, feature = "diagnostics"))]
 fn parse_skip_hashes(value: &str) -> Vec<String> {
@@ -685,6 +830,20 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
         .collect()
 }
 
+/// Whether one of `shaders` has a hash in `hashes`: the hash, or `None` when
+/// none does or when it is the culling chain and `cull` is set. A cull
+/// pipeline skipped here would leave the frame's indirect draws reading
+/// another frame's counts ([`cull_container`]). Pure, with the switch given,
+/// so a test picks either side without the process environment.
+#[cfg(any(all(windows, feature = "diagnostics"), test))]
+fn skipped<'a>(shaders: &'a [Arc<Shader>], hashes: &[String], cull: bool) -> Option<&'a str> {
+    let found = shaders.iter().find(|shader| hashes.contains(&shader.hash))?;
+    if cull && cull_chain(shaders) {
+        return None;
+    }
+    Some(found.hash.as_str())
+}
+
 #[cfg(all(windows, feature = "diagnostics"))]
 fn skipped_shader(p: &Pipeline) -> Option<&str> {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
@@ -692,13 +851,7 @@ fn skipped_shader(p: &Pipeline) -> Option<&str> {
         let value = std::env::var("LVINUX_SKIP_PIPELINES").unwrap_or_default();
         parse_skip_hashes(&value)
     });
-    if hashes.is_empty() {
-        return None;
-    }
-    p.shaders
-        .iter()
-        .find(|shader| hashes.contains(&shader.hash))
-        .map(|shader| shader.hash.as_str())
+    skipped(&p.shaders, hashes, cull_first())
 }
 
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -1356,6 +1509,68 @@ mod tests {
         assert!(Arc::ptr_eq(&vertex, &shader("vertex", bytes)), "same stage, one entry");
     }
 
+    /// The detection rule, over container bytes only: the title's program name
+    /// before `_Wrapped` with its `group:` prefix and 8-hex-digit variant
+    /// suffix dropped, matched against the culling chain's markers; compute
+    /// and pixel stages only. Names are the fork's (`cullfirst.rs` tests) and
+    /// ours (`BatchCullMeshlets` is the title's, `emit/lower.rs:8612`).
+    #[test]
+    fn cull_programs_are_named_in_their_containers() {
+        for name in [
+            "g:CS_InitDepthPyramid3x3_0123abcd",
+            "CS_DepthPyramid4",
+            "PS_DownsampleMinDepth",
+            "CS_InitBatchCullDispatchArgs",
+            "CS_BatchCullInitArgs",
+            "CS_InitTotalCulledMeshlets",
+            "CS_ClearCulledMeshletOffsets",
+            "CS_AllocBatchCSCullOutput",
+            "x:CS_BatchCullMeshlets_Prev_deadbeef",
+            "CS_Tree_BatchCull",
+            "CS_Visibility",
+            "CS_CullMaskPass",
+        ] {
+            let container = format!("..{name}_Wrapped\0..");
+            assert!(
+                cull_container("compute", container.as_bytes()) || cull_container("pixel", container.as_bytes()),
+                "{name}"
+            );
+        }
+        for name in ["CS_LodBlend", "CS_RaytracingResolve", "PS_Visibility2", "CS_Tonemap_0123abcd"] {
+            let container = format!("..{name}_Wrapped\0..");
+            assert!(!cull_container("compute", container.as_bytes()), "{name}");
+            assert!(!cull_container("pixel", container.as_bytes()), "{name}");
+        }
+        assert!(
+            !cull_container("vertex", b"..CS_DepthPyramid4_Wrapped\0.."),
+            "a vertex stage is never the culling chain here"
+        );
+        assert!(!cull_container("compute", b"no name here"), "no `_Wrapped`: nothing named");
+    }
+
+    /// `LVINUX_SKIP_PIPELINES` never names the culling chain when the switch
+    /// is on: a skipped cull pipeline leaves the frame's indirect draws
+    /// reading another frame's counts. With the switch off, and for a
+    /// pipeline not in the chain, the list skips as before.
+    #[test]
+    fn the_skip_list_never_names_the_culling_chain() {
+        let cull = shader("compute", b"..g:CS_InitDepthPyramid3x3_0123abcd_Wrapped\0..");
+        let listed = [cull.clone()];
+        let hashes = [cull.hash.clone()];
+        assert_eq!(skipped(&listed, &hashes, false), Some(cull.hash.as_str()));
+        assert_eq!(skipped(&listed, &hashes, true), None, "the chain is never skipped");
+        assert_eq!(skipped(&listed, &[], true), None, "not on the list: drawn either way");
+
+        let other = shader("compute", b"..CS_LodBlend_0123abcd_Wrapped\0..");
+        let listed = [other.clone()];
+        let hashes = [other.hash.clone()];
+        assert_eq!(
+            skipped(&listed, &hashes, true),
+            Some(other.hash.as_str()),
+            "a pipeline not in the chain is skipped as before"
+        );
+    }
+
     /// A part of a deserialize description is bounded before a slice is
     /// formed: zero is a missing part, anything past the bound a corrupt one.
     #[test]
@@ -1770,6 +1985,42 @@ mod tests {
                 (1, 28)
             );
         }
+    }
+
+    /// A compute pipeline created through the stream API carries a graphics
+    /// description (a defaulted one, handed out for every stream), and the
+    /// census must still name it compute with its shader hash: the old proxy
+    /// `graphics.is_none()` called it a draw and returned before the hash.
+    #[cfg(windows)]
+    #[test]
+    fn a_stream_compute_pipeline_is_named_by_the_census() {
+        let cs = b"a compute container the census names";
+        let mut stream = [0u8; 24];
+        stream[0..4].copy_from_slice(&6u32.to_le_bytes());
+        stream[8..16].copy_from_slice(&(cs.as_ptr() as usize).to_le_bytes());
+        stream[16..24].copy_from_slice(&cs.len().to_le_bytes());
+        let desc = StreamDesc {
+            size: stream.len(),
+            stream: stream.as_ptr(),
+        };
+        let mut p = std::ptr::null();
+        assert_eq!(
+            create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p),
+            S_OK
+        );
+        assert!(
+            pipeline(p).host.graphics.is_some(),
+            "every stream hands out a graphics description"
+        );
+        let identity = census_identity(p).expect("a pipeline");
+        assert!(identity.compute, "compute by its shader list, not its graphics description");
+        let hash = shader("compute", cs).hash.clone();
+        assert_eq!(
+            census_details(p).shaders,
+            vec![("compute".to_owned(), hash)],
+            "the census names it with its shader hash"
+        );
+        assert_eq!(release(p), 0);
     }
 }
 

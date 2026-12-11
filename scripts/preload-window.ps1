@@ -10,11 +10,12 @@
 #   Complete-PreloadWindow $w 'Preload done after 4.2 min.' $true
 
 # The picture behind the window: -Splash when given (a file, or an http(s) URL fetched once into
-# %LOCALAPPDATA%\lvinux\splash), else the title's own splash screen (SplashScreenImage in MicrosoftGame.config
-# beside the executable). '' when there is none: the window is then plain.
+# LVINUX_HOME\splash, default %LOCALAPPDATA%\lvinux\splash), else the title's own splash screen
+# (SplashScreenImage in MicrosoftGame.config beside the executable). '' when there is none: the window is then plain.
 function Get-SplashImage([string]$Exe, [string]$Splash) {
     if ($Splash -match '^https?://') {
-        $dir = Join-Path $env:LOCALAPPDATA 'lvinux\splash'
+        $splashHome = if ($env:LVINUX_HOME) { $env:LVINUX_HOME } else { Join-Path $env:LOCALAPPDATA 'lvinux' }
+        $dir = Join-Path $splashHome 'splash'
         $name = [IO.Path]::GetFileName(([Uri]$Splash).AbsolutePath)
         if (-not $name) { $name = 'splash.jpg' }
         $file = Join-Path $dir $name

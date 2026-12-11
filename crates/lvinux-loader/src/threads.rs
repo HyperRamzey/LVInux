@@ -111,13 +111,18 @@ extern "C" fn detach_all() {
     // needs the heap and the log writer's lock.
     // Its thread id, set when it runs its own code; 0 until then.
     static WATCHDOG: AtomicU32 = AtomicU32::new(0);
-    drop(std::thread::spawn(|| {
-        // SAFETY: a plain query of the calling thread.
-        let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
-        WATCHDOG.store(id, Ordering::SeqCst);
-        std::thread::sleep(DETACH_DEADLINE);
-        end_process();
-    }));
+    // If the thread cannot be started (no memory for its stack), `WATCHDOG`
+    // stays 0 and the wait below ends the process at the same deadline: a
+    // failed spawn must not become a panic in the exit path.
+    let _ = std::thread::Builder::new()
+        .name("detach-watchdog".into())
+        .spawn(|| {
+            // SAFETY: a plain query of the calling thread.
+            let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+            WATCHDOG.store(id, Ordering::SeqCst);
+            std::thread::sleep(DETACH_DEADLINE);
+            end_process();
+        });
     // Its start (loader notices, Rust's thread set-up) is done only when
     // it runs its own code. The loader notices need the loader lock. This
     // thread can hold it, or a thread that waits for this thread can hold
@@ -244,6 +249,58 @@ pub fn disable_thread_calls(base: usize) -> Option<bool> {
     Some(true)
 }
 
+/// MXCSR's flush-to-zero (results) and denormals-are-zero (inputs) bits.
+#[cfg(target_arch = "x86_64")]
+const FTZ_DAZ: u32 = 0x8000 | 0x0040;
+
+/// Whether title threads get [`FTZ_DAZ`]: on unless `LVINUX_DENORMALS` is
+/// `keep`, trimmed and in any case. Pure, so the reading of the environment
+/// and the switch can be tested apart.
+fn flush_denormals(setting: Option<&str>) -> bool {
+    !setting.is_some_and(|value| value.trim().eq_ignore_ascii_case("keep"))
+}
+
+/// Gives the calling thread the console's float mode: results that would be
+/// denormal are flushed to zero, and denormal inputs are read as zero, as
+/// title code expects on the console and as the Gimmzy fork does (b82cecd,
+/// `larp-hle/src/modules/placement.rs`, which measured the effect). A
+/// Windows thread starts with both bits off, and title audio decays into
+/// denormal floats as reverb tails, filters and voices fade out. The
+/// processor then handles the mixer's arithmetic 10 to 100 times slower, so
+/// the more tails a session has left decaying the more CPU the mixer needs,
+/// until it misses its 5 ms blocks and the sound crackles, after 20 to 30
+/// minutes of play with the CPU time rising all the while.
+///
+/// Called before a thread runs any title instruction: from `on_thread` for
+/// a thread a title image starts, and from `spawn_main` for the Rust-started
+/// main title thread. The decision and its reason are logged once.
+pub(crate) fn title_float_mode() {
+    static FLUSH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let flush = *FLUSH.get_or_init(|| {
+        // A value that is not UTF-8 cannot be `keep`: flush.
+        let flush = flush_denormals(std::env::var("LVINUX_DENORMALS").ok().as_deref());
+        tracing::info!(
+            flush,
+            "title threads: denormal floats flushed to zero as on the console (LVINUX_DENORMALS=keep turns it off)"
+        );
+        flush
+    });
+    if !flush {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut csr = 0u32;
+        // SAFETY: reads and writes this thread's SSE control word and
+        // changes only the two denormal bits.
+        unsafe {
+            std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut csr, options(nostack));
+            csr |= FTZ_DAZ;
+            std::arch::asm!("ldmxcsr [{}]", in(reg) &raw const csr, options(nostack));
+        }
+    }
+}
+
 /// Windows calls every pointer between the CRT's markers `.CRT$XLA` and
 /// `.CRT$XLZ`; `XLAV` sorts ahead of the usual `XLB`, so ours runs before
 /// any other callback linked into the exe.
@@ -257,6 +314,13 @@ unsafe extern "system" fn on_thread(_: *mut c_void, reason: u32, _: *mut c_void)
     }
     if EXITING.load(Ordering::SeqCst) {
         return; // our exit watchdog, or threads ending with the process
+    }
+    // A thread a title image starts runs title code from its first
+    // instruction, so it gets the console's float mode before then. The
+    // main title thread runs on a Rust-started thread instead and gets it
+    // in `spawn_main`; host and helper threads keep their own mode.
+    if reason == DLL_THREAD_ATTACH && started_by_title() {
+        title_float_mode();
     }
     // A snapshot: title code may map and attach another DLL from here.
     let notify: Vec<_> = images()
@@ -340,15 +404,32 @@ fn started_by_rust() -> bool {
     starts_in(unsafe { windows_sys::Win32::System::Threading::GetCurrentThread() }, c"")
 }
 
-/// Whether `thread`'s start routine lies in the module named `module`
-/// (empty: our exe).
-fn starts_in(thread: windows_sys::Win32::Foundation::HANDLE, module: &std::ffi::CStr) -> bool {
+/// Whether the calling thread was started by a title image: its start
+/// routine lies in one we mapped. Threads of the host libraries and of our
+/// runtime start elsewhere and keep their own float mode.
+fn started_by_title() -> bool {
+    // SAFETY: the calling thread's pseudo handle.
+    let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThread() };
+    let Some(start) = start_address(thread) else {
+        return false;
+    };
+    images().iter().any(|m| {
+        image_contains(m.image.base(), m.image.info().size_of_image, start)
+    })
+}
+
+/// Whether `start` lies in the image at `base` whose mapped size is
+/// `size_of_image`. The subtraction happens only after the base check, so a
+/// start address below a high base cannot wrap.
+fn image_contains(base: usize, size_of_image: u32, start: usize) -> bool {
+    start >= base && start - base < size_of_image as usize
+}
+
+/// Where `thread`'s start routine lies, if Windows still knows: the address
+/// the thread was created with.
+fn start_address(thread: windows_sys::Win32::Foundation::HANDLE) -> Option<usize> {
     use windows_sys::Wdk::System::Threading::{
         NtQueryInformationThread, ThreadQuerySetWin32StartAddress,
-    };
-    use windows_sys::Win32::System::LibraryLoader::{
-        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-        GetModuleHandleA, GetModuleHandleExW,
     };
 
     let mut start = 0usize;
@@ -362,6 +443,17 @@ fn starts_in(thread: windows_sys::Win32::Foundation::HANDLE, module: &std::ffi::
             std::ptr::null_mut(),
         )
     };
+    (status == 0).then_some(start)
+}
+
+/// Whether `thread`'s start routine lies in the module named `module`
+/// (empty: our exe).
+fn starts_in(thread: windows_sys::Win32::Foundation::HANDLE, module: &std::ffi::CStr) -> bool {
+    use windows_sys::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        GetModuleHandleA, GetModuleHandleExW,
+    };
+
     let mut found = std::ptr::null_mut();
     let name = if module.is_empty() {
         std::ptr::null()
@@ -369,16 +461,15 @@ fn starts_in(thread: windows_sys::Win32::Foundation::HANDLE, module: &std::ffi::
         module.as_ptr().cast()
     };
     // SAFETY: looks up the module containing an address, taking no reference.
-    status == 0
-        && unsafe {
-            GetModuleHandleExW(
-                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                start as *const u16,
-                &mut found,
-            )
-        } != 0
-        // SAFETY: a module handle by name (or our exe's); no reference taken.
-        && found == unsafe { GetModuleHandleA(name) }
+    start_address(thread).is_some_and(|start| unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            start as *const u16,
+            &mut found,
+        ) != 0
+            // SAFETY: a module handle by name (or our exe's); no reference taken.
+            && found == GetModuleHandleA(name)
+    })
 }
 
 #[cfg(test)]
@@ -448,6 +539,93 @@ mod tests {
         assert!(
             out.status.success() && text.contains("ENDED KEPT"),
             "{text}"
+        );
+    }
+
+    /// The console's float mode is on unless `LVINUX_DENORMALS` says `keep`,
+    /// trimmed and in any case; what is not `keep` flushes.
+    #[test]
+    fn title_threads_flush_denormals_unless_kept() {
+        assert!(super::flush_denormals(None), "unset: flush");
+        assert!(super::flush_denormals(Some("")), "empty: flush");
+        assert!(super::flush_denormals(Some("0")), "not `keep`: flush");
+        assert!(super::flush_denormals(Some("yes")), "not `keep`: flush");
+        assert!(!super::flush_denormals(Some("keep")), "`keep`");
+        assert!(
+            !super::flush_denormals(Some("  KEEP  ")),
+            "trimmed, any case"
+        );
+    }
+
+    /// This thread's MXCSR word.
+    #[cfg(target_arch = "x86_64")]
+    fn mxcsr() -> u32 {
+        let mut csr = 0u32;
+        // SAFETY: reads this thread's SSE control word.
+        unsafe { std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut csr, options(nostack)) };
+        csr
+    }
+
+    /// A thread's start address counts for a title image only inside its
+    /// mapped range; one just below it belongs to somebody else.
+    #[test]
+    fn a_start_address_counts_only_inside_a_title_image() {
+        assert!(super::image_contains(0x1000, 0x100, 0x1000), "first byte");
+        assert!(super::image_contains(0x1000, 0x100, 0x10ff), "last byte");
+        assert!(
+            !super::image_contains(0x1000, 0x100, 0x1100),
+            "one past the end"
+        );
+        assert!(!super::image_contains(0x1000, 0x100, 0xfff), "just below");
+        // The base check comes before the subtraction, so this cannot wrap.
+        assert!(
+            !super::image_contains(usize::MAX - 3, 0x10, 1),
+            "below a high base"
+        );
+    }
+
+    /// A title thread given the console's float mode gains both denormal bits
+    /// and keeps every other bit of its own word: the hook is a
+    /// read-modify-write, not a store of [`super::FTZ_DAZ`] (which would clear
+    /// the exception masks and rounding mode, so an unmasked operation could
+    /// raise `#XM`). The word is planted with round-toward-zero, which a store
+    /// of the denormal bits alone cannot produce; the thread's own word is put
+    /// back afterwards.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn title_threads_flush_denormals_where_they_start() {
+        let before = mxcsr();
+        // Default masks plus round-toward-zero (RC = 11): distinctive in bits
+        // the hook must leave untouched, so `after == FTZ_DAZ` cannot pass.
+        let planted = 0x1F80u32 | 0x6000;
+        // SAFETY: sets this thread's SSE control word; `before` is put back
+        // below, before the assertions, so the harness keeps its own mode.
+        unsafe {
+            let word = planted;
+            std::arch::asm!("ldmxcsr [{}]", in(reg) &raw const word, options(nostack));
+        }
+        super::title_float_mode();
+        let after = mxcsr();
+        // SAFETY: restores this thread's word before the assertion, so a
+        // failing run leaves the harness's float mode as it found it.
+        unsafe {
+            let word = before;
+            std::arch::asm!("ldmxcsr [{}]", in(reg) &raw const word, options(nostack));
+        }
+        assert_eq!(
+            after & !super::FTZ_DAZ,
+            planted & !super::FTZ_DAZ,
+            "mxcsr {after:#x} (planted {planted:#x}): only FTZ|DAZ may change"
+        );
+        assert_eq!(
+            after & super::FTZ_DAZ,
+            super::FTZ_DAZ,
+            "mxcsr {after:#x} (planted {planted:#x}): FTZ and DAZ must be set"
+        );
+        assert_eq!(
+            after,
+            planted | super::FTZ_DAZ,
+            "mxcsr {after:#x} (planted {planted:#x})"
         );
     }
 }

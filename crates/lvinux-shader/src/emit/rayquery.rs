@@ -25,7 +25,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use super::super::shader::{SLOT_TLAS_BASE, SLOT_TLAS_MAX, rq_op};
+use super::super::shader::{SLOT_TLAS_BASE, SLOT_TLAS_MAX, Shader, rq_op};
 use super::{Bin, Fields, Inst, Lower, Operand, Parts, Reg, Site, Stop, Term, V, Val, Why, pred};
 use crate::ir::{EXEC, Program, Value};
 use crate::native::{HwStage, RootType};
@@ -54,6 +54,20 @@ fn why_enabled() -> bool {
 pub(super) enum TMin {
     Zero,
     Value(Value),
+}
+
+/// `max(tmin, +0.0)` for `RayQuery::TraceRayInline`, in the form the larp fork
+/// emits (`emit_ray_valid`, its
+/// `crates/larp-shader/src/emit/rayquery.rs:568-592`):
+/// `select(tmin > +0.0, tmin, +0.0)`. DXR 1.1 does not define a negative TMin,
+/// so the lift clamps one; the `ogt` compare against `+0.0` with a `select`
+/// also makes `-0.0`, negative subnormals and NaN produce canonical `+0.0`
+/// (some drivers implement DXIL `FMax(0.0, -0.0)` with `maxss` and return
+/// `-0.0`). Mirrored here, not replaced by `max`.
+fn clamp_tmin(s: &mut Shader, block: usize, tmin: V) -> V {
+    let zero = s.m.f32(0.0f32.to_bits());
+    let positive = s.m.cmp(block, pred::OGT, tmin, zero);
+    s.m.select(block, positive, tmin, zero)
 }
 
 /// Instance inclusion mask operand (low 8 bits).
@@ -234,6 +248,12 @@ pub(super) struct MergedQuery {
 pub(super) enum AttrKind {
     InstanceId,
     InstanceContribution,
+    /// Never constructed: instance dword 28 is refused by
+    /// [`instance_index_substitution`] because DXR's `InstanceIndex()` is the
+    /// TLAS position, not a value stored in the descriptor. Kept, with the
+    /// getter in `emit_rq_attr_words`, so the path is complete if the host
+    /// ever guarantees the TLAS order.
+    #[allow(dead_code)]
     InstanceIndex,
     GeometryIndexShl8,
     PrimitiveIndex,
@@ -531,6 +551,49 @@ impl<'a> IrIndex<'a> {
         v
     }
 
+    /// [`strip_mov`](Self::strip_mov), refusing to walk through a copy whose
+    /// write is lane-guarded: `st.guards[block][inst]` is `Some(_)` exactly
+    /// when reaching the instruction is not enough and the lane must also
+    /// satisfy the EXEC-derived condition (`structure.rs`, `Structured::guards`).
+    /// A `v_mov_b32 v4, v_t` under such a guard is the title's opacity test
+    /// spelled as a predicated copy: the register carries `v_t` only in the
+    /// lanes the test admitted, so anything downstream of it is conditional
+    /// even though the unguarded walk resolves it to `v_t`. `None` on the
+    /// first guarded hop.
+    fn strip_mov_unguarded(
+        &self,
+        st: &crate::structure::Structured,
+        mut v: Value,
+    ) -> Option<Value> {
+        for _ in 0..16 {
+            let Some(&site) = self.def_inst.get(&v) else {
+                break;
+            };
+            let inst = self.inst(site);
+            let next = match (inst.name(), &inst.fields) {
+                ("v_mov_b32", Fields::Valu(val)) if val.src.len() == 1 => {
+                    read_op(inst, &val.src[0])
+                }
+                ("s_mov_b32", Fields::Sop { src, .. }) if src.len() == 1 => {
+                    read_op(inst, &src[0])
+                }
+                _ => None,
+            };
+            let Some(n) = next else {
+                break;
+            };
+            if n == v {
+                break;
+            }
+            // The copy ran only in the lanes the title's own test admitted.
+            if st.guards[site.0][site.1].is_some() {
+                return None;
+            }
+            v = n;
+        }
+        Some(v)
+    }
+
     /// Resolves a value to a constant `u32` if defined by a move or bit-reverse
     /// of an inline constant or literal.
     fn const_val(&self, v: Value) -> Option<u32> {
@@ -674,6 +737,18 @@ fn read_op_word(inst: &Inst, op: &Operand, word: u8) -> Option<Value> {
 
 fn read_op(inst: &Inst, op: &Operand) -> Option<Value> {
     read_op_word(inst, op, 0)
+}
+
+/// Whether `inst` may transfer control to a callee. `ir::build` rejects
+/// `s_call_b64` and `s_rfe_b64`, and `s_setpc_b64` ends its block, but
+/// `s_swappc_b64` (Sop1, opcode 0x21, `gfx10/opcodes.rs:143`) is modelled
+/// as an ordinary scalar write (`gfx10/fields.rs:208-225`: Sop1 yields
+/// `Fields::Sop`) with `Flow::Next` (the default arm of `flow()`,
+/// `gfx10/mod.rs:143-162`), so a callee's lane-mask writes reach the
+/// analysis invisibly. Anything that lifts a loop must refuse when one of
+/// these appears in it.
+fn is_call_op(inst: &Inst) -> bool {
+    matches!(inst.name(), "s_swappc_b64" | "s_call_b64" | "s_rfe_b64")
 }
 
 /// Returns the first written SSA value of `inst` (ignoring SCC/EXEC side-writes if a data reg is written).
@@ -1287,7 +1362,8 @@ fn analyze_bvh64_structure(
     // 7. Find triangle-hit block (`v_rcp_f32` of `bvh_res[1]`): extract `tmin`,
     //    `accept_first_hit`, committed hit PHIs, and optional non-opaque `Callback`.
     let tri_info = find_triangle_hit_info(
-        parts,
+        parts.p,
+        parts.st,
         ir,
         header,
         &loop_blocks,
@@ -1588,7 +1664,8 @@ fn analyze_bvh32_structure(
     // 7. Find triangle-hit block & optional non-opaque callback inside `inner_blocks`
     //    (tracing PHIs all the way back to `outer_header`!).
     let tri_info = find_triangle_hit_info(
-        parts,
+        parts.p,
+        parts.st,
         ir,
         outer_header,
         &outer_blocks,
@@ -2133,6 +2210,10 @@ fn find_bvh32_active_mask_and_preloop(
 struct LeafFetchInfo {
     /// `inst_dwords[0]` plus any forward PHIs/copies inside `loop_blocks` (not crossing `header`).
     dw0_vals: HashSet<Value>,
+    /// `inst_dwords[1]`, the instance descriptor's flags dword (its byte 3
+    /// carries `FORCE_OPAQUE`/`FORCE_NON_OPAQUE`), plus forward PHIs/copies
+    /// inside `loop_blocks` (not crossing `header`).
+    inst_dw1_vals: HashSet<Value>,
     /// `cur_inst` VGPR/SGPR plus forward PHIs/copies inside `loop_blocks`.
     cur_inst_vals: HashSet<Value>,
     /// `cur_tri` VGPR written when `kind != 6` plus forward PHIs/copies inside `loop_blocks`.
@@ -2201,6 +2282,7 @@ fn find_leaf_fetch_info_bvh32(
     // 1. Collect outer instance `s_load_dwordx4` dword 0 values in `outer_blocks \ inner_blocks`
     //    (skipping the transform-matrix loads at offsets 0x40/0x50/0x60!).
     let mut dw0_vals = HashSet::new();
+    let mut inst_dw1_vals = HashSet::new();
     for &b in outer_blocks {
         if inner_blocks.contains(&b) {
             continue;
@@ -2213,6 +2295,9 @@ fn find_leaf_fetch_info_bvh32(
                 && let Some(d0) = inst.write(Reg::S(*code))
             {
                 dw0_vals.extend(expand_forward_in_loop(ir, d0, outer_header, outer_blocks));
+                if let Some(d1) = inst.write(Reg::S(*code + 1)) {
+                    inst_dw1_vals.extend(expand_forward_in_loop(ir, d1, outer_header, outer_blocks));
+                }
             }
         }
     }
@@ -2269,6 +2354,7 @@ fn find_leaf_fetch_info_bvh32(
 
     Ok(LeafFetchInfo {
         dw0_vals,
+        inst_dw1_vals,
         cur_inst_vals,
         cur_tri_vals,
         tri_dw12_vals,
@@ -2355,12 +2441,14 @@ fn find_leaf_fetch_info(
     let cur_inst_val = cur_inst_val.ok_or("cannot find cur_inst cndmask in leaf fetch block")?;
     let cur_tri_val = cur_tri_val.ok_or("cannot find cur_tri cndmask in leaf fetch block")?;
     let dw0_vals = expand_forward_in_loop(ir, inst_dwords[0], header, loop_blocks);
+    let inst_dw1_vals = expand_forward_in_loop(ir, inst_dwords[1], header, loop_blocks);
     let cur_inst_vals = expand_forward_in_loop(ir, cur_inst_val, header, loop_blocks);
     let cur_tri_vals = expand_forward_in_loop(ir, cur_tri_val, header, loop_blocks);
 
     Ok(LeafFetchInfo {
         tri_dw12_vals: dw0_vals.clone(),
         dw0_vals,
+        inst_dw1_vals,
         cur_inst_vals,
         cur_tri_vals,
     })
@@ -2500,7 +2588,7 @@ fn find_instance_block_info(
     }
     let mask = mask.ok_or("cannot determine instance mask in kind==6 block")?;
     let (cull_flags, opacity_flags, dyn_ray_flags, flags_bfi_val) =
-        extract_cull_opacity_from_bfi60(ir, loop_blocks)?;
+        extract_cull_opacity_from_bfi60(ir, loop_blocks, &leaf.inst_dw1_vals)?;
 
     Ok(InstanceBlockInfo {
         mask,
@@ -2691,7 +2779,7 @@ fn find_instance_block_info_bvh32(
     }
     let mask = mask.ok_or("cannot determine scalar instance mask in bvh32 outer loop")?;
     let (cull_flags, opacity_flags, dyn_ray_flags, flags_bfi_val) =
-        extract_cull_opacity_from_bfi60(ir, outer_blocks)?;
+        extract_cull_opacity_from_bfi60(ir, outer_blocks, &leaf.inst_dw1_vals)?;
 
     Ok(InstanceBlockInfo {
         mask,
@@ -2702,11 +2790,134 @@ fn find_instance_block_info_bvh32(
     })
 }
 
+/// The dynamic `RayFlags` word behind an opacity operand of the form
+/// `v_cndmask_b32(inst_op, v_and_b32(12, v_lshlrev_b32(2, dyn_flags)), _)`,
+/// with `dyn_flags` defined outside the loop (e.g. `CS_RTShadowTrace32HQ`).
+fn dynamic_ray_flags_word(
+    ir: &IrIndex<'_>,
+    packed_inst: &Inst,
+    opacity_op: &Operand,
+    loop_blocks: &HashSet<usize>,
+) -> Option<Value> {
+    let ov = read_op(packed_inst, opacity_op)?;
+    let &cm_site = ir.def_inst.get(&ov)?;
+    let cm_inst = ir.inst(cm_site);
+    if cm_inst.name() != "v_cndmask_b32" {
+        return None;
+    }
+    let Fields::Valu(cm_v) = &cm_inst.fields else {
+        return None;
+    };
+    if cm_v.src.len() < 2 {
+        return None;
+    }
+    for op in [&cm_v.src[0], &cm_v.src[1]] {
+        if let Some(av) = read_op(cm_inst, op)
+            && let Some(&asite) = ir.def_inst.get(&av)
+            && ir.inst(asite).name() == "v_and_b32"
+            && let Fields::Valu(av2) = &ir.inst(asite).fields
+            && av2.src.len() >= 2
+        {
+            let inner = if const_u32(&av2.src[0]) == Some(12) {
+                read_op(ir.inst(asite), &av2.src[1])
+            } else if const_u32(&av2.src[1]) == Some(12) {
+                read_op(ir.inst(asite), &av2.src[0])
+            } else {
+                None
+            };
+            if let Some(shv) = inner
+                && let Some(&ssite) = ir.def_inst.get(&shv)
+                && ir.inst(ssite).name() == "v_lshlrev_b32"
+                && let Fields::Valu(sv2) = &ir.inst(ssite).fields
+                && sv2.src.len() >= 2
+                && const_u32(&sv2.src[0]) == Some(2)
+                && let Some(df) = read_op(ir.inst(ssite), &sv2.src[1])
+                && !ir.def_block.get(&df).is_some_and(|b| loop_blocks.contains(b))
+            {
+                return Some(df);
+            }
+        }
+    }
+    None
+}
+
+/// Whether the opacity operand is the per-instance/geometry flag bits
+/// (`v_and_b32`/`s_and_b32 ..., 12, byte3(inst_dw1)`), the `12` mask over a
+/// `byte3` extraction (`v_lshrrev_b32 ... 24`, `s_lshr_b32`, `v_bfe ... 24, 8`)
+/// of the instance descriptor's second dword. Those bits describe how the
+/// instance was placed (its opacity), and the host's BLAS geometry flags carry
+/// them from the same instance data; they are not `RayFlags`, so
+/// `RAY_FLAG_NONE` drops nothing. The shifted value must be one of the loaded
+/// instance-word values (`inst_dw1_vals`): the same `(x >> 24) & 12` shape over
+/// any other expression is not the instance's flags and must be refused, not
+/// classified as them.
+fn is_instance_geometry_opacity(
+    ir: &IrIndex<'_>,
+    packed_inst: &Inst,
+    opacity_op: &Operand,
+    inst_dw1_vals: &HashSet<Value>,
+) -> bool {
+    let Some(ov) = read_op(packed_inst, opacity_op) else {
+        return false;
+    };
+    let Some(&and_site) = ir.def_inst.get(&ir.strip_mov(ov)) else {
+        return false;
+    };
+    let and_inst = ir.inst(and_site);
+    let srcs = match (&and_inst.fields, and_inst.name()) {
+        (Fields::Valu(v), "v_and_b32") => &v.src,
+        (Fields::Sop { src, .. }, "s_and_b32") => src,
+        _ => return false,
+    };
+    if srcs.len() < 2 {
+        return false;
+    }
+    let byte3 = if const_u32(&srcs[0]) == Some(12) {
+        read_op(and_inst, &srcs[1])
+    } else if const_u32(&srcs[1]) == Some(12) {
+        read_op(and_inst, &srcs[0])
+    } else {
+        None
+    };
+    let Some(byte3) = byte3 else {
+        return false;
+    };
+    let Some(&bs) = ir.def_inst.get(&ir.strip_mov(byte3)) else {
+        return false;
+    };
+    let bi = ir.inst(bs);
+    let bsrc = match &bi.fields {
+        Fields::Valu(v) => &v.src,
+        Fields::Sop { src, .. } => src,
+        _ => return false,
+    };
+    let value = match bi.name() {
+        // VOP2 `v_lshrrev_b32 vdst, 24, vsrc`: the value is `vsrc`.
+        "v_lshrrev_b32" if bsrc.len() >= 2 && const_u32(&bsrc[0]) == Some(24) => {
+            read_op(bi, &bsrc[1])
+        }
+        // SOP2 `s_lshr_b32 sdst, ssrc, 24`: the value is `ssrc`.
+        "s_lshr_b32" if bsrc.len() >= 2 && const_u32(&bsrc[1]) == Some(24) => {
+            read_op(bi, &bsrc[0])
+        }
+        "v_bfe_u32" | "v_bfe_i32"
+            if bsrc.len() >= 3
+                && const_u32(&bsrc[1]) == Some(24)
+                && const_u32(&bsrc[2]) == Some(8) =>
+        {
+            read_op(bi, &bsrc[0])
+        }
+        _ => None,
+    };
+    value.is_some_and(|v| inst_dw1_vals.contains(&ir.strip_mov(v)))
+}
+
 /// Shared Step 6b: extracts cull & opacity flags (plus optional dynamic `RayFlags`)
 /// from `v_bfi_b32 ..., 60, ...`.
 fn extract_cull_opacity_from_bfi60(
     ir: &IrIndex<'_>,
     loop_blocks: &HashSet<usize>,
+    inst_dw1_vals: &HashSet<Value>,
 ) -> Result<(u32, u32, Option<Value>, Value), String> {
     let mut bfi_site = None;
     for &b in loop_blocks {
@@ -2780,45 +2991,23 @@ fn extract_cull_opacity_from_bfi60(
             8 => ray_flag::FORCE_NON_OPAQUE,
             other => return Err(format!("unknown constant opacity bits {other}")),
         }
-    } else {
-        // Check if `opacity_op` comes from `v_cndmask_b32(inst_op, v_and_b32(12, v_lshlrev_b32(2, dyn_flags)), _)`
-        // (dynamic `RayFlags` passed to `TraceRayInline`, e.g. `CS_RTShadowTrace32HQ`!).
-        if let Some(ov) = read_op(packed_inst, &opacity_op)
-            && let Some(&cm_site) = ir.def_inst.get(&ov)
-            && ir.inst(cm_site).name() == "v_cndmask_b32"
-            && let Fields::Valu(cm_v) = &ir.inst(cm_site).fields
-            && cm_v.src.len() >= 2
-        {
-            for op in [&cm_v.src[0], &cm_v.src[1]] {
-                if let Some(av) = read_op(ir.inst(cm_site), op)
-                    && let Some(&asite) = ir.def_inst.get(&av)
-                    && ir.inst(asite).name() == "v_and_b32"
-                    && let Fields::Valu(av2) = &ir.inst(asite).fields
-                    && av2.src.len() >= 2
-                {
-                    let inner = if const_u32(&av2.src[0]) == Some(12) {
-                        read_op(ir.inst(asite), &av2.src[1])
-                    } else if const_u32(&av2.src[1]) == Some(12) {
-                        read_op(ir.inst(asite), &av2.src[0])
-                    } else {
-                        None
-                    };
-                    if let Some(shv) = inner
-                        && let Some(&ssite) = ir.def_inst.get(&shv)
-                        && ir.inst(ssite).name() == "v_lshlrev_b32"
-                        && let Fields::Valu(sv2) = &ir.inst(ssite).fields
-                        && sv2.src.len() >= 2
-                        && const_u32(&sv2.src[0]) == Some(2)
-                        && let Some(df) = read_op(ir.inst(ssite), &sv2.src[1])
-                        && !ir.def_block.get(&df).is_some_and(|b| loop_blocks.contains(b))
-                    {
-                        dyn_ray_flags = Some(df);
-                    }
-                }
-            }
-        }
-        // Register from `v_and_b32`/`s_and_b32 ..., 12, byte3(inst_dw1)` -> respect instance/geom flags!
+    } else if let Some(df) = dynamic_ray_flags_word(ir, packed_inst, &opacity_op, loop_blocks) {
+        // Dynamic `RayFlags` passed to `TraceRayInline` (e.g. `CS_RTShadowTrace32HQ`).
+        dyn_ray_flags = Some(df);
         ray_flag::NONE
+    } else if is_instance_geometry_opacity(ir, packed_inst, &opacity_op, inst_dw1_vals) {
+        // Per-instance/geometry opacity (`v_and_b32`/`s_and_b32 ..., 12,
+        // byte3(inst_dw1)`), carried by the BLAS geometry flags the host
+        // builds from the same instance data, not by `RayFlags`.
+        ray_flag::NONE
+    } else {
+        // A dynamic opacity operand in any other shape would lose the
+        // force-opaque bits the console test saw: refuse the loop rather than
+        // lift it with `RAY_FLAG_NONE`.
+        return Err(format!(
+            "unrecognised dynamic opacity operand at B{}:{}: neither the dynamic RayFlags form nor per-instance/geometry flags",
+            packed_site.0, packed_site.1
+        ));
     };
 
     // `cull_val` comes from `v_mul_i32_i24 dst, K, inst_cull` (or dynamic cull when `dyn_ray_flags` is set).
@@ -2908,9 +3097,273 @@ struct TriHitInfo {
     hit_and_cb_blocks: HashSet<usize>,
 }
 
+/// Whether `inst` is the console's non-opaque test in either spelling the same
+/// source emits for HLSL `if (!opaque)`: `v_cmpx_ne_u32 exec, 1, v`
+/// (`opaque != 1`, the form the templates observed so far use) or
+/// `v_cmpx_eq_u32 exec, 0, v` (`opaque == 0`). The constant may sit in either
+/// source. Whether the blocks after it really are a callback the emitter can
+/// lift is decided by `extract_callback_region`, which refuses otherwise; the
+/// point of recognising the spelling here is that the loop is not read as
+/// opaque-only.
+fn nonopaque_compare(inst: &Inst) -> bool {
+    let Fields::Valu(v) = &inst.fields else {
+        return false;
+    };
+    match inst.name() {
+        "v_cmpx_ne_u32" => v.src.iter().any(|o| const_u32(o) == Some(1)),
+        "v_cmpx_eq_u32" => v.src.iter().any(|o| const_u32(o) == Some(0)),
+        _ => false,
+    }
+}
+
+/// The spellings of the same test this lifting does not take (`opaque == 1`,
+/// `opaque != 0`, or any spelling outside the two `v_cmpx` forms
+/// `nonopaque_compare` models), named for the refusal: a compare of this shape
+/// in the triangle path must not let the loop be lifted as opaque. The VCC
+/// forms (`v_cmp_eq_u32`/`v_cmp_ne_u32`) and the decoder's scalar names
+/// (`s_cmp_lg_u32`, and the immediate forms `s_cmpk_eq_u32`/`s_cmpk_lg_u32`,
+/// whose literal sits in `imm`) are the spellings the same source can emit.
+fn opacity_shaped_compare(inst: &Inst) -> Option<&'static str> {
+    let against_zero_or_one = match &inst.fields {
+        Fields::Valu(v) => v.src.iter().any(|o| matches!(const_u32(o), Some(0) | Some(1))),
+        Fields::Sop { src, imm, .. } => {
+            src.iter().any(|o| matches!(const_u32(o), Some(0) | Some(1)))
+                || imm.is_some_and(|i| i <= 1)
+        }
+        _ => return None,
+    };
+    if !against_zero_or_one {
+        return None;
+    }
+    match inst.name() {
+        "v_cmp_eq_u32" | "v_cmp_ne_u32" | "v_cmpx_eq_u32" | "v_cmpx_ne_u32"
+        | "s_cmp_eq_u32" | "s_cmp_lg_u32" | "s_cmpk_eq_u32" | "s_cmpk_lg_u32" => {
+            Some(inst.name())
+        }
+        _ => None,
+    }
+}
+
+/// Whether the compare `inst` in `block` is the `CS_ComputeClosestDepth` cull
+/// pre-filter `v_cmp*_{eq,ne}_u32 ..., 1, r` where
+/// `r = v_and_or_b32(..., tri_dw12, 1, ...)`, in exactly the placement the
+/// cull detector below reads as `CULL_NON_OPAQUE` / `CULL_OPAQUE`: the
+/// compare and the `v_and_or_b32` in the same block, that block being
+/// `tri_block` or one of its in-loop predecessors (the detector's
+/// `check_blks`), and the compare reading the `and_or` result directly (the
+/// detector walks `inst_uses`, which sees no use behind a `v_mov_b32`).
+///
+/// The opacity pre-scan may skip a compare only when this returns true. A
+/// wider skip (the shape alone, wherever it sits) let a cull-shaped compare
+/// scheduled away from its `v_and_or_b32` be skipped here and missed there;
+/// with an unconditional commit the loop then lifted with `FORCE_OPAQUE`,
+/// silently dropping the pre-filter. A cull-shaped compare outside this
+/// placement falls through to the refusal below instead (correct, only the
+/// software walk).
+#[allow(clippy::too_many_arguments)]
+fn is_tri_cull_compare(
+    p: &Program,
+    ir: &IrIndex<'_>,
+    leaf: &LeafFetchInfo,
+    tri_block: usize,
+    loop_blocks: &HashSet<usize>,
+    block: usize,
+    inst: &Inst,
+) -> bool {
+    if !matches!(
+        inst.name(),
+        "v_cmp_eq_u32" | "v_cmpx_eq_u32" | "v_cmp_ne_u32" | "v_cmpx_ne_u32"
+    ) {
+        return false;
+    }
+    // Only the blocks the cull detector scans: `tri_block` and its in-loop
+    // predecessors.
+    if block != tri_block
+        && !p.blocks[tri_block]
+            .preds
+            .iter()
+            .any(|&pr| pr == block && loop_blocks.contains(&pr))
+    {
+        return false;
+    }
+    // The name gate above admits only VOPC spellings, which the decoder always
+    // fields as `Fields::Valu` (`gfx10/fields.rs`: VOP1/VOP2/VOPC/VOP3 all map
+    // to `Fields::Valu`), so there is no scalar form to model here.
+    let Fields::Valu(v) = &inst.fields else {
+        return false;
+    };
+    let srcs = &v.src;
+    if srcs.len() < 2 {
+        return false;
+    }
+    for (one, other) in [(0, 1), (1, 0)] {
+        if const_u32(&srcs[one]) != Some(1) {
+            continue;
+        }
+        let Some(v) = read_op(inst, &srcs[other]) else {
+            continue;
+        };
+        // Resolving through `strip_mov` here would accept a compare the
+        // detector cannot read: its `inst_uses` walk sees the copy, not the
+        // compare, behind a `v_mov_b32`.
+        let Some(&site) = ir.def_inst.get(&v) else {
+            continue;
+        };
+        // The detector reads the use only in the same block as the
+        // `v_and_or_b32` (`if u.0 != cb { continue; }`).
+        if site.0 != block {
+            continue;
+        }
+        let and_inst = ir.inst(site);
+        let Fields::Valu(av) = &and_inst.fields else {
+            continue;
+        };
+        if and_inst.name() == "v_and_or_b32"
+            && av.src.len() >= 3
+            && const_u32(&av.src[1]) == Some(1)
+            && read_op(and_inst, &av.src[0]).is_some_and(|x| leaf.tri_dw12_vals.contains(&x))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether every in-loop value the TMax header PHI takes is a copy of `v_t` (a
+/// hit commits its distance unconditionally) or the header PHI itself arriving
+/// from the triangle test's own miss edge (the loop keeps TMax), with no select
+/// in between.
+///
+/// `7c` reads the *absence* of a recognised non-opaque compare as "opaque-only",
+/// and `7d` then lifts with `FORCE_OPAQUE`. That reading is only safe when the
+/// triangle path really does commit every hit: a `v_cndmask_b32` choosing
+/// between `v_t` and the old TMax is exactly where a differently-emitted
+/// opacity test could hide, and a branch whose merge PHI makes the same choice
+/// is no better. The latch normally merges the accepted hit (a copy of `v_t`)
+/// with the triangle test's miss edge (the header PHI, out of `tri_block`).
+/// Following an in-loop PHI is therefore only sound when its argument that is
+/// the header PHI arrives from `tri_block` itself: downstream of the accepted
+/// hit such a PHI is a conditional commit. A missing TMax PHI leaves nothing
+/// to prove. Either `false` falls back to the software walk (correct, only
+/// slower) rather than committing filtered hits.
+///
+/// Copies are resolved with [`IrIndex::strip_mov_unguarded`], not plain
+/// `strip_mov`: a `v_mov_b32 v4, v_t` whose defining instruction
+/// `Structured.guards` marks as lane-guarded only ran in the lanes the
+/// title's EXEC narrowing admitted (its opacity test in a spelling the
+/// compare name lists above do not model, e.g. `v_cmpx_lt_u32 exec, 1,
+/// v_flags`), so it is exactly as conditional as the `v_cndmask_b32` form.
+///
+/// A lane-mask write to EXEC anywhere in the loop is refused outright. The
+/// guard walk only sees narrowing recorded *inside* a block (`guards[b][i]`
+/// is `!implies(cond[b], exec)`): a `v_cmpx_lt_u32 exec, 1, v_flags` folds
+/// the narrowed mask into the reachability of every edge out of its block,
+/// so a commit copy downstream carries no guard and resolves to `v_t`. Such
+/// a write can sit in `tri_block` itself or in any in-loop block that runs
+/// before the copy — most obviously the loop header, ahead of its exit test —
+/// so the scan covers every block of the loop. The lanes the compare masked
+/// keep the old TMax because the copy does not execute for them (a
+/// wave-wide branch still falls through into the accept block when any
+/// active lane hits). That is the title's opacity test again, in a spelling
+/// the pre-scan does not model, and this gate runs only after no modelled
+/// test and no cull flag was recognised: any EXEC write left in the loop is
+/// unproven, so refuse. A geometric test spelled with `v_cmpx` refuses too,
+/// falling back to the software walk (correct, only slower); proving the
+/// exit predicate geometric is deliberately not attempted here. Refusing a
+/// restore to all-ones is the same safe trade.
+fn tmax_commit_is_unconditional(
+    st: &crate::structure::Structured,
+    ir: &IrIndex<'_>,
+    header: usize,
+    tri_block: usize,
+    loop_blocks: &HashSet<usize>,
+    tmax_phi: Option<Value>,
+    v_t: Value,
+) -> bool {
+    // `guards` cannot see this narrowing (see the doc above), and the write
+    // can sit anywhere in the loop that runs before the commit copy — not
+    // only in `tri_block` — so scan every block. Over-refusing a block that
+    // cannot reach the copy is the safe direction: the software walk stays.
+    if loop_blocks.iter().any(|&b| {
+        ir.p.blocks[b].insts.iter().any(|inst| {
+            inst.write(Reg::S(EXEC)).is_some()
+                || (ir.p.wave64 && inst.write(Reg::S(EXEC + 1)).is_some())
+        })
+    }) {
+        return false;
+    }
+    let Some(phi_value) = tmax_phi else {
+        return false;
+    };
+    if ir.def_phi.get(&phi_value).is_none_or(|&(b, _)| b != header) {
+        return false;
+    }
+    let mut work = vec![phi_value];
+    let mut seen = HashSet::new();
+    while let Some(cur) = work.pop() {
+        // A merge near the latch feeds the header PHI back around the loop, so
+        // reaching a value twice is the normal case, not a failure.
+        if !seen.insert(cur) {
+            continue;
+        }
+        if seen.len() > 64 {
+            return false;
+        }
+        let Some(&(b, pi)) = ir.def_phi.get(&cur) else {
+            return false;
+        };
+        let block = &ir.p.blocks[b];
+        let phi = &block.phis[pi];
+        if !loop_blocks.contains(&b) || phi.args.len() != block.preds.len() {
+            return false;
+        }
+        for (&pred, &arg) in block.preds.iter().zip(&phi.args) {
+            if !loop_blocks.contains(&pred) {
+                continue;
+            }
+            let Some(a) = ir.strip_mov_unguarded(st, arg) else {
+                // A copy the lane condition gated: the commit only happened in
+                // the lanes the title's own test admitted.
+                return false;
+            };
+            if a == cur {
+                // An inner PHI taking itself carries no value (a no-op edge).
+                // The header PHI taking itself is the old TMax kept around the
+                // loop, which is only the triangle test's miss edge when it
+                // arrives from `tri_block` itself; from any other predecessor
+                // it is a branch+phi commit selecting between `v_t` and the
+                // old value.
+                if cur == phi_value && pred != tri_block {
+                    return false;
+                }
+                continue;
+            }
+            if a == v_t {
+                continue;
+            }
+            if a == phi_value {
+                // The miss path keeping TMax: only from the triangle test's
+                // own block. Downstream of the accepted hit it is a select.
+                if pred == tri_block {
+                    continue;
+                }
+                return false;
+            }
+            // The hit/miss merge near the latch: follow it and check its own
+            // arguments in turn.
+            match ir.def_phi.get(&a) {
+                Some(&(pb, _)) if loop_blocks.contains(&pb) => work.push(a),
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn find_triangle_hit_info(
-    parts: &Parts<'_>,
+    p: &Program,
+    st: &crate::structure::Structured,
     ir: &IrIndex<'_>,
     header: usize,
     loop_blocks: &HashSet<usize>,
@@ -2920,8 +3373,22 @@ fn find_triangle_hit_info(
     leaf: &LeafFetchInfo,
     inst_info: &InstanceBlockInfo,
 ) -> Result<TriHitInfo, String> {
-    let p = parts.p;
-    let st = parts.st;
+    // A call inside the loop hides its callee's lane-mask writes: the IR
+    // models `s_swappc_b64` as an ordinary scalar write with `Flow::Next`
+    // (see `is_call_op`), so neither the EXEC scan in
+    // `tmax_commit_is_unconditional` nor `Structured.guards` can see a
+    // narrow the callee performs. Nothing here can prove a commit
+    // unconditional across a call, so refuse the lift outright (the software
+    // walk is correct, only slower).
+    if loop_blocks
+        .iter()
+        .any(|&b| p.blocks[b].insts.iter().any(is_call_op))
+    {
+        return Err(
+            "a call op inside the traversal loop hides lane-mask writes; refusing to lift"
+                .to_owned(),
+        );
+    }
 
     // 7a. Find `v_rcp_f32 v_inv_d, denom` inside `loop_blocks` (expanding `bvh_res[0..4]`
     //     forward through non-header merge PHIs, since the box branch may clobber the same VGPRs!).
@@ -3055,7 +3522,13 @@ fn find_triangle_hit_info(
             let is_accept = |b: usize| {
                 loop_blocks.contains(&b)
                     && p.blocks[b].insts.iter().any(|inst| {
-                        inst.name() == "v_cmpx_ne_u32"
+                        matches!(inst.name(), "v_cmpx_ne_u32" | "v_cmpx_eq_u32")
+                            // The VCC spelling of the same test is not a form
+                            // the lifting accepts, but the block holding it is
+                            // still the accepted-hit successor and the pre-scan
+                            // must see the compare there to refuse by name.
+                            || (matches!(inst.name(), "v_cmp_eq_u32" | "v_cmp_ne_u32")
+                                && opacity_shaped_compare(inst).is_some())
                             || (inst.name() == "v_cmp_lt_f32"
                                 && matches!(&inst.fields, Fields::Valu(v) if v.src.len() >= 2 && read_op(inst, &v.src[1]) == Some(inv_d)))
                             || (matches!(inst.name(), "v_mul_f32" | "v_mul_legacy_f32")
@@ -3077,12 +3550,64 @@ fn find_triangle_hit_info(
         _ => None,
     };
 
-    // Look for `v_cmpx_ne_u32 exec..., 1, v_opaque` in `tri_accept_block` (or `tri_block`).
-    let search_blk = tri_accept_block.unwrap_or(tri_block);
-    let nonop_idx = p.blocks[search_blk].insts.iter().position(|inst| {
-        inst.name() == "v_cmpx_ne_u32"
-            && matches!(&inst.fields, Fields::Valu(v) if v.src.len() >= 2 && const_u32(&v.src[0]) == Some(1))
-    });
+    // Look for the non-opaque test in `tri_block` (the compare that gates its
+    // accept branch) or in the accepted-hit successor `tri_accept_block`,
+    // accepting both spellings the same source emits (`v_cmpx_ne_u32 ..., 1, v`
+    // and `v_cmpx_eq_u32 ..., 0, v`, the literal in either source). Searching
+    // only the accept block used to leave a test in `tri_block` unread, and the
+    // absence of the one exact shape used to mean "opaque-only".
+    //
+    // A compare of the `CS_ComputeClosestDepth` cull pre-filter shape is not
+    // the callback even when it is spelled `v_cmpx_ne_u32 exec, 1, r`: that is
+    // the same `nonopaque_compare` shape as HLSL `if (!opaque)`, and consuming
+    // it as a callback sends the loop into `extract_callback_region`, which
+    // refuses. The compare is skipped only in the placement the cull detector
+    // below actually reads (the `v_and_or_b32` and the compare in the same
+    // block, in `tri_block` or one of its in-loop predecessors); any other
+    // placement falls through to the refusal, because a skip the detector does
+    // not match would lift the loop with `FORCE_OPAQUE` and drop the filter.
+    let mut hit_blocks = vec![tri_block];
+    if let Some(ab) = tri_accept_block
+        && ab != tri_block
+    {
+        hit_blocks.push(ab);
+    }
+    let mut nonop = None;
+    for &b in &hit_blocks {
+        let found = p.blocks[b].insts.iter().enumerate().find(|&(_, inst)| {
+            nonopaque_compare(inst)
+                && !is_tri_cull_compare(p, ir, leaf, tri_block, loop_blocks, b, inst)
+        });
+        if let Some((i, _)) = found {
+            nonop = Some((b, i));
+            break;
+        }
+    }
+    if nonop.is_none() {
+        // About to decide there is no callback (7d): a compare that is still
+        // shaped like an opacity test but in a spelling this lifting does not
+        // recognise must refuse the loop, not be read as an opaque one. The
+        // `CS_ComputeClosestDepth` cull compare is the one shaped compare that
+        // is not an opacity test, and it is skipped here only in the placement
+        // the cull detector below reads and lifts with its `CULL_*` flag.
+        for &b in &hit_blocks {
+            if let Some((i, name)) = p.blocks[b].insts.iter().enumerate().find_map(|(i, inst)| {
+                if is_tri_cull_compare(p, ir, leaf, tri_block, loop_blocks, b, inst) {
+                    None
+                } else {
+                    opacity_shaped_compare(inst).map(|name| (i, name))
+                }
+            }) {
+                return Err(format!(
+                    "{name} at B{b}:{i} looks like the non-opaque test but is not a form this lifting recognises"
+                ));
+            }
+        }
+    }
+    let (search_blk, nonop_idx) = match nonop {
+        Some((b, i)) => (b, Some(i)),
+        None => (tri_accept_block.unwrap_or(tri_block), None),
+    };
 
     // Helper: identify `cand_u`, `cand_v`, `cand_ff` computed in `search_blk` (before `nonop_idx` or whole block).
     let scan_end = nonop_idx.unwrap_or(p.blocks[search_blk].insts.len());
@@ -3197,6 +3722,18 @@ fn find_triangle_hit_info(
                     }
                 }
             }
+        }
+
+        // Neither cull flag was recognised either, so the caller will lift with
+        // `FORCE_OPAQUE`: require the positive evidence that the loop commits
+        // every triangle hit (see `tmax_commit_is_unconditional`).
+        if !cull_non_opaque
+            && !cull_opaque
+            && !tmax_commit_is_unconditional(st, ir, header, tri_block, loop_blocks, tmax_phi, v_t)
+        {
+            return Err(
+                "no non-opaque test or cull flag was recognised and the TMax update is not an unconditional commit of the triangle distance; refusing to lift the loop as opaque".to_owned(),
+            );
         }
 
         let mut hit_tri_phi = None;
@@ -3701,6 +4238,23 @@ fn find_triangle_hit_info(
         cand_flags_set.extend(expand_forward_in_loop(ir, root, header, loop_blocks));
     }
 
+    // With a dynamic `RayFlags` word live, the console callback computes from
+    // its runtime value while the emitter binds every flags value it is given
+    // inside the callback to the constant 0 (`cand_flags`). That is harmless
+    // only while no callback reads them: a callback that does is refused here
+    // rather than lifted onto a fabricated 0.
+    if inst_info.dyn_ray_flags.is_some()
+        && cand_flags_set.iter().any(|&fv| {
+            ir.inst_uses
+                .get(&fv)
+                .is_some_and(|uses| uses.iter().any(|&site| cb_site_set.contains(&site)))
+        })
+    {
+        return Err(
+            "non-opaque callback reads a RayFlags value while the dynamic RayFlags word is live; the lifted callback binds it to 0".to_owned(),
+        );
+    }
+
     // Collect read-only in-loop PHIs/copies (e.g. Template B `inner_header` PHIs)
     // explicitly read inside the callback so they resolve to their outer `header`
     // PHI or pre-loop value when `cb_body` is lowered!
@@ -3871,6 +4425,10 @@ fn eval_pre_callback_lane_bit(
         "v_cmpx_eq_u32" if c0 == Some(3) || c1 == Some(3) => Some(PreboundLane::Const(true)),
         "v_cmpx_gt_u32" if c0 == Some(4) || c1 == Some(4) => Some(PreboundLane::Const(true)),
         "v_cmpx_ne_u32" if c0 == Some(1) || c1 == Some(1) => Some(PreboundLane::Const(true)),
+        // The same non-opaque test as the line above, emitted as `opaque == 0`
+        // (`nonopaque_compare`): the lanes that enter the callback are the ones
+        // for which it holds.
+        "v_cmpx_eq_u32" if c0 == Some(0) || c1 == Some(0) => Some(PreboundLane::Const(true)),
         "v_cmp_ne_u32" if s0.is_some_and(candidate_ptr) && s1.is_some_and(candidate_ptr) => {
             Some(PreboundLane::Const(true))
         }
@@ -5298,6 +5856,108 @@ fn is_only_implicit_or_disjoint_outside(
 // Step 9: Attribute Load Recognition (Candidate & Committed)
 // ---------------------------------------------------------------------------
 
+/// Whether every use of `value` — the console's `global_load_dword` of instance
+/// byte 48, which packs the 24-bit instance id with the instance mask in bits
+/// 31:24 — keeps only the low 24 bits that DXR's `InstanceID()` returns.
+///
+/// The substitution is exact only if the shader never observes the mask byte:
+/// DXR has no `InstanceMask()` getter to give it back. Uses that clear the byte
+/// (`v_and_b32` with a constant whose high byte is zero, a `v_bfe` of at most
+/// 24 bits), copies, selects and PHIs are followed; anything else — a shift
+/// right, an arithmetic op, a store of the raw dword — sees what the getter
+/// does not return and refuses the lift.
+fn instance_id_uses_are_low_24(ir: &IrIndex<'_>, value: Value) -> Result<(), String> {
+    let mut seen = HashSet::new();
+    let mut work = vec![value];
+    while let Some(v) = work.pop() {
+        if !seen.insert(v) {
+            continue;
+        }
+        if seen.len() > 256 {
+            return Err("instance dword 48 has too many uses to verify".to_owned());
+        }
+        if let Some(uses) = ir.inst_uses.get(&v) {
+            for &site in uses {
+                let inst = ir.inst(site);
+                let Fields::Valu(f) = &inst.fields else {
+                    return Err(format!(
+                        "instance dword 48 flows into {} at B{}:{}; only its low 24 bits may be used",
+                        inst.name(),
+                        site.0,
+                        site.1
+                    ));
+                };
+                match inst.name() {
+                    // A copy or a select carries the dword (and its mask byte)
+                    // on; its own uses are checked in turn.
+                    "v_mov_b32" | "v_cndmask_b32" => {
+                        if let Some(w) = primary_write(inst) {
+                            work.push(w);
+                        }
+                    }
+                    "v_and_b32" => {
+                        let k = f.src.first().and_then(const_u32).or_else(|| f.src.get(1).and_then(const_u32));
+                        let Some(k) = k else {
+                            return Err(format!(
+                                "instance dword 48 is masked by a non-constant at B{}:{}",
+                                site.0, site.1
+                            ));
+                        };
+                        if k & 0xFF00_0000 != 0 {
+                            return Err(format!(
+                                "instance dword 48 is masked with {k:#010x} at B{}:{}, keeping the instance-mask byte",
+                                site.0, site.1
+                            ));
+                        }
+                    }
+                    "v_bfe_u32" | "v_bfe_i32" => {
+                        let off = f.src.get(1).and_then(const_u32);
+                        let width = f.src.get(2).and_then(const_u32);
+                        let (Some(off), Some(width)) = (off, width) else {
+                            return Err(format!(
+                                "instance dword 48 is bit-extracted with non-constant bounds at B{}:{}",
+                                site.0, site.1
+                            ));
+                        };
+                        if off + width > 24 {
+                            return Err(format!(
+                                "instance dword 48 is bit-extracted as bits {off}..{} at B{}:{}, past the id",
+                                off + width,
+                                site.0,
+                                site.1
+                            ));
+                        }
+                    }
+                    name => {
+                        return Err(format!(
+                            "instance dword 48 flows into {name} at B{}:{}; only its low 24 bits may be used",
+                            site.0, site.1
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(puses) = ir.phi_uses.get(&v) {
+            for &(pb, pi) in puses {
+                work.push(ir.p.blocks[pb].phis[pi].value);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Why the console's instance dword 28 is not substituted with DXR's
+/// `InstanceIndex()`: the getter returns the instance's position in the TLAS as
+/// the host built it, while dword 28 is a value stored in the instance
+/// descriptor. Nothing in this crate ties the two together — the host's remap
+/// shader never reads dword 28 (`lvinux-gpu`'s `REMAP_HLSL`), and the console
+/// array order is not an input here — so the substitution would be a guess.
+/// Refusing leaves the program on the software walk, which reads the console's
+/// own structure.
+fn instance_index_substitution() -> Result<AttrKind, &'static str> {
+    Err("instance dword 28 (InstanceIndex) has no provable host equivalent: DXR's InstanceIndex is the TLAS position, not a stored field")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn find_attr_loads(
     ir: &IrIndex<'_>,
@@ -5346,6 +6006,10 @@ fn find_attr_loads(
         ) {
             match (inst.name(), byte_off) {
                 ("global_load_dword", 48) => {
+                    let w = primary_write(inst).ok_or_else(|| {
+                        format!("instance dword 48 load at B{}:{} has no value", site.0, site.1)
+                    })?;
+                    instance_id_uses_are_low_24(ir, w)?;
                     attr_loads.push((site, AttrLoad { source: AttrSource::Single(0), candidate, kind: AttrKind::InstanceId }));
                     handled_loads.insert(site);
                 }
@@ -5354,7 +6018,8 @@ fn find_attr_loads(
                     handled_loads.insert(site);
                 }
                 ("global_load_dword", 112) => {
-                    attr_loads.push((site, AttrLoad { source: AttrSource::Single(0), candidate, kind: AttrKind::InstanceIndex }));
+                    let kind = instance_index_substitution().map_err(str::to_owned)?;
+                    attr_loads.push((site, AttrLoad { source: AttrSource::Single(0), candidate, kind }));
                     handled_loads.insert(site);
                 }
                 ("global_load_dword", 60) => {
@@ -7107,6 +7772,68 @@ fn only_feeds_loop(ir: &IrIndex<'_>, start: Value, loop_blocks: &HashSet<usize>)
 // DXIL `RayQuery` Emission inside `Lower`
 // ---------------------------------------------------------------------------
 
+/// DXR 1.1 `Proceed` iteration cap: 512, past which one query's traversal
+/// could reach the ~2 s Windows GPU TDR. Ordinary compute loops get a
+/// `LOOP_LIMIT` counter in `Lower::run` (`lower.rs:2876`), whereas lifted ray
+/// queries skip that pass: a wave-divergent `FORCE_NON_OPAQUE` query or
+/// heavily overlapping non-opaque geometry can otherwise spin in `Proceed()`.
+/// Calling `rayQuery_Abort` once the cap is reached finalizes the query per
+/// DXR 1.1 -- the next `Proceed()` returns `false` and `Committed*()` reads
+/// the closest hit committed so far. (From ReVIctory's fork,
+/// `rayquery::Lower::emit_ray_query`, ReTerryDavis/ReVIctory main
+/// `lower/rayquery.rs:7048-7056`, `:7383-7416`.)
+const RAY_QUERY_PROCEED_CAP: u32 = 512;
+
+/// What [`wire_proceed_cap`] built around one lifted `Proceed` loop.
+#[allow(dead_code)] // `iter_next`, `at_cap` and `k_cap` are read by `rayquery_tests`.
+pub(in crate::emit) struct ProceedCap {
+    /// The latch's fall-through: the loop's back edge into `proceed_hdr`, and
+    /// the block the accumulators now come back from.
+    pub back: usize,
+    /// `iter_phi + 1` in the latch: the counter's value on the next iteration.
+    pub iter_next: V,
+    /// `iter_next >= RAY_QUERY_PROCEED_CAP`: the latch's abort condition.
+    pub at_cap: V,
+    /// The `i32(RAY_QUERY_PROCEED_CAP)` constant compared against.
+    pub k_cap: V,
+}
+
+/// Counts a lifted `Proceed` loop's iterations at `latch` and, once the next
+/// one would reach [`RAY_QUERY_PROCEED_CAP`], aborts the query on the way back
+/// to `proceed_hdr` (the fork's `cb_abort`/`cb_back` wiring, `:7383-7416`).
+///
+/// `iter_phi` is the header's counter PHI, seeded with 0 from `entry`. The
+/// next counter value and the back edge are returned so the caller can name
+/// `back` in its accumulator PHIs (`emit_ray_query` moves their latch edge
+/// from `latch` to `back`, as the fork's `set_phi(*acc_phi, ..., cb_back)`).
+pub(in crate::emit) fn wire_proceed_cap(
+    s: &mut Shader,
+    entry: usize,
+    proceed_hdr: usize,
+    latch: usize,
+    rq: V,
+    iter_phi: V,
+) -> ProceedCap {
+    let zero = s.m.i32(0);
+    let k1 = s.m.i32(1);
+    let k_cap = s.m.i32(RAY_QUERY_PROCEED_CAP);
+    let iter_next = s.m.bin(latch, Bin::Add, iter_phi, k1);
+    let at_cap = s.m.cmp(latch, pred::IUGE, iter_next, k_cap);
+    let abort = s.m.new_block();
+    let back = s.m.new_block();
+    s.m.terminate(latch, Term::CondBr(at_cap, abort, back));
+    s.ray_query_abort(abort, rq);
+    s.m.terminate(abort, Term::Br(back));
+    s.m.terminate(back, Term::Br(proceed_hdr));
+    s.m.set_phi(iter_phi, vec![(zero, entry), (iter_next, back)]);
+    ProceedCap {
+        back,
+        iter_next,
+        at_cap,
+        k_cap,
+    }
+}
+
 impl<'a> Lower<'a> {
     /// Emits DXIL `RayQuery` code for the lifted query whose header is `header_block`.
     pub(super) fn emit_ray_query(&mut self, header_block: usize) -> Result<(), Stop> {
@@ -7192,7 +7919,8 @@ impl<'a> Lower<'a> {
             TMin::Zero => self.s.m.f32(0.0f32.to_bits()),
             TMin::Value(v) => {
                 let tv = self.i32_of(v).map_err(fail)?;
-                self.as_float(tv)
+                let raw = self.as_float(tv);
+                clamp_tmin(&mut self.s, self.cur, raw)
             }
         };
         let entry_blk = self.cur;
@@ -7236,16 +7964,25 @@ impl<'a> Lower<'a> {
             // Capture pre-loop initial values for all live-outs before branching!
             let mut live_inits = Vec::with_capacity(q.live_outs.len());
             for &(_, kind, init_phi) in &q.live_outs {
+                // Inactive lanes keep their pre-loop register values; a missing
+                // or non-i32 initial value is refused rather than silently
+                // replaced by 0 (the classifier bound these PHIs, so this is
+                // expected to be unreachable — but a wrong 0 here is a wrong
+                // picture, and a refusal only costs the software walk).
                 let iv = match kind {
                     LiveOutKind::IterOverflowZero => zero,
-                    LiveOutKind::DeadZero => init_phi
-                        .and_then(|hp| self.i32_of(hp).ok())
-                        .unwrap_or(zero),
+                    LiveOutKind::DeadZero => match init_phi {
+                        Some(hp) => self.i32_of(hp).map_err(fail)?,
+                        None => zero,
+                    },
                     LiveOutKind::Accumulator(ai) => acc_inits[ai],
                     LiveOutKind::CommittedRayT => tmax_i32,
-                    _ => init_phi
-                        .and_then(|hp| self.i32_of(hp).ok())
-                        .unwrap_or(zero),
+                    _ => {
+                        let hp = init_phi.ok_or_else(|| {
+                            fail("live-out without a pre-loop initial value under the active mask")
+                        })?;
+                        self.i32_of(hp).map_err(fail)?
+                    }
                 };
                 live_inits.push(iv);
             }
@@ -7279,19 +8016,30 @@ impl<'a> Lower<'a> {
             tmax,
         );
 
-        // 5. Emit the `while (rayQuery_Proceed(rq))` loop!
+        // 5. Emit the `while (rayQuery_Proceed(rq))` loop. Lifted queries skip
+        // the `LOOP_LIMIT` counter `Lower::run` gives ordinary loops, so the
+        // DXR 1.1 iteration cap ([`RAY_QUERY_PROCEED_CAP`]) is wired once
+        // below, around whichever latch the callback or opaque-only shape
+        // built.
         let proceed_hdr = self.s.m.new_block();
         let done_blk = self.s.m.new_block();
         self.s.m.terminate(trace_c, Term::Br(proceed_hdr));
 
-        // Create `proceed_hdr` PHIs for user callback accumulators.
+        // Create `proceed_hdr` PHIs for the iteration counter and user callback accumulators.
         let i32t = self.s.t.i32;
+        let iter_phi = self.s.m.phi(proceed_hdr, i32t);
         let mut acc_phis = Vec::with_capacity(q.accumulators.len());
         for _ in &q.accumulators {
             acc_phis.push(self.s.m.phi(proceed_hdr, i32t));
         }
 
         let has_more = self.s.ray_query_proceed(proceed_hdr, rq);
+
+        // The loop's latch, and the callback shape's per-accumulator merge
+        // PHIs created there. The cap wiring below terminates the latch; the
+        // accumulator header PHIs then come back from its `back` block.
+        let mut acc_latches: Vec<V> = Vec::with_capacity(q.accumulators.len());
+        let latch;
 
         if let Some(cb) = &q.callback {
             let cb_check = self.s.m.new_block();
@@ -7571,9 +8319,7 @@ impl<'a> Lower<'a> {
                 }
                 self.s.m.terminate(do_commit, Term::Br(cb_latch));
                 // Merge accumulator values at `cb_latch` from `cb_check` (non-tri), `cb_end_dxil`, `do_commit`.
-                for ((acc_phi, &init), &next_v) in
-                    acc_phis.iter().zip(&acc_inits).zip(&acc_nexts)
-                {
+                for (acc_phi, &next_v) in acc_phis.iter().zip(&acc_nexts) {
                     let latch_phi = self.s.m.phi(cb_latch, i32t);
                     self.s.m.set_phi(
                         latch_phi,
@@ -7583,30 +8329,42 @@ impl<'a> Lower<'a> {
                             (next_v, do_commit),
                         ],
                     );
-                    self.s
-                        .m
-                        .set_phi(*acc_phi, vec![(init, trace_c), (latch_phi, cb_latch)]);
+                    acc_latches.push(latch_phi);
                 }
             } else {
                 self.s.m.terminate(cb_end_dxil, Term::Br(cb_latch));
-                for ((acc_phi, &init), &next_v) in
-                    acc_phis.iter().zip(&acc_inits).zip(&acc_nexts)
-                {
+                for (acc_phi, &next_v) in acc_phis.iter().zip(&acc_nexts) {
                     let latch_phi = self.s.m.phi(cb_latch, i32t);
                     self.s
                         .m
                         .set_phi(latch_phi, vec![(*acc_phi, cb_check), (next_v, cb_end_dxil)]);
-                    self.s
-                        .m
-                        .set_phi(*acc_phi, vec![(init, trace_c), (latch_phi, cb_latch)]);
+                    acc_latches.push(latch_phi);
                 }
             }
-            self.s.m.terminate(cb_latch, Term::Br(proceed_hdr));
+            latch = cb_latch;
         } else {
-            // Opaque-only: trivial `while (rayQuery_Proceed(rq)) {}` loop.
+            // Opaque-only: `while (rayQuery_Proceed(rq)) {}`.
+            let op_latch = self.s.m.new_block();
             self.s
                 .m
-                .terminate(proceed_hdr, Term::CondBr(has_more, proceed_hdr, done_blk));
+                .terminate(proceed_hdr, Term::CondBr(has_more, op_latch, done_blk));
+            latch = op_latch;
+        }
+
+        // The DXR 1.1 `Proceed` iteration cap, for both loop shapes: count the
+        // iteration at the latch and, once the next one would reach
+        // `RAY_QUERY_PROCEED_CAP`, abort the query on the way back to the
+        // header. `rayQuery_Abort` finalizes the query, so the next
+        // `Proceed()` returns `false` and `Committed*()` reads the closest
+        // hit committed so far (the fork's `cb_abort`/`cb_back` wiring,
+        // `:7383-7416`).
+        let cap = wire_proceed_cap(&mut self.s, trace_c, proceed_hdr, latch, rq, iter_phi);
+        // The accumulator header PHIs now come back from `cap.back`, the
+        // block the latch falls through to (the fork's `cb_back` edge).
+        for ((acc_phi, &init), &latch_phi) in acc_phis.iter().zip(&acc_inits).zip(&acc_latches) {
+            self.s
+                .m
+                .set_phi(*acc_phi, vec![(init, trace_c), (latch_phi, cap.back)]);
         }
 
         // 6. Materialize all live-out committed values in `done_blk`!
@@ -7765,11 +8523,14 @@ impl<'a> Lower<'a> {
                     })
                     .collect()
             }
-            AttrKind::ConstU32(k) => vec![self.s.m.i32(k)],
-            AttrKind::SynthTriVertex(0) => {
-                let z = self.s.m.i32(0);
-                vec![z, z, z]
+            // Query-independent attributes never reach this dispatch:
+            // `emit_rq_attr_load` writes them before it matches on the source,
+            // for `Single` and `Merged` alike. Marked dead so they are not read
+            // as live behaviour here.
+            AttrKind::ConstU32(_) | AttrKind::SynthTriVertex(0) => {
+                unreachable!("query-independent attribute reached emit_rq_attr_words")
             }
+            // `idx` is 1 or 2: the zero vertex is handled above.
             AttrKind::SynthTriVertex(idx) => {
                 // Build a branchless Duff orthonormal basis `(t1, t2)` whose cross product
                 // equals `n = -normalize(ObjectRayDir) * (FrontFace ? 1 : -1)` so downstream
@@ -8059,6 +8820,889 @@ mod tests {
         assert!(
             is_only_implicit_or_disjoint_outside(&ir, &st, 1, loop_v1, &loop_blocks, &other_skipped),
             "Atom::Phi edge constraints alone must prove the else-branch disjoint"
+        );
+    }
+
+    // --- gfx10 words for the synthetic traversal loops below ----------------
+
+    /// VOP1 `op` with `vdst` and operand code `src0`.
+    fn vop1(op: u32, dst: u16, src0: u32) -> u32 {
+        0x7E00_0000 | u32::from(dst) << 17 | (op & 0x7F) << 9 | (src0 & 0x1FF)
+    }
+
+    /// `v_mov_b32 vdst, k` with `k` an inline constant (0..=64).
+    fn v_mov_k(dst: u16, k: u32) -> u32 {
+        vop1(0x01, dst, 128 + k)
+    }
+
+    /// `v_mov_b32 vdst, vsrc`.
+    fn v_mov_reg(dst: u16, src: u16) -> u32 {
+        vop1(0x01, dst, 256 + u32::from(src))
+    }
+
+    /// VOP2 `op` with `vdst`, operand code `src0` and VGPR `vsrc1`.
+    fn vop2(op: u32, dst: u16, src0: u32, vsrc1: u16) -> u32 {
+        (op & 0x3F) << 25 | u32::from(dst) << 17 | u32::from(vsrc1) << 9 | (src0 & 0x1FF)
+    }
+
+    /// The two words of VOP3 `op`.
+    fn vop3(op: u32, dst: u16, src0: u32, src1: u32, src2: u32) -> [u32; 2] {
+        [
+            0x35 << 26 | (op & 0x3FF) << 16 | u32::from(dst),
+            (src0 & 0x1FF) | (src1 & 0x1FF) << 9 | (src2 & 0x1FF) << 18,
+        ]
+    }
+
+    /// VOPC `op` (`v_cmp*`/`v_cmpx*`) with operand code `src0` and VGPR `src1`.
+    /// The opcode is the full 8-bit table value (bits 17-24 of the word).
+    fn vopc(op: u32, src0: u32, src1: u16) -> u32 {
+        0x3E << 25 | (op & 0xFF) << 17 | u32::from(src1) << 9 | (src0 & 0x1FF)
+    }
+
+    /// A word list with labels, so branch offsets are computed rather than
+    /// written out by hand.
+    #[derive(Default)]
+    struct Asm {
+        words: Vec<u32>,
+        labels: Vec<Option<usize>>,
+        fixups: Vec<(usize, usize, u32)>,
+    }
+
+    impl Asm {
+        fn label(&mut self) -> usize {
+            self.labels.push(None);
+            self.labels.len() - 1
+        }
+
+        fn place(&mut self, label: usize) {
+            self.labels[label] = Some(self.words.len());
+        }
+
+        fn word(&mut self, w: u32) {
+            self.words.push(w);
+        }
+
+        fn words2(&mut self, ws: [u32; 2]) {
+            self.words.extend_from_slice(&ws);
+        }
+
+        fn branch(&mut self, label: usize) {
+            self.fixups.push((self.words.len(), label, 0xBF82_0000));
+            self.words.push(0);
+        }
+
+        fn execz(&mut self, label: usize) {
+            self.fixups.push((self.words.len(), label, 0xBF88_0000));
+            self.words.push(0);
+        }
+
+        fn vccz(&mut self, label: usize) {
+            self.fixups.push((self.words.len(), label, 0xBF86_0000));
+            self.words.push(0);
+        }
+
+        fn finish(mut self) -> Vec<u32> {
+            for (pc, label, base) in self.fixups {
+                let target = self.labels[label].expect("a placed label") as i64;
+                let imm = (target - pc as i64 - 1) as u16;
+                self.words[pc] = base | u32::from(imm);
+            }
+            assert_eq!(self.words.last(), Some(&0xBF81_0000), "a program ends in s_endpgm");
+            self.words
+        }
+    }
+
+    fn words_of(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    /// How the accept block commits `v_t` into the TMax register.
+    #[derive(Clone, Copy)]
+    enum Commit {
+        /// `v_mov_b32 v4, v7`: an unconditional commit.
+        Direct,
+        /// `v_cndmask_b32 v4, v7, v4, v11`: a masked select.
+        Cndmask,
+        /// A branch whose merge PHI selects `v7` or the old TMax: the same
+        /// conditional commit written as control flow.
+        BranchPhi,
+        /// A branch whose keep edge branches straight back to the header, so
+        /// the *header* PHI itself selects `v7` or the old TMax.
+        HeaderPhi,
+        /// `v_cmpx_lt_u32 exec, 1, v8; v_mov_b32 v4, v7`: the copy of `v_t`
+        /// only ran in the lanes the title's own test admitted, so it is not
+        /// an unconditional commit even though a plain `strip_mov` resolves
+        /// it to `v_t`.
+        MaskedDirect,
+        /// `v_cmpx_lt_u32 exec, 1, v8` inside `tri_block` before the TMin
+        /// branch, with the `v_mov_b32 v4, v7` commit in the accept block:
+        /// the accept edge already implies the narrowed EXEC, so `guards`
+        /// records nothing on the copy. When any active lane hits, the
+        /// wave-wide `s_cbranch_vccz` falls through into the accept block
+        /// for every lane; the lanes the compare masked keep the old TMax
+        /// only because the copy does not execute for them.
+        MaskedTriBlock,
+        /// The same shape one block further upstream: the
+        /// `v_cmpx_lt_u32 exec, 1, v8` sits in the loop header (an in-loop
+        /// predecessor of `tri_block`), ahead of the `s_cbranch_execz` exit
+        /// test, and the commit copy in the accept block carries no guard.
+        MaskedHeader,
+    }
+
+    /// Where the `CS_ComputeClosestDepth` cull pre-filter is scheduled.
+    #[derive(Clone, Copy)]
+    enum Cull {
+        /// The observed placement: the `v_and_or_b32(..., tri_dw12, 1, ...)`
+        /// and the compare against literal 1 together in `tri_block`.
+        InTri(u32),
+        /// The `v_and_or_b32` in the loop header (an in-loop predecessor of
+        /// `tri_block`) and the compare in `tri_block`: the cull detector
+        /// only reads a compare in the same block as its `and_or`, so this
+        /// split placement is not a cull flag; the opacity pre-scan must not
+        /// skip the compare either and the loop must refuse to the software
+        /// walk.
+        AndOrInPred(u32),
+        /// The `v_and_or_b32` in `tri_block` and the compare in the
+        /// accepted-hit successor: the same split, the other way round.
+        CompareInAccept(u32),
+        /// The `v_and_or_b32` and the compare together in the accepted-hit
+        /// successor: only the block-set gate of `is_tri_cull_compare` keeps
+        /// the compare from being skipped as a cull compare the detector
+        /// never reads there.
+        BothInAccept(u32),
+    }
+
+    /// The smallest traversal loop `find_triangle_hit_info` accepts: a header
+    /// PHI for TMax (B1), a triangle block computing `v_t = rcp(denom) * num`
+    /// with a TMin compare and a lane branch (B2), an accept block (B3), an
+    /// optional non-opaque compare and callback (B4), a merge (B5), a latch
+    /// (B6) and the loop's exit (B7). `cull` schedules the
+    /// `CS_ComputeClosestDepth` cull pre-filter: the
+    /// `v_and_or_b32(..., tri_dw12, 1, ...)` and/or the compare word
+    /// (`v_cmpx_eq_u32 exec, 1, r` / `v_cmpx_ne_u32 exec, 1, r`), in one of
+    /// the placements [`Cull`] models.
+    fn traversal_program(
+        opacity: Option<u32>,
+        commit: Commit,
+        read_flags_in_callback: bool,
+        cull: Option<Cull>,
+    ) -> Vec<u32> {
+        traversal_program_tmin(TminForm::Zero, opacity, commit, read_flags_in_callback, cull)
+    }
+
+    /// Which TMin form the synthetic traversal loop binds.
+    #[derive(Clone, Copy, PartialEq)]
+    enum TminForm {
+        /// `v_cmp_le_f32 vcc, 0, v_t`: TMin is the constant 0.
+        Zero,
+        /// `v_cmp_ge_f32 vcc, v_t, v12` with `v12 = -1.0` written before the
+        /// loop: TMin is a negative pre-loop register, the form a title can
+        /// pass in and DXR 1.1 declares invalid.
+        Negative,
+    }
+
+    fn traversal_program_tmin(
+        tmin_form: TminForm,
+        opacity: Option<u32>,
+        commit: Commit,
+        read_flags_in_callback: bool,
+        cull: Option<Cull>,
+    ) -> Vec<u32> {
+        let mut a = Asm::default();
+        let (b0, b1, b2, b3, b4, b5, b6, b7) = (
+            a.label(),
+            a.label(),
+            a.label(),
+            a.label(),
+            a.label(),
+            a.label(),
+            a.label(),
+            a.label(),
+        );
+        a.place(b0);
+        a.word(v_mov_k(0, 1)); // bvh result dword 0 (numerator)
+        a.word(v_mov_k(1, 2)); // bvh result dword 1 (denominator)
+        a.word(v_mov_k(2, 3)); // bvh result dword 2 (u numerator)
+        a.word(v_mov_k(3, 4)); // bvh result dword 3 (v numerator)
+        a.word(v_mov_k(4, 8)); // TMax before the loop
+        a.word(v_mov_k(8, 1)); // the opaque word the compare tests
+        a.word(v_mov_k(11, 0)); // the commit mask
+        if tmin_form == TminForm::Negative {
+            // v_mov_b32 v12, -1.0 (inline constant 243): a TMin the title
+            // could have passed in, defined outside the loop.
+            a.word(vop1(0x01, 12, 243));
+        }
+        a.branch(b1);
+        a.place(b1);
+        a.word(v_mov_reg(5, 5)); // keep the header non-empty (v5 = v5)
+        if matches!(cull, Some(Cull::AndOrInPred(_))) {
+            // v12 = v_and_or_b32 v8, 1, 0 in the loop header, an in-loop
+            // predecessor of `tri_block`: the compare consuming it sits in
+            // `tri_block`.
+            a.words2(vop3(0x371, 12, 256 + 8, 128 + 1, 128));
+        }
+        if matches!(commit, Commit::MaskedHeader) {
+            // The title's opacity test in a spelling the lifting does not
+            // model, in the loop header: the exit test and every later edge
+            // out of the header are reached only under the narrowed EXEC.
+            a.word(vopc(0x0D1, 128 + 1, 8)); // v_cmpx_lt_u32 exec, 1, v8
+        }
+        a.execz(b7); // the loop's exit test
+        a.place(b2);
+        a.word(vop1(0x2A, 6, 256 + 1)); // v_rcp_f32 v6, v1 (inv_d)
+        a.word(vop2(0x008, 7, 256 + 6, 0)); // v_mul_f32 v7, v6, v0 (v_t)
+        if matches!(commit, Commit::MaskedTriBlock) {
+            // The title's opacity test in a spelling the lifting does not
+            // model, inside `tri_block`: the accept branch's edge then
+            // implies the narrowed EXEC and the commit copy in B3 carries
+            // no guard.
+            a.word(vopc(0x0D1, 128 + 1, 8)); // v_cmpx_lt_u32 exec, 1, v8
+        }
+        if let Some(cull) = cull {
+            // The `v_and_or_b32` half of the cull pre-filter (unless it was
+            // scheduled in the header above) and/or the compare half.
+            match cull {
+                Cull::InTri(compare) => {
+                    a.words2(vop3(0x371, 12, 256 + 8, 128 + 1, 128));
+                    a.word(compare);
+                }
+                Cull::AndOrInPred(compare) => a.word(compare),
+                Cull::CompareInAccept(_) => {
+                    a.words2(vop3(0x371, 12, 256 + 8, 128 + 1, 128));
+                }
+                Cull::BothInAccept(_) => {}
+            }
+        }
+        match tmin_form {
+            TminForm::Zero => a.word(vopc(0x003, 128, 7)), // v_cmp_le_f32 vcc, 0, v7 (TMin = 0)
+            // v_cmp_ge_f32 vcc, v7, v12: `t >= -1.0`, TMin read from v12.
+            TminForm::Negative => a.word(vopc(0x006, 256 + 7, 12)),
+        }
+        a.vccz(b6); // no lane hit: next iteration
+        a.place(b3);
+        match cull {
+            Some(Cull::CompareInAccept(compare)) => {
+                // The compare half of the pre-filter in the accepted-hit
+                // successor, ahead of the commit: the split placement the
+                // same-block detector does not read.
+                a.word(compare);
+            }
+            Some(Cull::BothInAccept(compare)) => {
+                // Both halves together in the accepted-hit successor. The
+                // cull detector scans only `tri_block` and its in-loop
+                // predecessors, so only the block-set gate of
+                // `is_tri_cull_compare` keeps the compare from being
+                // mistaken for a cull compare the detector reads.
+                a.words2(vop3(0x371, 12, 256 + 8, 128 + 1, 128));
+                a.word(compare);
+            }
+            _ => {}
+        }
+        let write_commit = |a: &mut Asm| match commit {
+            Commit::Direct => {
+                a.word(v_mov_reg(4, 7)); // unconditional commit of v_t
+            }
+            Commit::Cndmask => {
+                // v_cndmask_b32 v4, v7, v4, v11: conditional TMax commit.
+                a.words2(vop3(0x101, 4, 256 + 7, 256 + 4, 256 + 11));
+            }
+            Commit::BranchPhi => {
+                let keep = a.label();
+                let merged = a.label();
+                // A condition that is not shaped like the opacity test
+                // (literal 3, not 0/1), then a branch whose merge PHI picks
+                // v_t (commit) or the old TMax (keep).
+                a.word(vopc(0x0C2, 128 + 3, 8)); // v_cmp_eq_u32 vcc, 3, v8
+                a.vccz(keep);
+                a.word(v_mov_reg(4, 7)); // the taken path commits v_t
+                a.branch(merged);
+                a.place(keep); // the other path leaves v4 as it was
+                a.branch(merged);
+                a.place(merged); // the merge PHI selects v_t or the old TMax
+            }
+            Commit::HeaderPhi => unreachable!("emitted by the no-opacity arm"),
+            Commit::MaskedDirect => {
+                // The title's opacity filter spelled as a compare this
+                // lifting does not model, over the flags word rather than
+                // the cull `v_and_or_b32` result: the copy of `v_t` after it
+                // only runs in the lanes the compare admitted.
+                a.word(vopc(0x0D1, 128 + 1, 8)); // v_cmpx_lt_u32 exec, 1, v8
+                a.word(v_mov_reg(4, 7)); // a lane-guarded copy of v_t
+            }
+            Commit::MaskedTriBlock => {
+                // The same unmodelled test lives in `tri_block` (emitted
+                // above); the copy here is unguarded and only its accept
+                // edge is conditional.
+                a.word(v_mov_reg(4, 7));
+            }
+            Commit::MaskedHeader => {
+                // The same shape with the test one block upstream, in the
+                // loop header (emitted above); the copy here is unguarded.
+                a.word(v_mov_reg(4, 7));
+            }
+        };
+        match opacity {
+            Some(compare) => {
+                a.word(compare); // the non-opaque test
+                a.execz(b5); // all lanes opaque: merge; otherwise callback
+                a.place(b4);
+                write_commit(&mut a);
+                if read_flags_in_callback {
+                    a.word(v_mov_reg(10, 8)); // the callback reads the flags word
+                }
+                a.branch(b5);
+            }
+            None if matches!(commit, Commit::HeaderPhi) => {
+                let keep = a.label();
+                // The same conditional commit with the merge at the header:
+                // the taken edge commits `v_t` and branches straight back to
+                // B1, the keep edge branches there without writing `v4`, so
+                // the header PHI itself selects the new or the old TMax.
+                a.word(vopc(0x0C2, 128 + 3, 8)); // v_cmp_eq_u32 vcc, 3, v8
+                a.vccz(keep);
+                a.word(v_mov_reg(4, 7)); // the taken path commits v_t
+                a.branch(b1);
+                a.place(keep); // the other path leaves v4 as it was
+                a.branch(b1);
+            }
+            None => {
+                write_commit(&mut a);
+                a.branch(b5);
+            }
+        }
+        a.place(b5);
+        a.branch(b6);
+        a.place(b6);
+        a.branch(b1);
+        a.place(b7);
+        a.word(0xBF81_0000); // s_endpgm
+        a.finish()
+    }
+
+    /// Runs `find_triangle_hit_info` over a `traversal_program`, with the
+    /// instance block the analyzer would have found. `tri_dw12` names the B0
+    /// register whose value stands in for the loaded triangle dword 12.
+    fn triangle_info_with_tri_dw12(
+        words: &[u32],
+        dyn_flags: bool,
+        tri_dw12: Option<u16>,
+    ) -> Result<TriHitInfo, String> {
+        let p = crate::ir::build(&words_of(words), false, 16).expect("ir::build");
+        let st = crate::structure::structure(&p).expect("structure");
+        let ir = IrIndex::build(&p);
+        let loop_blocks = ir.natural_loop(1).expect("the B1 loop");
+        let b0 = &p.blocks[0].insts;
+        let get = |r: u16| {
+            b0.iter()
+                .find_map(|inst| inst.write(Reg::V(r)))
+                .unwrap_or_else(|| panic!("B0 writes v{r}"))
+        };
+        let bvh_res = [get(0), get(1), get(2), get(3)];
+        let tmax_phi = p.blocks[1]
+            .phis
+            .iter()
+            .find(|phi| phi.reg == Reg::V(4))
+            .map(|phi| phi.value)
+            .expect("the header PHI of the TMax register");
+        let leaf = LeafFetchInfo {
+            dw0_vals: HashSet::new(),
+            inst_dw1_vals: HashSet::new(),
+            cur_inst_vals: HashSet::new(),
+            cur_tri_vals: HashSet::new(),
+            tri_dw12_vals: tri_dw12.map(|r| HashSet::from([get(r)])).unwrap_or_default(),
+        };
+        let flags = get(8);
+        let inst_info = InstanceBlockInfo {
+            mask: InstanceMask::Const(0xff),
+            cull_flags: 0,
+            opacity_flags: 0,
+            dyn_ray_flags: dyn_flags.then_some(flags),
+            flags_bfi_val: flags,
+        };
+        find_triangle_hit_info(
+            &p,
+            &st,
+            &ir,
+            1,
+            &loop_blocks,
+            bvh_res,
+            tmax_phi,
+            Some(tmax_phi),
+            &leaf,
+            &inst_info,
+        )
+    }
+
+    /// [`triangle_info_with_tri_dw12`] with no triangle dword 12.
+    fn triangle_info(words: &[u32], dyn_flags: bool) -> Result<TriHitInfo, String> {
+        triangle_info_with_tri_dw12(words, dyn_flags, None)
+    }
+
+    /// F1: the non-opaque test decides whether the callback is lifted. The
+    /// same source compare emitted as `v_cmpx_eq_u32 exec, 0, v` must be
+    /// honoured exactly like the observed `v_cmpx_ne_u32 exec, 1, v`; a
+    /// compare this lifting does not model (`opaque == 1` here) must refuse
+    /// the loop, never lift it as opaque.
+    #[test]
+    fn the_nonopaque_test_is_recognised_in_its_equivalent_spellings() {
+        let ne = vopc(0x0D5, 128 + 1, 8); // v_cmpx_ne_u32 exec, 1, v8
+        let eq = vopc(0x0D2, 128, 8); // v_cmpx_eq_u32 exec, 0, v8
+        let inverse = vopc(0x0D2, 128 + 1, 8); // v_cmpx_eq_u32 exec, 1, v8
+
+        for (what, compare) in [("v_cmpx_ne_u32 ..., 1", ne), ("v_cmpx_eq_u32 ..., 0", eq)] {
+            let words = traversal_program(Some(compare), Commit::Cndmask, false, None);
+            let info = triangle_info(&words, false)
+                .unwrap_or_else(|why| panic!("{what}: the callback must be honoured, not refused: {why}"));
+            assert!(
+                info.callback.is_some(),
+                "{what}: the compare is the non-opaque test, so the callback must be lifted"
+            );
+        }
+
+        let words = traversal_program(Some(inverse), Commit::Cndmask, false, None);
+        let why = triangle_info(&words, false)
+            .err()
+            .expect("opaque == 1 is not the non-opaque test");
+        assert!(why.contains("not a form this lifting recognises"), "{why}");
+
+        // The VCC spelling of the same test is also not one of the two callback
+        // forms, and must refuse rather than lift the loop as opaque.
+        let vcc_inverse = vopc(0x0C2, 128 + 1, 8); // v_cmp_eq_u32 vcc, 1, v8
+        let words = traversal_program(Some(vcc_inverse), Commit::Cndmask, false, None);
+        let why = triangle_info(&words, false)
+            .err()
+            .expect("the VCC form of opaque == 1 must refuse too");
+        assert!(why.contains("not a form this lifting recognises"), "{why}");
+    }
+
+    /// F1 (positive check): with no compare recognised, the loop may only be
+    /// lifted as opaque when the triangle path commits its distance
+    /// unconditionally; a select of `v_t` into TMax refuses the lift, whether
+    /// it is written as a `v_cndmask_b32` or as a branch whose merge PHI picks
+    /// between `v_t` and the old TMax.
+    #[test]
+    fn opaque_lifting_requires_an_unconditional_tmax_commit() {
+        let words = traversal_program(None, Commit::Direct, false, None);
+        let info = triangle_info(&words, false).expect("an unconditional commit lifts as opaque");
+        assert!(info.callback.is_none(), "there is no callback to lift");
+
+        let words = traversal_program(None, Commit::Cndmask, false, None);
+        let why = triangle_info(&words, false)
+            .err()
+            .expect("a conditional TMax update could be an unrecognised opacity test");
+        assert!(why.contains("not an unconditional commit"), "{why}");
+
+        let words = traversal_program(None, Commit::BranchPhi, false, None);
+        let why = triangle_info(&words, false)
+            .err()
+            .expect("a branch-and-PHI TMax update is exactly as conditional as the cndmask");
+        assert!(why.contains("not an unconditional commit"), "{why}");
+
+        let words = traversal_program(None, Commit::HeaderPhi, false, None);
+        let why = triangle_info(&words, false)
+            .err()
+            .expect("a header-PHI select between v_t and the old TMax is conditional too");
+        assert!(why.contains("not an unconditional commit"), "{why}");
+    }
+
+    /// RISK-1: a lane-guarded copy of `v_t` is not an unconditional commit.
+    /// The title's opacity test spelled as a compare this lifting does not
+    /// model (`v_cmpx_lt_u32 exec, 1, v_flags`) leaves `v_mov_b32 v4, v_t`
+    /// running only in the lanes it admitted; a plain `strip_mov` resolves
+    /// the TMax PHI's argument to `v_t` and the loop would lift as opaque
+    /// over hits the test filtered. The guarded walk must refuse instead.
+    #[test]
+    fn an_exec_masked_copy_of_the_distance_is_not_an_unconditional_commit() {
+        let words = traversal_program(None, Commit::MaskedDirect, false, None);
+        let why = triangle_info(&words, false)
+            .err()
+            .expect("a lane-guarded copy of v_t is a conditional TMax update");
+        assert!(why.contains("not an unconditional commit"), "{why}");
+    }
+
+    /// RISK-1 (cross-block): an unmodelled lane-mask write to EXEC inside
+    /// `tri_block` folds the narrowed mask into the accept edge's
+    /// reachability, so `Structured.guards` records nothing on the commit
+    /// copy in the successor block and `strip_mov_unguarded` resolves it to
+    /// `v_t`. When any active lane hits, the wave-wide `s_cbranch_vccz`
+    /// falls through into the accept block for every lane; the lanes the
+    /// compare masked keep the old TMax only because the copy does not
+    /// execute for them. Treating the old TMax arriving from `tri_block` as
+    /// the geometric miss is therefore unsound here. The gate must refuse
+    /// before the walk.
+    #[test]
+    fn an_exec_narrowing_inside_the_triangle_block_is_not_an_unconditional_commit() {
+        let words = traversal_program(None, Commit::MaskedTriBlock, false, None);
+        let why = triangle_info(&words, false)
+            .err()
+            .expect("a lane-mask write in tri_block makes the TMax commit conditional");
+        assert!(why.contains("not an unconditional commit"), "{why}");
+    }
+
+    /// RISK-1 (cross-block, upstream): the same unmodelled lane-mask write,
+    /// but in the loop header — an in-loop predecessor of `tri_block`. The
+    /// narrowed EXEC reaches the accept edge all the same, so `guards` again
+    /// records nothing on the commit copy in the accept block and the walk
+    /// resolves it to `v_t`; the masked lanes keep the old TMax because the
+    /// copy does not execute for them. The gate must scan every block of the
+    /// loop, not only `tri_block`.
+    #[test]
+    fn an_exec_narrowing_before_the_triangle_block_is_not_an_unconditional_commit() {
+        let words = traversal_program(None, Commit::MaskedHeader, false, None);
+        let why = triangle_info(&words, false)
+            .err()
+            .expect("a lane-mask write upstream of tri_block makes the TMax commit conditional");
+        assert!(why.contains("not an unconditional commit"), "{why}");
+    }
+
+    /// NIT-4: `s_swappc_b64` (Sop1, opcode 0x21, `gfx10/opcodes.rs:143`) is
+    /// modelled as an ordinary scalar write (`gfx10/fields.rs:208-225`: Sop1
+    /// yields `Fields::Sop`) with `Flow::Next` (the default arm of `flow()`,
+    /// `gfx10/mod.rs:143-162`), and `ir::build` rejects only
+    /// `s_call_b64`/`s_rfe_b64` (`s_setpc_b64` ends its block).
+    /// A callee's lane-mask writes are therefore invisible to this analysis,
+    /// so a call op anywhere in the analysed loop region must refuse the lift
+    /// outright rather than let the unconditional-commit proof run across it.
+    #[test]
+    fn a_call_inside_the_traversal_loop_refuses_the_lift() {
+        let call = 0xBE80_2102; // s_swappc_b64 s[0:1], s[2:3]
+        let mut a = Asm::default();
+        let (b0, b1, b2) = (a.label(), a.label(), a.label());
+        a.place(b0);
+        a.word(v_mov_k(0, 1));
+        a.word(v_mov_k(1, 2));
+        a.word(v_mov_k(2, 3));
+        a.word(v_mov_k(3, 4));
+        a.word(v_mov_k(4, 8)); // TMax before the loop
+        a.word(v_mov_k(8, 1)); // the flags word the harness fixture reads
+        a.branch(b1);
+        a.place(b1);
+        a.word(v_mov_reg(5, 5)); // keep the header non-empty
+        a.word(call);
+        a.word(v_mov_reg(4, 7)); // a commit-shaped write feeding the header PHI
+        a.branch(b2);
+        a.place(b2);
+        a.branch(b1);
+        a.word(0xBF81_0000); // s_endpgm (`Asm::finish` pins it; unreached)
+        let words = a.finish();
+        let why = triangle_info(&words, false)
+            .err()
+            .expect("a call inside the loop must refuse the lift");
+        assert!(why.contains("call"), "{why}");
+    }
+
+    /// NIT-1: the `CS_ComputeClosestDepth` cull pre-filter is a compare against
+    /// literal 1 on a `v_and_or_b32(..., tri_dw12, 1, ...)` result, in a
+    /// spelling the callback forms do not model. It lives where the opacity
+    /// pre-scan looks, so the pre-scan must skip it: the cull detector reads
+    /// it and the loop lifts with `CULL_NON_OPAQUE` instead of refusing to the
+    /// software walk.
+    #[test]
+    fn the_cull_prefilter_compare_is_not_read_as_an_opacity_test() {
+        let eq = vopc(0x0D2, 128 + 1, 12); // v_cmpx_eq_u32 exec, 1, v12
+        let words = traversal_program(None, Commit::Direct, false, Some(Cull::InTri(eq)));
+        let info = triangle_info_with_tri_dw12(&words, false, Some(8))
+            .expect("the cull template must lift, not refuse at the opacity pre-scan");
+        assert!(info.cull_non_opaque, "the pre-filter is CULL_NON_OPAQUE");
+        assert!(!info.cull_opaque, "the pre-filter is not CULL_OPAQUE");
+        assert!(info.callback.is_none(), "the cull template has no callback");
+    }
+
+    /// NIT-2: the same `CS_ComputeClosestDepth` cull pre-filter spelled
+    /// `v_cmpx_ne_u32 exec, 1, r` (vopc `0x0D5`) must be skipped by the
+    /// callback pre-scan exactly like the eq spelling: `nonopaque_compare`
+    /// alone would consume it as the non-opaque callback, the callback
+    /// extraction then refuses, and the loop cannot lift with its
+    /// `CULL_OPAQUE` flag.
+    #[test]
+    fn the_ne_cull_prefilter_is_not_read_as_a_callback() {
+        let ne = vopc(0x0D5, 128 + 1, 12); // v_cmpx_ne_u32 exec, 1, v12
+        let words = traversal_program(None, Commit::Direct, false, Some(Cull::InTri(ne)));
+        let info = triangle_info_with_tri_dw12(&words, false, Some(8))
+            .expect("the ne cull template must lift, not be consumed as a callback");
+        assert!(info.cull_opaque, "1 != (tri_dw12 & 1) is CULL_OPAQUE");
+        assert!(!info.cull_non_opaque, "the ne spelling is not CULL_NON_OPAQUE");
+        assert!(info.callback.is_none(), "the cull pre-filter has no callback");
+    }
+
+    /// RISK-2: the opacity pre-scan skips a cull-shaped compare regardless of
+    /// the block it sits in, but the cull detector below reads a compare only
+    /// in the same block as its `v_and_or_b32`. A compare scheduled away from
+    /// the `and_or` was therefore skipped as "not a callback" and never read
+    /// as a `CULL_*` flag; with an unconditional commit the loop then lifted
+    /// with `FORCE_OPAQUE`, silently dropping the pre-filter. A skipped
+    /// compare must only ever be one the detector reads, so these split
+    /// placements must refuse (software walk) instead.
+    #[test]
+    fn a_cull_prefilter_split_across_blocks_is_refused_not_lifted_as_opaque() {
+        // The VCC spelling, so the compare itself does not narrow EXEC and
+        // this exercises the RISK-2 miss on its own.
+        let ne = vopc(0x0C5, 128 + 1, 12); // v_cmp_ne_u32 vcc, 1, v12
+
+        // (a) `v_and_or_b32` in the loop header, the compare in tri_block.
+        let words = traversal_program(None, Commit::Direct, false, Some(Cull::AndOrInPred(ne)));
+        let why = triangle_info_with_tri_dw12(&words, false, Some(8))
+            .err()
+            .expect("a cull compare the detector cannot read must refuse, not lift as opaque");
+        assert!(why.contains("not a form this lifting recognises"), "{why}");
+
+        // (b) `v_and_or_b32` in tri_block, the compare in the accepted-hit
+        // successor.
+        let words = traversal_program(None, Commit::Direct, false, Some(Cull::CompareInAccept(ne)));
+        let why = triangle_info_with_tri_dw12(&words, false, Some(8))
+            .err()
+            .expect("a cull compare in the accept block must refuse, not lift as opaque");
+        assert!(why.contains("not a form this lifting recognises"), "{why}");
+
+        // (c) both halves together in the accepted-hit successor. The
+        // compare's shape alone is a cull pre-filter, so only the outer
+        // block-set gate of `is_tri_cull_compare` (not `tri_block`, not one
+        // of its in-loop predecessors) keeps it from being skipped as one;
+        // the cull detector never scans that block, so a skip there would
+        // lift the loop as opaque with the pre-filter dropped.
+        let words = traversal_program(None, Commit::Direct, false, Some(Cull::BothInAccept(ne)));
+        let why = triangle_info_with_tri_dw12(&words, false, Some(8))
+            .err()
+            .expect("a cull compare in the accept block must refuse, not lift as opaque");
+        assert!(why.contains("not a form this lifting recognises"), "{why}");
+    }
+
+    /// RISK-1: the opacity pre-scan must know the spellings the decoder really
+    /// emits. `s_cmp_lg_u32` is the scalar not-equal name (`s_cmp_ne_u32` never
+    /// decodes) and `s_cmpk_*` carries its literal in `imm`, not in a source.
+    #[test]
+    fn opacity_shaped_compares_cover_the_decoders_spellings() {
+        let cases: &[(&str, u32)] = &[
+            ("v_cmp_eq_u32 1", vopc(0x0C2, 128 + 1, 8)),
+            ("v_cmp_ne_u32 0", vopc(0x0C5, 128, 8)),
+            ("s_cmp_eq_u32 s0, 1", 0xBF06_8100),
+            ("s_cmp_lg_u32 s0, 1", 0xBF07_8100),
+            ("s_cmpk_eq_u32 s0, 1", 0xB480_0001),
+            ("s_cmpk_lg_u32 s0, 1", 0xB500_0001),
+        ];
+        for &(what, word) in cases {
+            let p = crate::ir::build(&words_of(&[word, 0xBF81_0000]), false, 16)
+                .unwrap_or_else(|why| panic!("{what}: ir::build: {why}"));
+            let inst = &p.blocks[0].insts[0];
+            assert_eq!(
+                super::opacity_shaped_compare(inst),
+                Some(inst.name()),
+                "{what}: the compare spelling must be recognised"
+            );
+        }
+    }
+
+    /// F4: with the dynamic `RayFlags` word live, a callback that reads a
+    /// flag value is refused (the emitter binds it to 0); one that does not
+    /// read it still lifts.
+    #[test]
+    fn a_callback_reading_the_dynamic_ray_flags_word_is_refused() {
+        let ne = vopc(0x0D5, 128 + 1, 8);
+        let reads = traversal_program(Some(ne), Commit::Cndmask, true, None);
+        let why = triangle_info(&reads, true)
+            .err()
+            .expect("the callback reads the live dynamic flags word");
+        assert!(why.contains("dynamic RayFlags word is live"), "{why}");
+
+        // The same program with the word constant (`dyn_ray_flags` unset)
+        // lifts, and so does the same dynamic word when the callback does not
+        // read it.
+        assert!(triangle_info(&reads, false).expect("constant flags lift").callback.is_some());
+        let quiet = traversal_program(Some(ne), Commit::Cndmask, false, None);
+        assert!(triangle_info(&quiet, true).expect("an unread dynamic word lifts").callback.is_some());
+    }
+
+    /// F2: the console instance dword packs the id with the instance mask,
+    /// while DXR's `InstanceID()` returns only the id. Only uses that clear
+    /// the mask byte may be substituted; anything else refuses the lift.
+    #[test]
+    fn instance_id_uses_must_stay_within_the_low_24_bits() {
+        let cases: Vec<(&str, Vec<u32>, bool)> = vec![
+            ("and 63", vec![vop2(0x01B, 1, 128 + 63, 0)], true),
+            (
+                "copy then and 63",
+                vec![v_mov_reg(1, 0), vop2(0x01B, 2, 128 + 63, 1)],
+                true,
+            ),
+            ("bfe 0..16", vop3(0x148, 1, 256, 128, 128 + 16).to_vec(), true),
+            ("bfe 24..32", vop3(0x148, 1, 256, 128 + 24, 128 + 8).to_vec(), false),
+            ("shift right 24", vec![vop2(0x016, 1, 128 + 24, 0)], false),
+            ("add", vec![vop2(0x025, 1, 256, 0)], false),
+        ];
+        for (what, uses, ok) in cases {
+            let mut a = Asm::default();
+            a.word(v_mov_k(0, 1)); // the loaded dword
+            for w in uses {
+                a.word(w);
+            }
+            a.word(0xBF81_0000);
+            let words = a.finish();
+            let p = crate::ir::build(&words_of(&words), false, 16).expect("ir::build");
+            let ir = IrIndex::build(&p);
+            let v = p.blocks[0].insts[0].write(Reg::V(0)).expect("the loaded dword");
+            assert_eq!(
+                super::instance_id_uses_are_low_24(&ir, v).is_ok(),
+                ok,
+                "{what}: the use check disagrees"
+            );
+        }
+    }
+
+    /// F2: instance dword 28 has no provable host equivalent (DXR's
+    /// `InstanceIndex()` is the TLAS position, not a stored field), so the
+    /// substitution stays refused. If it is ever re-enabled, this fails until
+    /// a proof exists.
+    #[test]
+    fn instance_index_has_no_provable_substitution() {
+        let why = super::instance_index_substitution()
+            .expect_err("instance dword 28 must stay refused");
+        assert!(why.contains("InstanceIndex"), "{why}");
+    }
+
+    /// F3: an opacity operand that is neither a constant, nor the dynamic
+    /// `RayFlags` form, nor the per-instance/geometry flags must refuse the
+    /// loop; the per-instance form removes nothing (the host's BLAS geometry
+    /// flags carry it), and it is only taken when the shifted value really is
+    /// the loaded instance descriptor's flags dword.
+    #[test]
+    fn unrecognised_dynamic_opacity_refuses_instead_of_dropping_flags() {
+        /// One `v_bfi_b32 ..., 60, ...` instance block with the given opacity
+        /// operand.
+        fn words(opacity: u16) -> Vec<u32> {
+            let mut a = Asm::default();
+            a.word(v_mov_k(0, 1)); // the cull operand
+            a.word(v_mov_k(11, 0)); // byte3 source
+            a.word(v_mov_k(12, 0)); // the unknown form's second operand
+            if opacity == 9 {
+                // v10 = v_lshrrev_b32 v10, 24, v11 (byte3 of the instance word)
+                a.word(vop2(0x016, 10, 128 + 24, 11));
+                // v9 = v_and_b32 v9, 12, v10 (the per-instance opacity bits)
+                a.word(vop2(0x01B, 9, 128 + 12, 10));
+            } else if opacity == 10 {
+                // v10 = v_add_nc_u32 v10, v11, v12 (not the byte3 form)
+                a.word(vop2(0x025, 10, 256 + 11, 12));
+            }
+            // v2 = v_mul_i32_i24 v2, 0, v0 (cull multiplier 0 -> RAY_FLAG_NONE)
+            a.word(vop2(0x009, 2, 128, 0));
+            // v3 = v_and_b32 v3, 3, v2
+            a.word(vop2(0x01B, 3, 128 + 3, 2));
+            let opacity_src: u32 = match opacity {
+                4 => 128 + 4, // the constant FORCE_OPAQUE bits
+                9 | 10 => 256 + u32::from(opacity),
+                _ => unreachable!("the test uses 4, 9 or 10"),
+            };
+            // v4 = v_or_b32 v4, opacity, v3
+            a.word(vop2(0x01C, 4, opacity_src, 3));
+            // v5 = v_lshlrev_b32 v5, 2, v4
+            a.word(vop2(0x01A, 5, 128 + 2, 4));
+            // v6 = v_bfi_b32 v6, 60, v5, v7
+            a.words2(vop3(0x14A, 6, 128 + 60, 256 + 5, 256 + 7));
+            a.word(0xBF81_0000);
+            a.finish()
+        }
+        let run = |opacity: u16, instance_word: Option<u16>| {
+            let p = crate::ir::build(&words_of(&words(opacity)), false, 16).expect("ir::build");
+            let ir = IrIndex::build(&p);
+            let loop_blocks = HashSet::from([0usize]);
+            let inst_words: HashSet<Value> = instance_word
+                .into_iter()
+                .map(|r| {
+                    p.blocks[0]
+                        .insts
+                        .iter()
+                        .find_map(|inst| inst.write(Reg::V(r)))
+                        .expect("the program defines the instance word")
+                })
+                .collect();
+            super::extract_cull_opacity_from_bfi60(&ir, &loop_blocks, &inst_words)
+        };
+
+        let constant = run(4, None).expect("constant opacity bits are recognised");
+        assert_eq!(constant.1, ray_flag::FORCE_OPAQUE, "opacity 4 is FORCE_OPAQUE");
+
+        let per_instance =
+            run(9, Some(11)).expect("per-instance opacity from the instance dword is recognised");
+        assert_eq!(per_instance.1, ray_flag::NONE, "the instance flags need no RayFlags bits");
+        assert!(per_instance.2.is_none(), "and no dynamic RayFlags word");
+
+        // The same `(x >> 24) & 12` shape over a value that is not the loaded
+        // instance dword must refuse, not lift with RAY_FLAG_NONE: the bits
+        // would be dropped. Opacity 9 shifts v11; v12 is defined but unrelated.
+        let why = run(9, Some(12))
+            .expect_err("a high-byte expression over a non-instance value must refuse");
+        assert!(why.contains("unrecognised dynamic opacity"), "{why}");
+
+        let why = run(10, Some(11)).expect_err("any other dynamic opacity must refuse the lift");
+        assert!(why.contains("unrecognised dynamic opacity"), "{why}");
+    }
+
+    /// The synthetic negative-TMin loop is read as `TMin::Value`, the arm
+    /// `emit_ray_query` clamps: `v_cmp_ge_f32 vcc, v_t, v12` with `v12 = -1.0`
+    /// in the entry block is `t >= tmin`, TMin from a pre-loop register, not
+    /// the `0 <= t` form that yields [`TMin::Zero`]. (The full lift needs a
+    /// program whose candidate site is an `image_bvh*` instruction, which no
+    /// synthetic console program here has; the emission is checked through
+    /// [`clamp_tmin`] instead.)
+    #[test]
+    fn a_negative_tmin_register_is_read_as_a_value() {
+        let words = traversal_program_tmin(TminForm::Negative, None, Commit::Direct, false, None);
+        let info = triangle_info(&words, false).expect("the negative-TMin loop is recognised");
+        assert!(
+            matches!(info.tmin, TMin::Value(_)),
+            "TMin must be the pre-loop register, not the 0 form: {:?}",
+            info.tmin
+        );
+    }
+
+    /// DXR 1.1 does not define a negative `TMin`: the value handed to
+    /// `RayQuery::TraceRayInline` must be `max(TMin, +0.0)`, in the larp
+    /// fork's exact form `select(tmin > +0.0, tmin, +0.0)`
+    /// (`target/fork-review/larp/crates/larp-shader/src/emit/rayquery.rs:568-592`).
+    /// Flipping the comparison direction (`ogt` to `olt`, so only a negative
+    /// TMin is kept) makes this test fail; so does dropping the clamp to the
+    /// raw value.
+    #[test]
+    fn the_emitted_tmin_is_clamped_to_non_negative_zero() {
+        let mut s = Shader::new(false);
+        let block = s.entry;
+        let raw = s.m.f32((-1.0f32).to_bits());
+        // The canonical `+0.0` f32 constant, interned by `(ty, bits)`: an
+        // integer zero, a register or `-0.0` is a different `V`.
+        let zero = s.m.f32(0.0f32.to_bits());
+        let clamped = clamp_tmin(&mut s, block, raw);
+        assert_ne!(clamped, raw, "the raw negative TMin must not reach the trace");
+        let (cond, kept, fallback) = s
+            .m
+            .select_operands(clamped)
+            .expect("the clamp is a select, not a max or a pass-through");
+        assert_eq!(kept, raw, "the select keeps the program's TMin where it is positive");
+        assert_eq!(fallback, zero, "and uses the canonical +0.0 f32 constant otherwise");
+        let (p, lhs, rhs) = s.m.cmp_operands(cond).expect("the select's condition is a compare");
+        assert_eq!(p, pred::OGT, "`tmin > +0.0`, not `>=` (which keeps -0.0)");
+        assert_eq!(lhs, raw, "the compare is against the program's TMin");
+        assert_eq!(rhs, zero, "and against the canonical +0.0 f32 constant");
+        assert_eq!(s.m.cmp_preds(), vec![pred::OGT], "one compare, the clamp's");
+    }
+
+    /// Pins the `TMin::Value` arm of `emit_ray_query` to the clamp: the test
+    /// above proves what [`clamp_tmin`] emits, this proves the arm calls it.
+    /// Deleting the call (the arm returning the raw TMin again) turns this
+    /// red; the pin is source text because no synthetic console program
+    /// reaches the emitter (candidates are keyed on an `image_bvh*` site).
+    #[test]
+    fn the_tmin_value_arm_calls_the_clamp() {
+        let src = include_str!("rayquery.rs");
+        let arm: String = src
+            .split("TMin::Value(v) => {")
+            .nth(1)
+            .expect("the TMin::Value arm of emit_ray_query")
+            .lines()
+            .take(6)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            arm.contains("clamp_tmin(&mut self.s, self.cur, raw)"),
+            "emit_ray_query's TMin::Value arm must clamp: {arm}"
         );
     }
 }

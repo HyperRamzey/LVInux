@@ -521,8 +521,10 @@ window's lanes, and what landed:
 - **cpubatch, switch audit** — ten new switches and four touched or referenced ones
   audited against four criteria (a docs row, read-once, an inert off path, recorded
   evidence); report `target/impl-switch-audit-report.md`. Every `LVINUX_*` name in the
-  tree now has a row (1,009 distinct; `LVINUX_MAPPING_BURST` added), the AB-following
-  list is at 54 names, and the location cells were re-pinned to the gate snapshot
+  tree now has a row (1,009 distinct at that snapshot; `LVINUX_MAPPING_BURST` added;
+  the 2026-12-10 recount finds 1,050 names in the working tree (1,009 at `d2395db2`), 989 of them runtime catalog rows), the AB-following
+  list read 54 names at that snapshot (the 2026-12-10 recount measures 80
+  macro-read names), and the location cells were re-pinned to the gate snapshot
   (`AS_POOL` `hwrt.rs:3205`, `AVX2_DIFF` `shadow.rs:4153`, `MESHLET_CHECK` `:945`,
   `TX_MISSING_OUT` `:1006`, `TLAS_FRESH` `:166`, `TITLE_AFFINITY`
   `kernel.rs:1152`, `MEMORY_REPORT` `residency.rs:907`, its row now saying the

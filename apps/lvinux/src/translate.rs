@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use lvinux_shader::emit::host::{self, Host};
 use lvinux_shader::emit::{self, validator::Validator};
 use lvinux_shader::structure::{self, Atom, LaneExit};
@@ -180,15 +180,13 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
     let cfg = lvinux_core::Config::load()?;
     lvinux_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let paths = crate::default_paths(paths)?;
-    let threads = jobs.unwrap_or(4).max(1);
+    let threads = warm_threads(jobs);
     let began = std::time::Instant::now();
-    // Resolve and validate the optional dump directory once. Doing this inside
-    // every worker iteration performs an environment lookup and repository
-    // policy check for every shader.
-    let shader_save = std::env::var_os("LVINUX_SHADER_SAVE").and_then(|dir| {
-        let path = PathBuf::from(dir);
-        lvinux_core::ensure_outside_repo(&path).ok().map(|_| path)
-    });
+    // Resolve and validate the optional dump directory once, through the
+    // policy check (the containers are game-derived) and make it, as
+    // `shader-info` does. Doing this inside every worker iteration would
+    // perform an environment lookup and policy check for every shader.
+    let shader_save = save_dir(std::env::var_os("LVINUX_SHADER_SAVE"))?;
     let done = Mutex::new(HashSet::new());
     let counts = [const { AtomicUsize::new(0) }; 5];
     for root in &paths {
@@ -253,6 +251,61 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
     Ok(())
 }
 
+/// The threads `--warm` translates on: `--jobs`, else every logical core (as
+/// `translate` and the `--jobs` help say), never fewer than one.
+fn warm_threads(jobs: Option<usize>) -> usize {
+    jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get())).max(1)
+}
+
+/// `LVINUX_SHADER_SAVE`: the folder `warm` dumps the containers it translates
+/// into, made when it is named. Refused inside a source tree (rule #1: the
+/// containers are game-derived), as `shader-info` refuses it.
+fn save_dir(value: Option<std::ffi::OsString>) -> Result<Option<PathBuf>> {
+    let Some(dir) = value else { return Ok(None) };
+    let path = PathBuf::from(dir);
+    lvinux_core::ensure_outside_repo(&path)?;
+    std::fs::create_dir_all(&path).with_context(|| format!("creating {}", path.display()))?;
+    Ok(Some(path))
+}
+
+/// The switches whose values are destinations for game-derived dumps (rule #1).
+const DUMP_SWITCHES: [&str; 5] = [
+    "LVINUX_EMIT_DUMP",
+    "LVINUX_DUMP_MATCH",
+    "LVINUX_FAIL_DUMP",
+    "LVINUX_EMIT_OUT",
+    "LVINUX_SHADER_CENSUS",
+];
+
+/// Refuses a dump destination inside a source tree before anything is written
+/// to it. `value` is the switch's value as it came: `LVINUX_DUMP_MATCH` is
+/// `<dir>;<texts>`, the others name a directory or a file.
+fn checked_output(var: &str, value: &std::ffi::OsStr) -> Result<()> {
+    let value = value.to_string_lossy();
+    let path = if var == "LVINUX_DUMP_MATCH" {
+        // `<dir>;<texts>`: the folder before the `;` is what is written, and
+        // without a `;` the switch names no folder and writes nothing.
+        match value.split_once(';') {
+            Some((dir, _)) => Path::new(dir),
+            None => return Ok(()),
+        }
+    } else {
+        // The others name a directory or a file as they came, `;` and all.
+        Path::new(value.as_ref())
+    };
+    lvinux_core::ensure_outside_repo(path).with_context(|| format!("{var} ({})", path.display()))
+}
+
+/// Checks every dump switch that names a destination, as `run` reads them.
+fn check_outputs(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> Result<()> {
+    for var in DUMP_SWITCHES {
+        if let Some(value) = get(var) {
+            checked_output(var, &value)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn run(
     paths: Vec<PathBuf>,
     validate: bool,
@@ -260,10 +313,9 @@ pub fn run(
     list: bool,
     jobs: Option<usize>,
 ) -> Result<()> {
-    // Dumped shaders and validator reports are game-derived (rule #1).
-    if let Some(dir) = std::env::var_os("LVINUX_EMIT_DUMP") {
-        lvinux_core::ensure_outside_repo(Path::new(&dir))?;
-    }
+    // Dumped shaders and reports are game-derived (rule #1): refuse a
+    // source-tree destination before the walk writes anything there.
+    check_outputs(|name| std::env::var_os(name))?;
     let paths = crate::default_paths(paths)?;
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
@@ -817,6 +869,16 @@ fn translate_programs(
         t.programs += 1;
         match lvinux_shader::spill::build(&p) {
             Ok(program) => {
+                // The run-time path's pixel-form stage, applied at the same
+                // point: a pixel program without its kills' early-outs
+                // (`emit::translate_plain`,
+                // crates/lvinux-shader/src/emit/mod.rs:1064:
+                // `let p = pixel_form(crate::spill::build(&native)?, native.stage);`).
+                // Structure, resources, I/O and emission below see that form, as
+                // the run-time path's do, so the census and `LVINUX_EMIT_OUT` are
+                // of it, not of the raw kill form. Two run-time steps stay out of
+                // scope here: the water-tile rewrite and the FIRST_HALF retry.
+                let program = emit::pixel_form(program, p.stage);
                 t.translated += 1;
                 t.instructions += program.blocks.iter().map(|b| b.insts.len()).sum::<usize>();
                 // Per-lane descriptors are traced on the per-lane form; its
@@ -1279,6 +1341,227 @@ mod tests {
                 Some(lvinux_core::PolicyError::InsideRepo { .. })
             ),
             "{err}"
+        );
+    }
+
+    /// Every dump switch that names a destination is refused inside the source
+    /// tree: what they write is game-derived (rule #1).
+    #[test]
+    fn game_derived_dump_destinations_are_refused_inside_the_repository() {
+        let inside = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("dumps");
+        for var in super::DUMP_SWITCHES {
+            let get = |key: &str| (key == var).then(|| inside.clone().into_os_string());
+            if var == "LVINUX_DUMP_MATCH" {
+                // `LVINUX_DUMP_MATCH` writes only with `<dir>;<texts>`: a bare
+                // value names no folder (its `;` form is checked below).
+                assert!(super::check_outputs(get).is_ok(), "a bare DUMP_MATCH writes nothing");
+            } else {
+                assert!(
+                    super::check_outputs(get).is_err(),
+                    "{var} inside the tree was accepted"
+                );
+            }
+        }
+        // `LVINUX_DUMP_MATCH` carries the match texts after the folder's `;`.
+        let spec = format!("{};*", inside.display());
+        let get = |key: &str| (key == "LVINUX_DUMP_MATCH").then(|| spec.clone().into());
+        assert!(
+            super::check_outputs(get).is_err(),
+            "DUMP_MATCH's folder is the part before its `;`"
+        );
+        let outside = std::env::temp_dir().join("lvinux-translate-dumps");
+        let get = |key: &str| (key == "LVINUX_EMIT_DUMP").then(|| outside.clone().into_os_string());
+        assert!(super::check_outputs(get).is_ok());
+    }
+
+    /// A warm dump folder inside the source tree is an error, not a silent
+    /// no-op, and nothing is made for it (`shader-info` is the same).
+    #[test]
+    fn a_warm_save_folder_inside_the_repository_is_refused() {
+        let inside = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("shader-save-not-made");
+        let err = super::save_dir(Some(inside.clone().into_os_string())).unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref(),
+                Some(lvinux_core::PolicyError::InsideRepo { .. })
+            ),
+            "{err}"
+        );
+        assert!(!inside.exists(), "a refused folder must not be made");
+        assert!(super::save_dir(None).unwrap().is_none());
+        let outside = std::env::temp_dir().join(format!("lvinux-warm-save-{}", std::process::id()));
+        assert_eq!(
+            super::save_dir(Some(outside.clone().into_os_string())).unwrap(),
+            Some(outside.clone())
+        );
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    /// The warm-up's default worker count is the one `--jobs` documents
+    /// ("every logical core"), not a fixed four.
+    #[test]
+    fn warm_translates_on_every_logical_core_by_default() {
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+        assert_eq!(super::warm_threads(None), cores.max(1));
+        assert_eq!(super::warm_threads(Some(3)), 3);
+        assert_eq!(super::warm_threads(Some(0)), 1);
+    }
+
+    /// The offline walk applies the run-time path's pixel-form stage.
+    /// `emit::translate_plain` puts the built program through `emit::pixel_form`
+    /// before structuring (crates/lvinux-shader/src/emit/mod.rs:1064), leaving
+    /// the console kill's early-out out; the walk has to do the same, so what it
+    /// counts and emits is of that form, not of the raw kill form. The run-time
+    /// path's water-tile rewrite and FIRST_HALF retry are out of scope here.
+    #[test]
+    fn the_offline_walk_emits_a_pixel_program_in_the_run_time_form() {
+        use lvinux_shader::native::StageIo;
+        use lvinux_shader::{
+            Container, FourCC, HwStage, NativeProgram, emit, io, ir, resource, structure,
+        };
+
+        // The kill shape of `PS_Textured_Eight`, as `emit`'s own
+        // `a_pixel_kill_keeps_its_quads` builds it: live, whole-quad mode, the
+        // lanes to kill, the `s_andn2` + `s_cbranch_scc0` early-out to the null
+        // export, and the exports the shading lanes reach.
+        let words = [
+            0x7E06_02F2u32, // 0:  v_mov_b32 v3, 1.0
+            0x7E10_0280,    // 4:  v_mov_b32 v8, 0
+            0xBE86_037E,    // 8:  s_mov_b32 s6, exec_lo            (live)
+            0xBEFE_097E,    // 12: s_wqm_b32 exec_lo, exec_lo
+            0x7C28_10F2,    // 16: v_cmpx_gt_f32 exec_lo, 1.0, v8   (the lanes to kill)
+            0x8A06_7E06,    // 20: s_andn2_b32 s6, s6, exec_lo
+            0xBF84_0007,    // 24: s_cbranch_scc0 -> 56             (no lane left)
+            0xBE81_0906,    // 28: s_wqm_b32 s1, s6
+            0x877E_017E,    // 32: s_and_b32 exec_lo, exec_lo, s1
+            0xF800_100F,    // 36: exp mrt0, v3, v3, v3, v3
+            0x0303_0303,
+            0xF800_181F, // 44: exp mrt1, v3, v3, v3, v3 done vm
+            0x0303_0303,
+            0xBF81_0000, // 52: s_endpgm
+            0xBEFE_0306, // 56: s_mov_b32 exec_lo, s6
+            0xF800_1890, // 60: exp null off, off, off, off done vm
+            0x0000_0000,
+            0xBF81_0000, // 68: s_endpgm
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 16,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Ps {
+                inputs: vec![],
+                input_addr: 0,
+                db_shader_control: 0,
+                patches: vec![],
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        // The output signature `emit` reads: two `SV_Target` rows, in the bytes
+        // `emit`'s own tests write with the crate-private `container::signature`.
+        let targets = |rows: u32| -> Vec<u8> {
+            let name_at = 8 + 32 * rows;
+            let mut out = Vec::new();
+            out.extend(rows.to_le_bytes());
+            out.extend(8u32.to_le_bytes());
+            for row in 0..rows {
+                for v in [0, name_at, row, 64, 3, row] {
+                    out.extend(v.to_le_bytes());
+                }
+                out.extend([0x0f, 0x0f, 0, 0]);
+                out.extend(0u32.to_le_bytes());
+            }
+            out.extend(b"SV_Target\0");
+            out
+        };
+        let bytes = lvinux_shader::dxbc::build(&[(FourCC::OSG1, &targets(2))]);
+        let container = Container::parse(&bytes).unwrap();
+
+        let raw = lvinux_shader::spill::build(&native).unwrap();
+        assert!(
+            raw.blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .any(|i| i.name() == "s_cbranch_scc0"),
+            "the fixture's early-out"
+        );
+        assert_eq!(native.stage, HwStage::Ps, "the fixture is a pixel program");
+        let formed = emit::pixel_form(raw.clone(), native.stage);
+        let insts = |p: &ir::Program| p.blocks.iter().map(|b| b.insts.len()).sum::<usize>();
+        assert!(insts(&formed) < insts(&raw), "the pixel form drops the early-out");
+
+        // The run-time path's module for the same program: the body of
+        // `emit::translate_plain` from the built program on.
+        let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
+        let emitted = |p: &ir::Program| -> Option<emit::HostShader> {
+            let st = structure::structure(p).ok()?;
+            let res = resource::track(p, &native.layout, native.stage, Some(&st)).ok()?;
+            let io = io::raise(p, &native).ok()?;
+            emit::with_program(&hash, || emit::emit(&container, &native, p, &st, &io, &res)).ok()
+        };
+        let expected = emitted(&formed).expect("the run-time form translates");
+
+        // The offline walk, keeping the emitted shader as `LVINUX_PAIRS` does.
+        let pairs = [("offline-pixel-form".to_owned(), "offline-pixel-form".to_owned())];
+        let keep = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut checks = super::Checks {
+            pairs: &pairs,
+            keep: Some(keep.clone()),
+            validator: None,
+            host: None,
+        };
+        let mut t = super::Tally::default();
+        super::translate_programs(
+            &container,
+            &bytes,
+            vec![native.clone()],
+            &|| "offline-pixel-form".to_owned(),
+            &mut t,
+            &mut checks,
+        );
+        let kept = super::lock(&keep);
+        let (_, got, _) = kept.first().expect("the walk emitted the fixture");
+        assert_eq!(got, &expected, "the walk emitted the run-time form's module");
+        assert_eq!(t.instructions, insts(&formed), "the tally counted the pixel form");
+        // The pre-fix form is a different module, so the equality above
+        // discriminates (the walk without the transform emits that one).
+        assert_ne!(
+            emitted(&raw).map(|s| s.dxil),
+            Some(expected.dxil.clone()),
+            "the pre-fix form is a different module"
+        );
+
+        // The pixel form is the program's stage, not a constant: the same words
+        // in a non-pixel program keep their early-out. A walk that passed
+        // `HwStage::Ps` instead of `p.stage` would drop it and tally the shorter
+        // form, so this counts the words as they are.
+        drop(kept);
+        let mut vs = native.clone();
+        vs.stage = HwStage::Vs;
+        vs.io = StageIo::Vs {
+            inputs: vec![],
+            outputs: vec![],
+        };
+        let mut vs_checks = super::Checks {
+            pairs: &pairs,
+            keep: None,
+            validator: None,
+            host: None,
+        };
+        let mut vs_t = super::Tally::default();
+        super::translate_programs(
+            &container,
+            &bytes,
+            vec![vs],
+            &|| "offline-non-pixel".to_owned(),
+            &mut vs_t,
+            &mut vs_checks,
+        );
+        assert_eq!(
+            vs_t.instructions,
+            insts(&raw),
+            "a non-pixel program keeps its early-out"
         );
     }
 }

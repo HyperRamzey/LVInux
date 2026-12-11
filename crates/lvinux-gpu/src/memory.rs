@@ -106,7 +106,8 @@ const PACKED: u64 = 64 << 20;
 const YOUNG: u64 = 4;
 /// Free pages there are, at least, when a list is recorded.
 const SPARE: usize = 1024;
-/// A packed structure not named for so many frames is another one.
+/// A packed structure not named for so many frames has its pages taken again
+/// at a submission ([`Memory::land`]): the title may have written them since.
 const AGAIN: u64 = 8;
 /// From a root view; from one that is written (a structure being built).
 const VIEW: u64 = 256 << 10;
@@ -171,6 +172,11 @@ struct Held {
     /// them alone.
     owners: u32,
     theirs: bool,
+    /// Claims ([`Claim`]) of pending submissions that map it, and have not
+    /// been given up: a page one maps stays in the book, even with no owner,
+    /// until its claim is given up — the submission it was mapped for reads
+    /// it.
+    claims: u32,
 }
 
 /// A packed structure the builder came to.
@@ -180,6 +186,12 @@ struct Packed {
     len: u64,
     /// Its first two dwords in title memory.
     header: u64,
+    /// The pages it is an owner of: those of its range `land` gave a place or
+    /// found held already, in page order. A page of its range that was not
+    /// there at submission (`place` failed) is not its own: [`let_go`] must
+    /// not count an owner off it when the structure leaves, or a page
+    /// another structure holds would be given back under it.
+    owned: Vec<u64>,
 }
 
 struct Memory {
@@ -397,6 +409,168 @@ pub(crate) struct Ready {
     pub(crate) faults: u64,
     /// The view heap slot of the null view; copy `n`'s view is `n` further.
     pub(crate) base: u32,
+}
+
+/// `page` leaves the book: its place in its arena goes back to `free`. False
+/// if it was not held. The directory entry is the caller's to clear.
+fn give_back(pages: &mut HashMap<u64, Held>, free: &mut Vec<(usize, usize)>, page: u64) -> bool {
+    let Some(held) = pages.remove(&page) else { return false };
+    free.push((held.copy, held.at));
+    true
+}
+
+/// One owner fewer on each page of the packed structure `[address, address +
+/// len)` that is the structure's own (`owned`, the pages `land` registered
+/// for it, in page order; a page of its range it could not place, and that
+/// another structure holds, is not). A page whose last owner it was, that is
+/// held for structures alone (`theirs`), that no claim of a pending
+/// submission maps (`claims`, a later list may still read it), and that the
+/// structure taking its place does not cover (`kept`; `None`: nothing does)
+/// leaves the book, and its place goes back to `free`. The pages given back,
+/// in order; the caller clears their directory entries.
+fn let_go(
+    pages: &mut HashMap<u64, Held>,
+    free: &mut Vec<(usize, usize)>,
+    address: u64,
+    len: u64,
+    owned: &[u64],
+    kept: Option<u64>,
+) -> Vec<u64> {
+    let mut gone = Vec::new();
+    for page in address / PAGE..=(address + len - 1) / PAGE {
+        // A page `land` could not give a place (its free list empty, or the
+        // page not there at submission) counted no owner for this structure,
+        // so this structure's departure must not count one off it: another
+        // structure's page would be given back under it.
+        if owned.binary_search(&page).is_err() {
+            continue;
+        }
+        let unowned = {
+            let Some(held) = pages.get_mut(&page) else { continue };
+            held.owners = held.owners.saturating_sub(1);
+            held.owners == 0 && held.theirs && held.claims == 0 && kept.is_none_or(|kept| page > kept)
+        };
+        if unowned && give_back(pages, free, page) {
+            gone.push(page);
+        }
+    }
+    gone
+}
+
+/// One claim fewer on each page a dead claim ([`Claim`]) mapped, and a page
+/// no claim maps any more, that no structure owns and that is held for
+/// structures alone leaves the book; its place goes back to `free`. A page
+/// another list's claim still maps stays — that submission reads it, and
+/// giving it back would clear the directory entry it reads (one list's reset
+/// must not take what another live list claimed for its pending submission).
+/// The pages given back, in order.
+fn release_claims(pages: &mut HashMap<u64, Held>, free: &mut Vec<(usize, usize)>, claimed: &[u64]) -> Vec<u64> {
+    let mut gone = Vec::new();
+    for &page in claimed {
+        let unowned = {
+            let Some(held) = pages.get_mut(&page) else { continue };
+            held.claims = held.claims.saturating_sub(1);
+            held.claims == 0 && held.owners == 0 && held.theirs
+        };
+        if unowned && give_back(pages, free, page) {
+            gone.push(page);
+        }
+    }
+    gone
+}
+
+/// The held pages of the packed structure's range that it does not own yet
+/// get one owner more and their place in its `owned` (which stays in page
+/// order): a page `land` could not place when the structure landed, that
+/// `ready` mapped since, is one. The pages adopted. Pure, for testing.
+fn adopt_pages(pages: &mut HashMap<u64, Held>, packed: &mut Packed, address: u64) -> usize {
+    let len = packed.len;
+    if len == 0 {
+        return 0;
+    }
+    let mut adopted = 0;
+    for page in address / PAGE..=(address + len - 1) / PAGE {
+        let Err(at) = packed.owned.binary_search(&page) else { continue };
+        if let Some(held) = pages.get_mut(&page) {
+            held.owners += 1;
+            packed.owned.insert(at, page);
+            adopted += 1;
+        }
+    }
+    adopted
+}
+
+/// What a `land` finds at the address it was given, among the structures it
+/// knows ([`known_again`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Known {
+    /// The structure it knew, named within [`AGAIN`] frames: `ready` brought
+    /// its pages, and none needs taking again.
+    Just,
+    /// The structure it knew, named after a longer gap: its pages are taken
+    /// again at the submission, as they were before the quick path existed.
+    Again,
+    /// A different structure at the address: the caller replaces the old one.
+    Other,
+    /// Nothing known there: the caller adds the structure.
+    None,
+}
+
+/// What `land` does about a structure it already knows at `address`, by the
+/// header title memory has there now: the structure is marked named this
+/// frame, and one whose header is unchanged adopts any page of its range
+/// `ready` mapped since it landed — one `place` had no room for when it did,
+/// or a page that was not there then — however long the gap since it was
+/// last named. A structure named again after many frames is still the
+/// structure that owns what it placed; without the adoption the hole stays
+/// held for nothing and `gone` never gives it back. Pure, for testing.
+fn known_again(
+    packed: &mut HashMap<u64, Packed>,
+    pages: &mut HashMap<u64, Held>,
+    address: u64,
+    header: u64,
+    frame: u64,
+) -> Known {
+    let Some(known) = packed.get_mut(&address) else { return Known::None };
+    let same = known.header == header;
+    let soon = known.frame.saturating_add(AGAIN) >= frame;
+    known.frame = frame;
+    if !same {
+        return Known::Other;
+    }
+    adopt_pages(pages, known, address);
+    if soon { Known::Just } else { Known::Again }
+}
+
+/// The claims given up: the structure's address, and the pages each mapped.
+/// A leaf lock: a claim is dropped under its list's deferred lock (`HostList::
+/// reset`), and nothing takes that lock while holding this one.
+static ABANDONED: Mutex<Vec<(u64, Vec<u64>)>> = Mutex::new(Vec::new());
+
+/// A claim is given up: its counts are dropped, and the pages no claim and no
+/// structure holds go back, when the queue is next drained
+/// ([`Memory::drain_abandoned`]).
+fn abandoned(address: u64, pages: Vec<u64>) {
+    if !pages.is_empty() {
+        ABANDONED.lock().unwrap_or_else(|e| e.into_inner()).push((address, pages));
+    }
+}
+
+/// The pages [`Memory::ready`] claimed for a packed structure's deferred
+/// `land`: one claim on each of its range it mapped or found held. Dropped —
+/// by the list's reset or drop before its submission, or by the submission's
+/// `land` having run — it gives the claim up ([`release_claims`]): a page a
+/// structure owns stays for it, and one no claim maps any more is not left
+/// held for nothing.
+struct Claim {
+    at: u64,
+    pages: Vec<u64>,
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        abandoned(self.at, std::mem::take(&mut self.pages));
+    }
 }
 
 impl Memory {
@@ -637,7 +811,7 @@ impl Memory {
 
     /// `page` is held at `at` in the arena that is `copy`.
     fn hold(&mut self, page: u64, at: usize, copy: usize) {
-        self.pages.insert(page, Held { at, copy, taken: 0, looked: u64::MAX, born: self.frame, owners: 0, theirs: false });
+        self.pages.insert(page, Held { at, copy, taken: 0, looked: u64::MAX, born: self.frame, owners: 0, theirs: false, claims: 0 });
         self.order.push(page);
         fill(self.entry(page), copy, at as u64 - self.copies[copy].span().0);
     }
@@ -645,8 +819,15 @@ impl Memory {
     /// Give `page`'s arena place back and clear its directory entry.
     fn release(&mut self, page: u64) {
         self.fault_held.forgot(page);
-        let Some(held) = self.pages.remove(&page) else { return };
-        self.free.push((held.copy, held.at));
+        if give_back(&mut self.pages, &mut self.free, page) {
+            self.clear(page);
+        }
+    }
+
+    /// A page given back reads empty in the directory, and the write is
+    /// told.
+    fn clear(&mut self, page: u64) {
+        self.fault_held.forgot(page);
         // SAFETY: an entry of the directory, under the mutex.
         unsafe { self.entry(page).write_volatile(0) };
         // The directory is owned memory ([`Memory::new`]): every write of it
@@ -655,23 +836,57 @@ impl Memory {
         crate::watch::owner_wrote(self.entry(page) as usize, 8);
     }
 
+    /// A claim's pages are given up ([`Claim`]): one claim fewer on each. A
+    /// structure still there (only the list was reset, or the structure was
+    /// named again since) first takes the pages of its range as its own, as
+    /// [`Memory::adopt`] gives them to it: its `gone` gives them back. A page
+    /// another claim still maps stays, and one no claim and no structure
+    /// holds leaves the book ([`release_claims`]).
+    fn abandon(&mut self, address: u64, claimed: &[u64]) {
+        if self.packed.contains_key(&address) {
+            self.adopt(address);
+        }
+        for page in release_claims(&mut self.pages, &mut self.free, claimed) {
+            self.clear(page);
+        }
+    }
+
+    /// Claims given up ([`Claim`]) are counted off now. Once a frame, and at
+    /// each `land`.
+    fn drain_abandoned(&mut self) {
+        let gone = {
+            let mut queue = ABANDONED.lock().unwrap_or_else(|e| e.into_inner());
+            if queue.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *queue)
+        };
+        for (address, pages) in gone {
+            self.abandon(address, &pages);
+        }
+    }
+
+    /// [`adopt_pages`] for the packed structure at `address`: its `gone` or
+    /// `replaced` gives the pages back, as it does the rest of its own.
+    fn adopt(&mut self, address: u64) {
+        let Some(packed) = self.packed.get_mut(&address) else { return };
+        adopt_pages(&mut self.pages, packed, address);
+    }
+
     /// The packed structure at `address` is gone: the pages it alone had are
     /// given back.
     fn gone(&mut self, address: u64) {
         let Some(packed) = self.packed.remove(&address) else { return };
-        for page in address / PAGE..=(address + packed.len - 1) / PAGE {
-            let Some(held) = self.pages.get_mut(&page) else { continue };
-            held.owners = held.owners.saturating_sub(1);
-            if held.owners == 0 && held.theirs {
-                self.release(page);
-            }
+        for page in let_go(&mut self.pages, &mut self.free, address, packed.len, &packed.owned, None) {
+            self.clear(page);
         }
         self.stats.gone += 1;
     }
 
     /// Faulted pages the builder may still store to stay: those of a packed
-    /// structure, and ones taken or looked at in the last [`YOUNG`] frames.
-    /// The rest go back oldest first until the budget is met.
+    /// structure, those a claim of a pending submission maps, and ones taken
+    /// or looked at in the last [`YOUNG`] frames. The rest go back oldest
+    /// first until the budget is met.
     fn retire_faults(&mut self) {
         let frame = self.frame;
         let pages = &self.pages;
@@ -679,6 +894,7 @@ impl Memory {
             pages.get(&page).is_some_and(|held| {
                 held.owners != 0
                     || held.theirs
+                    || held.claims != 0
                     || held.born.saturating_add(YOUNG) >= frame
                     || held.looked.saturating_add(YOUNG) >= frame
             })
@@ -689,8 +905,9 @@ impl Memory {
     }
 
     /// The packed structure at `address` gave way to another one at the same
-    /// address ([`Memory::land`]): as [`Memory::gone`], but its pages stay
-    /// where they are, and the new structure takes them as they are.
+    /// address ([`Memory::land`]): as [`Memory::gone`], but the pages the
+    /// new structure covers (`len` bytes from `address`) stay where they
+    /// are, and it takes them as they are.
     ///
     /// Given back and placed again, they would go to other places in the
     /// arenas (the free list hands them out last-in first), while the
@@ -701,13 +918,16 @@ impl Memory {
     /// then walk packed bytes as nodes until their iteration limit: frames
     /// of seconds, for as long as such a structure stays in the scene (seen
     /// when streaming in fast, where new structures often reuse the
-    /// addresses of ones streamed out).
-    fn replaced(&mut self, address: u64) {
+    /// addresses of ones streamed out). The pages past the new structure's
+    /// last one are not covered by it: they are given back as [`Memory::gone`]
+    /// gives its own back, so a structure that shrank in place does not keep
+    /// arena places and the page budget for pages nothing reads.
+    fn replaced(&mut self, address: u64, len: u64) {
         let Some(packed) = self.packed.remove(&address) else { return };
-        for page in address / PAGE..=(address + packed.len - 1) / PAGE {
-            if let Some(held) = self.pages.get_mut(&page) {
-                held.owners = held.owners.saturating_sub(1);
-            }
+        // The new structure's last page: `land` re-owns every page up to it.
+        let kept = (address + len - 1) / PAGE;
+        for page in let_go(&mut self.pages, &mut self.free, address, packed.len, &packed.owned, Some(kept)) {
+            self.clear(page);
         }
         self.stats.gone += 1;
     }
@@ -871,14 +1091,25 @@ impl Memory {
     /// outside buffers, in the order of its copies: what title memory has
     /// there now goes up. When the dispatch is recorded it may not be there
     /// yet: the title's queue waits for its streaming. (Nothing is asked of
-    /// the write watch here: the submission's asking stands.)
+    /// the write watch here: the submission's asking stands.) The pages
+    /// [`Memory::ready`] claimed of it are given up by the claim's drop
+    /// ([`Memory::abandon`]); a page another pending claim maps is not
+    /// touched.
     fn land(&mut self, address: u64) {
+        // Claims given up since the last land are counted off first: they
+        // may be this structure's.
+        self.drain_abandoned();
         let page = address / PAGE;
         if !page_there(page) {
+            // The page is gone: what `ready` claimed of it belongs to no
+            // structure. The claim's drop gives its pages up (another live
+            // claim's pages stay for its submission).
             return;
         }
         let Some((len, header)) = self.packed_at(address) else {
-            // Anything else: what came since its page was first taken.
+            // Anything else: what came since its page was first taken. (The
+            // claimed pages stay mapped: this submission reads that address,
+            // and giving them back would clear what it reads.)
             for page in page..=(address + VIEW - 1) / PAGE {
                 if self.pages.get(&page).is_some_and(|h| h.born + YOUNG >= self.frame) {
                     self.take(page, 0, PAGE as usize, false);
@@ -886,19 +1117,20 @@ impl Memory {
             }
             return;
         };
-        if let Some(known) = self.packed.get_mut(&address) {
-            let soon = known.frame + AGAIN >= self.frame;
-            known.frame = self.frame;
-            if known.header == header && soon {
-                return;
-            }
-            if known.header != header {
-                self.replaced(address);
-            }
+        match known_again(&mut self.packed, &mut self.pages, address, header, self.frame) {
+            // The quick path: `ready` brought every page, and a page mapped
+            // since the structure landed (one `place` had no room for) was
+            // adopted — it is the structure's now, however many frames
+            // passed since it was last named.
+            Known::Just => return,
+            // Named after a longer gap: its pages are taken again below, as
+            // they were before the quick path existed.
+            Known::Again => {}
+            Known::Other => self.replaced(address, len),
+            Known::None => {}
         }
         let last = (address + len - 1) / PAGE;
         if !self.packed.contains_key(&address) {
-            self.packed.insert(address, Packed { frame: self.frame, len, header });
             // `replaced` took the structure out of `packed` but left its
             // address listed ([`Memory::look_again`] is what drops a listed
             // address): a structure replaced in place must not be listed
@@ -907,6 +1139,12 @@ impl Memory {
             if self.packed_listed.insert(address) {
                 self.packed_order.push(address);
             }
+            // The pages it is an owner of: those given a place now, and those
+            // already held. A page `place` cannot take (no free place, or not
+            // there at submission) is not its own: [`let_go`] must not count
+            // an owner off it, or a page another structure holds would be
+            // given back under it.
+            let mut owned = Vec::new();
             for page in page..=last {
                 let new = self.copy_of(page).is_none();
                 if new && !self.place(page) {
@@ -915,8 +1153,10 @@ impl Memory {
                 if let Some(held) = self.pages.get_mut(&page) {
                     held.owners += 1;
                     held.theirs |= new;
+                    owned.push(page);
                 }
             }
+            self.packed.insert(address, Packed { frame: self.frame, len, header, owned });
             self.stats.packed_bytes += len;
         }
         for page in page..=last {
@@ -1393,6 +1633,9 @@ pub(crate) fn ready(
     if m.frame != frame {
         m.frame = frame;
         m.refused.clear();
+        // Claims a reset list dropped ([`Claim`]) give their pages back
+        // before the fault budget is spent or the structures are looked at.
+        m.drain_abandoned();
         m.take_faults();
         m.look_again();
         m.report();
@@ -1443,6 +1686,9 @@ pub(crate) fn ready(
     for &at in addresses.iter().filter(|&&a| a >= 1 << 32) {
         // (Several structures to a page.)
         let mut packed = false;
+        // The pages claimed for the structure at `at` below: what its claim
+        // gives up if its `land` never runs.
+        let mut claimed = Vec::new();
         if builds
             && list.first_use(usize::MAX - (3 << 33) - (at >> 8) as usize)
             && crate::shadow::in_buffer(at, 1).is_none()
@@ -1455,18 +1701,27 @@ pub(crate) fn ready(
                 for page in at / PAGE..=(at + len - 1) / PAGE {
                     let new = m.copy_of(page).is_none();
                     if m.map(page)
-                        && new
                         && let Some(held) = m.pages.get_mut(&page)
                     {
-                        held.theirs = true;
+                        held.theirs |= new;
+                        held.claims += 1;
+                        claimed.push(page);
                     }
                 }
                 m.bring(at / PAGE, (at + len - 1) / PAGE + 1);
             }
+            // The pages claimed above are the structure's until its `land`
+            // adopts them. A list reset (or dropped) before its submission
+            // drops this work, and with it the claim: one claim fewer on each
+            // page, and those no other claim maps and no structure owns go
+            // back when the dropped claim is drained
+            // ([`Memory::drain_abandoned`]). A page another live list's
+            // claim maps stays: that list's submission reads it.
+            let claim = Claim { at, pages: claimed };
             list.defer_host(move || {
                 let _timed = timing::Timed::new(&timing::LAND);
                 if let Some(m) = take().as_mut() {
-                    m.land(at);
+                    m.land(claim.at);
                 }
             });
             m.bring_up(list);
@@ -1908,6 +2163,332 @@ mod tests {
         assert_eq!(packed_len(header(0x8102_0007, 5)), None);
         assert_eq!(packed_len(header(0x8102_0006, 0)), None);
         assert_eq!(packed_len(header(0x8102_0006, 1 << 21)), None);
+    }
+
+    /// A packed structure replaced in place by a shorter one gives back the
+    /// pages only the old one had: they leave `pages` and their places return
+    /// to `free`, so the page budget and the arena places are recovered. The
+    /// pages the new structure covers stay where they are (and no longer
+    /// count an owner until `land` re-owns them), the pages given back are
+    /// not in the book for a later `gone` to count again, and a structure
+    /// that grows again at the address takes them from the free list.
+    #[test]
+    fn a_shorter_structure_gives_back_the_pages_it_alone_had() {
+        let address = 1 << 32;
+        let first = address / PAGE;
+        let held = |n: u64| Held {
+            at: 0x1000 * n as usize,
+            copy: 0,
+            taken: 0,
+            looked: u64::MAX,
+            born: 0,
+            owners: 1,
+            theirs: true,
+            claims: 0,
+        };
+        // Four pages, all of them the old structure's alone, each with a
+        // place in its arena.
+        let mut pages: HashMap<u64, Held> = (0..4).map(|n| (first + n, held(n))).collect();
+        let owned = [first, first + 1, first + 2, first + 3];
+        let mut free = Vec::new();
+        // `land` replaces it with a structure two pages long: the two pages
+        // past the new structure's last one are only the old one's.
+        let gone = let_go(&mut pages, &mut free, address, 4 * PAGE, &owned, Some(first + 1));
+        assert_eq!(gone, [first + 2, first + 3]);
+        assert_eq!(free, [(0, 0x2000), (0, 0x3000)]);
+        assert!(!pages.contains_key(&(first + 2)) && !pages.contains_key(&(first + 3)));
+        // The pages the new structure covers are still held (with no owner
+        // until `land` re-owns them), as it takes them where they are.
+        for page in first..=first + 1 {
+            let held = pages.get(&page).expect("the new structure's page stays");
+            assert_eq!((held.owners, held.theirs), (0, true));
+            pages.get_mut(&page).expect("kept").owners += 1;
+        }
+        // A structure that grows again at the address takes the two pages it
+        // no longer has from the free list (`land`'s `place`) and owns them.
+        for page in first + 2..=first + 3 {
+            let (copy, at) = free.pop().expect("the page's place came back");
+            pages.insert(page, Held { at, copy, taken: 0, looked: u64::MAX, born: 0, owners: 1, theirs: true, claims: 0 });
+        }
+        assert!(free.is_empty());
+        // A later `gone` of the structure gives back exactly its four pages:
+        // the pages given back before are not in the book to be counted or
+        // underflowed again.
+        let gone = let_go(&mut pages, &mut free, address, 4 * PAGE, &owned, None);
+        assert_eq!(gone, [first, first + 1, first + 2, first + 3]);
+        assert!(pages.is_empty());
+        assert_eq!(free.len(), 4);
+    }
+
+    /// A page of a structure's range that `land` could not give a place (its
+    /// free list was empty, or the page was not there at submission) is not
+    /// its own: it counted no owner on it, so its departure must not count
+    /// one off, and another structure holding the page keeps it. The old
+    /// range walk gave that page back while the other structure was live,
+    /// and an in-place replacement left one owner where there were two.
+    #[test]
+    fn a_page_a_structure_could_not_place_is_not_its_own() {
+        let address = 1 << 32;
+        let first = address / PAGE;
+        let held = |n: u64| Held {
+            at: 0x1000 * n as usize,
+            copy: 0,
+            taken: 0,
+            looked: u64::MAX,
+            born: 0,
+            owners: 1,
+            theirs: true,
+            claims: 0,
+        };
+        // Structure A landed over first..=first+2; first+1 had no place then,
+        // so only the other two are its own. B later took first+1 and holds
+        // it alone.
+        let owned = [first, first + 2];
+        let three = || {
+            let mut pages = HashMap::new();
+            for n in 0..3 {
+                pages.insert(first + n, held(n));
+            }
+            pages
+        };
+        let mut pages = three();
+        let mut free = Vec::new();
+        // A streams out: its two pages go back, B's page is not touched.
+        let gone = let_go(&mut pages, &mut free, address, 3 * PAGE, &owned, None);
+        assert_eq!(gone, [first, first + 2]);
+        assert_eq!(free.len(), 2);
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[&(first + 1)].owners, 1, "B's page keeps its owner");
+
+        // A′ replaces A in place over the same pages: A's own two are given
+        // up but stay for A′, and B's page takes A′'s owner beside B's (the
+        // old walk left the true two at one).
+        let mut pages = three();
+        let mut free = Vec::new();
+        let gone = let_go(&mut pages, &mut free, address, 3 * PAGE, &owned, Some(first + 2));
+        assert_eq!(gone, [], "the pages A′ covers stay where they are");
+        // `land` re-owns what the new structure covers; B's page is already
+        // held, so it takes an owner without a place.
+        for page in first..=first + 2 {
+            pages.get_mut(&page).expect("covered").owners += 1;
+        }
+        assert_eq!(pages[&(first + 1)].owners, 2, "A′ and B each own B's page");
+        // A′ leaves first: one owner remains, and the page stays for B.
+        let both = [first, first + 1, first + 2];
+        let gone = let_go(&mut pages, &mut free, address, 3 * PAGE, &both, None);
+        assert_eq!(gone, [first, first + 2]);
+        assert_eq!(pages.get(&(first + 1)).expect("B's page").owners, 1);
+        // B leaves: only now does the page go back.
+        let gone = let_go(&mut pages, &mut free, address, 3 * PAGE, &[first + 1], None);
+        assert_eq!(gone, [first + 1]);
+        assert!(pages.is_empty());
+        assert_eq!(free.len(), 3);
+    }
+
+    /// A claim given up gives back the pages it alone mapped: the one held
+    /// for structures alone (`theirs`), owned by none, and mapped by no other
+    /// claim leaves the book and its place returns to `free`; a page a
+    /// structure owns, one another use holds (`theirs` clear, as a fault's
+    /// page), and one past the claim stay. (Sabotage: drop `held.claims == 0`
+    /// from [`release_claims`] and a page another live claim maps is given
+    /// back; drop `owners == 0 && theirs` and "the claimed page leaves the
+    /// book" fails.)
+    #[test]
+    fn a_claim_given_up_gives_its_pages_back() {
+        let address = 1 << 32;
+        let first = address / PAGE;
+        let held = |n: u64, owners: u32, theirs: bool, claims: u32| Held {
+            at: 0x1000 * n as usize,
+            copy: 0,
+            taken: 0,
+            looked: u64::MAX,
+            born: 0,
+            owners,
+            theirs,
+            claims,
+        };
+        let mut pages = HashMap::new();
+        pages.insert(first, held(0, 0, true, 1)); // claimed, never adopted
+        pages.insert(first + 1, held(1, 1, true, 1)); // a structure's own
+        pages.insert(first + 2, held(2, 0, false, 1)); // a fault's page
+        pages.insert(first + 3, held(3, 0, true, 0)); // past the claim
+        let mut free = Vec::new();
+        let gone = release_claims(&mut pages, &mut free, &[first, first + 1, first + 2]);
+        assert_eq!(gone, [first], "the claimed page leaves the book");
+        assert!(!pages.contains_key(&first), "and is not in it");
+        assert_eq!(free, [(0, 0)], "and its place goes back");
+        for page in first + 1..=first + 3 {
+            assert!(pages.contains_key(&page), "another use keeps its page");
+        }
+        // A structure whose length was never known claims nothing: no pages,
+        // nothing given back.
+        assert!(release_claims(&mut pages, &mut free, &[]).is_empty());
+    }
+
+    /// Two lists claim the same address; the first is reset before its
+    /// submission, the second is submitted. The dead claim's drain must not
+    /// give back the pages the live claim still maps: its submission reads
+    /// them — when the header no longer decodes as packed, `land` takes the
+    /// title's current bytes into them, and a release would clear the
+    /// directory entries it reads (it would read zeros). Only the second
+    /// claim's death gives them back. (Sabotage: drop `held.claims == 0` from
+    /// [`release_claims`] and the live claim's page is given back under it:
+    /// "the live claim keeps its page" fails.)
+    #[test]
+    fn a_dead_claims_pages_survive_while_another_claim_maps_them() {
+        let first = (1u64 << 32) / PAGE;
+        let mut pages = HashMap::new();
+        pages.insert(first, Held {
+            at: 0,
+            copy: 0,
+            taken: 0,
+            looked: u64::MAX,
+            born: 0,
+            owners: 0,
+            theirs: true,
+            claims: 2, // both lists claimed it
+        });
+        let mut free = Vec::new();
+        // The reset list's claim is drained first: the page stays, its place
+        // is not free, and the submission still reads it.
+        let gone = release_claims(&mut pages, &mut free, &[first]);
+        assert!(gone.is_empty(), "the live claim's page is not given back");
+        assert_eq!(pages[&first].claims, 1, "one claim is left on it");
+        assert!(free.is_empty(), "its place is not free");
+        assert!(pages.contains_key(&first), "the live claim keeps its page");
+        // The submitted list's claim is given up after its `land`: only then
+        // does the page no claim maps go back.
+        assert_eq!(release_claims(&mut pages, &mut free, &[first]), [first]);
+        assert!(pages.is_empty());
+        assert_eq!(free, [(0, 0)]);
+    }
+
+    /// A structure's `gone` keeps a page another claim still maps: the list
+    /// that recorded the dispatch may land after the title stopped naming the
+    /// structure, and its submission reads the page. The page leaves when
+    /// that claim is given up. (Sabotage: drop `held.claims == 0` from
+    /// [`let_go`] and the page is given back while the claim is live.)
+    #[test]
+    fn a_structures_gone_keeps_a_page_another_claim_maps() {
+        let address = 1u64 << 32;
+        let first = address / PAGE;
+        let mut pages = HashMap::new();
+        pages.insert(first, Held {
+            at: 0,
+            copy: 0,
+            taken: 0,
+            looked: u64::MAX,
+            born: 0,
+            owners: 1,
+            theirs: true,
+            claims: 1,
+        });
+        let mut free = Vec::new();
+        let gone = let_go(&mut pages, &mut free, address, PAGE, &[first], None);
+        assert!(gone.is_empty(), "the claim's page stays for its submission");
+        assert_eq!(pages[&first].owners, 0, "the structure's owner is counted off");
+        assert!(free.is_empty());
+        // The claim is given up: only now does the page go back.
+        assert_eq!(release_claims(&mut pages, &mut free, &[first]), [first]);
+        assert!(pages.is_empty());
+        assert_eq!(free, [(0, 0)]);
+    }
+
+    /// A page `ready` mapped after a structure landed — one `land` found no
+    /// place for when it did — is the structure's: one owner more and its
+    /// place in `owned`, kept in page order around the pages it already has.
+    /// A page it owns already is not counted twice, a page past its range is
+    /// not touched, and one no use holds gives no owner. (Sabotage: drop the
+    /// `packed.owned.insert(at, page)` from `adopt_pages` and "the page is
+    /// adopted" fails.)
+    #[test]
+    fn a_page_mapped_after_a_structure_landed_is_adopted_by_it() {
+        let address = 1 << 32;
+        let first = address / PAGE;
+        let held = |n: u64, owners: u32, theirs: bool| Held {
+            at: 0x1000 * n as usize,
+            copy: 0,
+            taken: 0,
+            looked: u64::MAX,
+            born: 0,
+            owners,
+            theirs,
+            claims: 0,
+        };
+        let mut pages = HashMap::new();
+        pages.insert(first, held(0, 1, true)); // its own already
+        pages.insert(first + 1, held(1, 0, true)); // the hole, mapped since
+        pages.insert(first + 2, held(2, 1, true)); // its own already
+        pages.insert(first + 3, held(3, 0, true)); // past the structure
+        let mut packed = Packed { frame: 0, len: 3 * PAGE, header: 0, owned: vec![first, first + 2] };
+        assert_eq!(adopt_pages(&mut pages, &mut packed, address), 1);
+        assert_eq!(packed.owned, [first, first + 1, first + 2], "in page order");
+        assert_eq!(pages[&(first + 1)].owners, 1, "the page is adopted");
+        assert_eq!(pages[&first].owners, 1, "a page it owns is not counted twice");
+        assert_eq!(pages[&(first + 3)].owners, 0, "a page past it is not its");
+        // A hole nothing holds gives no owner (there is none to count on).
+        let mut packed = Packed { frame: 0, len: 2 * PAGE, header: 0, owned: vec![first] };
+        pages.remove(&(first + 1));
+        assert_eq!(adopt_pages(&mut pages, &mut packed, address), 0);
+        assert_eq!(packed.owned, [first]);
+    }
+
+    /// A structure named again after many frames is still the structure that
+    /// owns what it placed: a page `ready` mapped since it landed (one
+    /// `place` had no room for when it did) is adopted on the later re-land
+    /// too, and `gone` gives it back. The old quick-adopt path only adopted
+    /// within an eight-frame window (`known.frame + 8 >= frame`); a re-land
+    /// nine frames later left the hole held, and `gone` never gave it back.
+    /// (Sabotage: put the eight-frame condition back around
+    /// `adopt_pages` in [`known_again`] and "the hole is adopted" fails, and
+    /// "gone gives every page back" with it.)
+    ///
+    /// `Memory::new` needs the D3D12 host (`host()`, `upload::reserve`,
+    /// `shadow::by_address`), so a test cannot build one; this drives
+    /// [`known_again`], which `land` calls, and [`let_go`], which `gone`
+    /// calls — the real decision and release code.
+    #[test]
+    fn a_reland_after_a_gap_adopts_a_page_mapped_since_and_gone_gives_it_back() {
+        let address = 1 << 32;
+        let first = address / PAGE;
+        let header = 0x8102_0006_0000_9a1a;
+        let held = |n: u64, owners: u32| Held {
+            at: 0x1000 * n as usize,
+            copy: 0,
+            taken: 0,
+            looked: u64::MAX,
+            born: 0,
+            owners,
+            theirs: true,
+            claims: 0,
+        };
+        // The structure landed at frame 0 with first+1 unplaceable (`owned`
+        // does not name it); `ready` mapped the hole since, and the title
+        // named the structure again at frame 9.
+        let mut pages = HashMap::new();
+        pages.insert(first, held(0, 1));
+        pages.insert(first + 1, held(1, 0));
+        pages.insert(first + 2, held(2, 1));
+        let mut packed = HashMap::new();
+        packed.insert(address, Packed { frame: 0, len: 3 * PAGE, header, owned: vec![first, first + 2] });
+        assert_eq!(known_again(&mut packed, &mut pages, address, header, 9), Known::Again);
+        assert_eq!(packed[&address].frame, 9, "the structure is marked named this frame");
+        assert_eq!(packed[&address].owned, [first, first + 1, first + 2], "the hole is adopted, in page order");
+        assert_eq!(pages[&(first + 1)].owners, 1, "and counted");
+        // Streamed out: `gone` gives back every page its `owned` names, the
+        // adopted one included — nothing stays held for nothing.
+        let packed = packed.remove(&address).expect("known");
+        let mut free = Vec::new();
+        let gone = let_go(&mut pages, &mut free, address, packed.len, &packed.owned, None);
+        assert_eq!(gone, [first, first + 1, first + 2], "gone gives every page back");
+        assert!(pages.is_empty());
+        assert_eq!(free.len(), 3);
+        // A header that differs is another structure; an address nothing
+        // knows is new.
+        let mut packed = HashMap::new();
+        packed.insert(address, Packed { frame: 0, len: 3 * PAGE, header, owned: Vec::new() });
+        assert_eq!(known_again(&mut packed, &mut pages, address, header ^ 1, 10), Known::Other);
+        assert_eq!(known_again(&mut packed, &mut pages, address + PAGE, header, 10), Known::None);
     }
 
     #[test]

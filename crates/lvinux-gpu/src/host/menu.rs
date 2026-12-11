@@ -231,7 +231,7 @@ const ABOUT_SHADOW_LIFT: [&str; 3] = [
 const ABOUT_EXPOSURE: [&str; 3] = [
     "BRIGHTENS OR DARKENS THE SCENE, NOT THE INTERFACE.",
     "0 IS OFF. EACH STEP IS A STOP OF EXPOSURE (EV).",
-    "LIVE ON THE DLSS ROUTE; SAVES WITHOUT RESTARTING.",
+    "LIVE ON THE DLSS ROUTE. SAVES WITHOUT RESTARTING.",
 ];
 
 /// The first value of each is what the launcher starts with.
@@ -951,6 +951,40 @@ fn painted(lines: &[String], scale: u32, colours: [&[u8]; 2], pitch: usize) -> V
         }
     }
     out
+}
+
+/// Whether the picture `(format, scale)` needs buffers other than `held`'s:
+/// none yet, or ones made for another format or scale. Pure, so the decision
+/// that makes the buffers again — and with it the release of the old ones
+/// ([`crate::host::retire`]) — is tested without a device.
+fn needs_buffers(held: Option<(DXGI_FORMAT, u32)>, format: DXGI_FORMAT, scale: u32) -> bool {
+    held.is_none_or(|(held_format, held_scale)| held_format != format || held_scale != scale)
+}
+
+/// Hands `old` to `retire` — [`crate::host::retire`], through
+/// [`replace_buffers`], which [`Menu::draw`] calls — which drops it only once
+/// every submission that could name it has finished, rather than leaking it
+/// (`mem::forget`, before). Returns whether anything was held. `retire` is a
+/// parameter so a test can record the hand-off without a device.
+fn let_go<T>(old: Option<T>, retire: impl FnOnce(T)) -> bool {
+    match old {
+        Some(old) => {
+            retire(old);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Replaces the buffers of another format or scale: the old ones are handed
+/// to the fence-delayed release ([`crate::host::retire`], through [`let_go`]),
+/// then the new ones are made. A function of its own, with only the thing
+/// handed over generic, so a test can watch the real release free a value
+/// exactly once without a device; `mem::forget` at the hand-off kept the old
+/// buffers — and their upload ring and card — for the rest of the run.
+fn replace_buffers<T: 'static, U>(old: Option<T>, make: impl FnOnce() -> U) -> (U, bool) {
+    let handed = let_go(old, crate::host::retire);
+    (make(), handed)
 }
 
 struct Buffers {
@@ -2061,9 +2095,14 @@ impl Menu {
         // Our own copies are not part of a recorded frame (the recorder is in diagnostics builds).
         #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
-        if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
-            std::mem::forget(self.buffers.take());
-            self.buffers = Buffers::new(host, format, scale);
+        if needs_buffers(self.buffers.as_ref().map(|b| (b.format, b.scale)), format, scale) {
+            // The old buffers are let go only once every submission that could
+            // name them has finished ([`crate::host::retire`]): a list already
+            // on the card may still read their upload ring or card, and freeing
+            // it there is a GPU page fault. (`mem::forget` kept them, and their
+            // memory, for the rest of the run.)
+            let (buffers, _) = replace_buffers(self.buffers.take(), || Buffers::new(host, format, scale));
+            self.buffers = buffers;
             self.failed = self.buffers.is_none();
             self.failed_at = self.failed.then_some((format, scale));
             self.changed = true;
@@ -2119,7 +2158,8 @@ impl Menu {
 /// The mouse and keyboard bindings (`bindings.ini`, F1's MOUSE AND KEYBOARD) as KEY BINDINGS
 /// edits them: a line's keys replaced by the one pressed, written at once.
 mod binds {
-    use std::path::PathBuf;
+    use std::io::{self, Write};
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::Ordering::Relaxed;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
@@ -2186,12 +2226,37 @@ mod binds {
         /// save wrote that key with it.
         pub(super) fn set(&mut self, name: &str, value: &str) -> bool {
             let text = with(&self.text, name, value);
-            let written = std::fs::write(&self.file, &text).is_ok();
+            let written = Self::write(&self.file, &text).is_ok();
             if written {
                 self.text = text;
                 crate::MNK_BINDINGS_CHANGED.fetch_add(1, Relaxed);
             }
             written
+        }
+
+        /// Writes `text` over `file` as [`super::Menu::write_settings`] does:
+        /// the complete file under a temporary name first, then a rename over
+        /// the old one, so a failed or interrupted write leaves the previous
+        /// bindings intact instead of truncating them (`std::fs::write` here
+        /// for a full disk or a crash lost the user's file). An existing
+        /// symlink is followed, as there.
+        fn write(file: &Path, text: &str) -> io::Result<()> {
+            let target;
+            let file = if std::fs::symlink_metadata(file).is_ok_and(|entry| entry.is_symlink()) {
+                target = std::fs::canonicalize(file)?;
+                target.as_path()
+            } else {
+                file
+            };
+            // (Not made if gone, unlike the settings file's: these were read
+            // from an existing file at start, and a write with their folder
+            // gone is the failure `a_binding_is_shown_only_once_its_file_took_it`
+            // checks.)
+            let dir = file.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            let mut pending = tempfile::NamedTempFile::new_in(dir)?;
+            pending.write_all(text.as_bytes())?;
+            pending.as_file().sync_all()?;
+            pending.persist(file).map(|_| ()).map_err(|error| error.error)
         }
 
         /// The sensitivity a step up or down (0.015 each), written; the new value.
@@ -2318,6 +2383,11 @@ mod tests {
     /// Held by the tests that set where [`settings_file`] points: they run in one process.
     static SETTINGS_FILE_ENV: Mutex<()> = Mutex::new(());
 
+    /// Held by the tests that write binding files and count
+    /// [`crate::MNK_BINDINGS_CHANGED`]: that count is process-wide and the
+    /// harness runs them in parallel.
+    static BINDS_FILES: Mutex<()> = Mutex::new(());
+
     fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
         SETTINGS_FILE_ENV.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -2343,6 +2413,86 @@ mod tests {
         for about in [ABOUT_SAVE_RESTART, ABOUT_SAVE_NEXT, ABOUT_RESET, ABOUT_CLOSE] {
             about.iter().for_each(|l| fits(l));
         }
+    }
+
+    /// A change of scale or of format makes the buffers again — the moment the
+    /// old ones are let go through [`crate::host::retire`], which drops them
+    /// only once every submission that could name them has finished — and the
+    /// pair they were made for keeps them. (Sabotage: `needs_buffers` forced to
+    /// `false` — the change cases go red, the replacement never happening, as
+    /// an early return; forced to `true` — the "kept" case does.)
+    #[test]
+    fn a_scale_or_a_format_change_makes_the_buffers_again() {
+        let half = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        let ten = DXGI_FORMAT_R10G10B10A2_UNORM;
+        assert!(needs_buffers(None, half, 1), "none yet: made");
+        assert!(!needs_buffers(Some((half, 1)), half, 1), "made for it: kept");
+        assert!(needs_buffers(Some((half, 1)), half, 2), "another scale: made again");
+        assert!(needs_buffers(Some((half, 1)), ten, 1), "another format: made again");
+    }
+
+    /// The buffers a change replaced are handed to the fence-delayed release
+    /// ([`crate::host::retire`]), never forgotten: `mem::forget` kept them —
+    /// and their upload ring and card — for the rest of the run. (Sabotage:
+    /// `std::mem::forget(old)` in [`let_go`] in place of `retire(old)` — the
+    /// hand-off assertion goes red.)
+    #[test]
+    fn old_buffers_are_handed_to_the_fence_delayed_release() {
+        let mut handed = Vec::new();
+        assert!(let_go(Some(1u32), |old| handed.push(old)), "held: handed over");
+        assert_eq!(handed, [1], "the release was given them (not mem::forget)");
+        assert!(!let_go::<u32>(None, |_| unreachable!()), "nothing held: nothing handed over");
+    }
+
+    /// The buffers a change replaced are handed to the fence-delayed release
+    /// ([`crate::host::retire`]) and freed by it exactly once — not leaked
+    /// (`mem::forget` kept them, and their upload ring and card, for the rest
+    /// of the run). (Sabotage: `std::mem::forget(old)` in place of
+    /// `crate::host::retire` in [`replace_buffers`] — no queue entry is found
+    /// and `freed` stays 0: this goes red.)
+    #[test]
+    fn a_replaced_buffer_is_freed_by_the_fence_delayed_release_exactly_once() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Freed(Arc<AtomicUsize>);
+        impl Drop for Freed {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Release);
+            }
+        }
+
+        let freed = Arc::new(AtomicUsize::new(0));
+        let (_, handed) = replace_buffers(Some(Freed(freed.clone())), || ());
+        assert!(handed, "held: handed over");
+        // `retire` drops it at once when it may, else queues it in this
+        // thread's shard for the submission it waits for; a value that was
+        // handed over (not forgotten) is there or already freed exactly once.
+        // The shard's lock is what keeps a concurrent `bury` from draining it
+        // between the look and the release.
+        let mut shard = crate::host::retired_shard().lock().unwrap_or_else(|e| e.into_inner());
+        let queued = shard
+            .iter()
+            .filter(|(_, retired)| matches!(retired, crate::host::Retired::Any(any) if any.downcast_ref::<Freed>().is_some()))
+            .count();
+        if queued == 0 {
+            drop(shard);
+            // Dropped at once, or freed by a `bury` that ran before the lock:
+            // either way the release freed it, once. `mem::forget` frees it
+            // never, and this is red: left 0, right 1.
+            assert_eq!(freed.load(Ordering::Acquire), 1, "freed exactly once by the release");
+        } else {
+            assert_eq!(queued, 1, "the replaced buffer is in the fence-delayed release queue exactly once");
+            let at = shard
+                .iter()
+                .position(|(_, retired)| matches!(retired, crate::host::Retired::Any(any) if any.downcast_ref::<Freed>().is_some()))
+                .expect("the queued entry");
+            let retired = shard.remove(at).expect("the queued entry").1;
+            drop(shard);
+            drop(retired);
+            assert_eq!(freed.load(Ordering::Acquire), 1, "freed exactly once by the release");
+        }
+        assert!(!replace_buffers::<Freed, ()>(None, || ()).1, "nothing held: nothing handed over");
     }
 
     fn settings_test_menu() -> Menu {
@@ -3288,6 +3438,7 @@ mod tests {
     #[test]
     fn a_binding_is_shown_only_once_its_file_took_it() {
         use std::sync::atomic::Ordering::Relaxed;
+        let _serial = BINDS_FILES.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("lvinux-menu-binds-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -3309,5 +3460,41 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "Y = F\nSensitivity = 0.135\nLB = Tab\n");
         assert_eq!(crate::MNK_BINDINGS_CHANGED.load(Relaxed), count + 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A binding write that cannot replace the file leaves the previous file
+    /// intact, as the settings writer does: the text goes to a temporary file
+    /// and over the old one only when complete. A truncating `std::fs::write`
+    /// would have succeeded here (the handle allows writes, only the rename
+    /// is refused) and left different bytes.
+    #[test]
+    fn failed_binding_replace_keeps_the_previous_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        let _serial = BINDS_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("bindings.ini");
+        let original = b"Y = F\nSensitivity = 0.135\n";
+        std::fs::write(&file, original).unwrap();
+        // Allow ordinary writes. Deny deletion or replacement while this handle is open.
+        let shared = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&file)
+            .unwrap();
+        let mut b = binds::Binds::read(file.clone()).expect("reads");
+        let count = crate::MNK_BINDINGS_CHANGED.load(Relaxed);
+        assert!(!b.set("Y", "E"));
+        assert_eq!(b.value("Y"), "F", "a key that was not saved is shown");
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "no temporary file left");
+        assert_eq!(crate::MNK_BINDINGS_CHANGED.load(Relaxed), count);
+        drop(shared);
+        assert!(b.set("Y", "E"));
+        assert_eq!(b.value("Y"), "E");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "Y = E\nSensitivity = 0.135\n");
+        assert_eq!(crate::MNK_BINDINGS_CHANGED.load(Relaxed), count + 1);
     }
 }

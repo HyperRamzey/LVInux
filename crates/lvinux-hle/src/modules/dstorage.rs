@@ -12,12 +12,12 @@
 //! console's hardware runs them: in parallel, started in queue order,
 //! queues served by weighted round robin over their priorities (about 10x
 //! per level, counted in bytes), with at most the staging buffer's worth of
-//! compressed source in flight. Each request reads its source (a file or
-//! memory), inflates zlib data and/or unpacks BCPack data, and writes the
-//! destination (an address, or physical pages). Completion is what stays
-//! in order: a status entry is written once every request enqueued before
-//! it on its queue has finished, with the first failure (in queue order)
-//! since the previous status entry, or success.
+//! a request's buffered bytes in flight. Each request reads its source (a
+//! file or memory), inflates zlib data and/or unpacks BCPack data, and
+//! writes the destination (an address, or physical pages). Completion is
+//! what stays in order: a status entry is written once every request
+//! enqueued before it on its queue has finished, with the first failure
+//! (in queue order) since the previous status entry, or success.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -95,12 +95,15 @@ fn no_interface(out: Out) -> HRESULT {
     E_NOINTERFACE
 }
 
-/// The factory's `QueryInterface`: itself for `IUnknown` and the factory's
-/// id. (The ids of the factory's older levels are not public.)
+/// The factory's `QueryInterface`: itself for `IUnknown` and every factory
+/// id [`DStorageGetFactory`] accepts, so an older title can ask for the
+/// level it got the factory by (their slots are the first of ours).
 extern "system" fn query_factory(this: Factory, iid: *const Guid, out: Out) -> HRESULT {
     // SAFETY: the title passes a GUID (null tolerated).
     match unsafe { iid.as_ref() } {
-        Some(&iid) if iid == FACTORY || iid == IUNKNOWN => put(out, this.cast_mut().cast()),
+        Some(&iid) if [FACTORY, FACTORY_X, FACTORY_X1, IUNKNOWN].contains(&iid) => {
+            put(out, this.cast_mut().cast())
+        }
         _ => no_interface(out),
     }
 }
@@ -1913,15 +1916,66 @@ impl Lane {
 
 /// Staging bytes a request holds while it runs: what it buffers between
 /// the file and the destination. Raw reads go straight to their
-/// destination, memory sources need none (as on the console).
+/// destination, and a memory source needs no read buffer (as on the
+/// console); zlib before BCPack holds the inflated source beside the input;
+/// a write to physical pages whose pages are not one run passes through a
+/// buffer of its own too ([`into_pages`]): the raw copy's bytes, or a
+/// compressed request's decoded destination. A raw read from a file is read
+/// into that one buffer (its input), so it is counted once.
 fn staging_bytes(request: &Request) -> u64 {
-    let buffered = request.options & (ZLIB | BCPACK | PAGE_DESTINATION) != 0;
-    if buffered && request.options & MEMORY_SOURCE == 0 {
-        u64::from(request.source_size)
+    staging_terms(
+        request.options,
+        request.source_size,
+        request.intermediate_size,
+        request.destination_size,
+    )
+}
+
+/// [`staging_bytes`] over plain numbers: a `const fn` so the pins below are
+/// evaluated by every check, while the runtime test runs on a Windows test
+/// build (this tree is only cross-checked on Linux).
+const fn staging_terms(options: u64, source_size: u32, intermediate_size: u32, destination_size: u32) -> u64 {
+    let buffered = options & (ZLIB | BCPACK | PAGE_DESTINATION) != 0;
+    let file = options & MEMORY_SOURCE == 0;
+    let compressed = options & (ZLIB | BCPACK) != 0;
+    let two_stages = options & ZLIB != 0 && options & BCPACK != 0;
+    let input = if buffered && file { source_size as u64 } else { 0 };
+    let intermediate = if two_stages { intermediate_size as u64 } else { 0 };
+    // The buffer a write to physical pages passes through ([`into_pages`]),
+    // counted where it may be held whether or not this request's page list
+    // turns out to be one run (it is written through a view then): the
+    // decoded bytes of a compressed request, the raw copy's own bytes from
+    // memory. A raw read from a file fills the input buffer it already
+    // holds, so it is counted once, as `input`.
+    let output = if options & PAGE_DESTINATION != 0 && (compressed || !file) {
+        if compressed { destination_size as u64 } else { source_size as u64 }
     } else {
         0
-    }
+    };
+    input + intermediate + output
 }
+
+// Pinned staging arithmetic, the numbers of the runtime test below: a raw
+// read holds nothing; a raw page read holds the source; one buffered stage
+// holds the source (88); zlib then BCPack holds the compressed input beside
+// the inflated source (88 + 256); a memory source holds neither the input
+// nor, with only one stage, an inflated copy; a compressed page write holds
+// the destination-sized buffer too; a raw page write from memory holds the
+// copy's bytes.
+const _: () = assert!(staging_terms(0, 4096, 0, 0) == 0);
+const _: () = assert!(staging_terms(PAGE_DESTINATION, 4096, 0, 4096) == 4096);
+const _: () = assert!(staging_terms(MEMORY_SOURCE | PAGE_DESTINATION, 88, 0, 4096) == 88);
+const _: () = assert!(staging_terms(MEMORY_SOURCE | PAGE_DESTINATION, 4096, 0, 4096) == 4096);
+const _: () = assert!(staging_terms(BCPACK, 88, 0, 0) == 88);
+const _: () = assert!(staging_terms(MEMORY_SOURCE | BCPACK, 88, 256, 0) == 0);
+const _: () = assert!(staging_terms(ZLIB | BCPACK, 88, 256, 0) == 344);
+const _: () = assert!(staging_terms(MEMORY_SOURCE | ZLIB | BCPACK, 88, 256, 0) == 256);
+const _: () = assert!(staging_terms(PAGE_DESTINATION | BCPACK, 88, 0, 4096) == 88 + 4096);
+const _: () = assert!(staging_terms(PAGE_DESTINATION | ZLIB | BCPACK, 88, 256, 4096) == 88 + 256 + 4096);
+const _: () = assert!(staging_terms(MEMORY_SOURCE | PAGE_DESTINATION | BCPACK, 88, 0, 4096) == 4096);
+const _: () = assert!(
+    staging_terms(MEMORY_SOURCE | PAGE_DESTINATION | ZLIB | BCPACK, 88, 256, 4096) == 256 + 4096
+);
 
 /// Ends a queue: what was not started is dropped, and this waits for the
 /// reads already running (they write title memory).
@@ -1963,7 +2017,9 @@ struct Request {
     source: *const c_void,
     offset: u64,
     source_size: u32,
-    /// Compressed size between two decompression stages; unused here.
+    /// With zlib then BCPack, the size of the inflated source the second
+    /// stage reads: what `execute` allocates the intermediate buffer to
+    /// hold, and what staging counts beside the compressed input.
     intermediate_size: u32,
     /// Matched by cancellation; the title leaves it 0.
     tag: u64,
@@ -3700,6 +3756,24 @@ mod tests {
         void(file, 0x10);
     }
 
+    /// Every factory id `DStorageGetFactory` accepts is answered by the
+    /// factory's own `QueryInterface`, as COM requires (an older title can
+    /// ask for the level it got the factory by); anything else is refused,
+    /// with a null out pointer.
+    #[test]
+    fn the_factory_answers_every_id_it_accepts() {
+        let qi: extern "system" fn(*const Object, *const Guid, Out) -> HRESULT = call(factory(), 0);
+        for iid in [FACTORY, FACTORY_X, FACTORY_X1, IUNKNOWN] {
+            let mut out = std::ptr::null_mut();
+            assert_eq!(qi(factory().cast(), &iid, &mut out), S_OK, "{iid}");
+            assert_eq!(out, factory(), "{iid}");
+        }
+        let unknown = Guid::new(0x1234, 0x5678, 0x9abc, [1, 2, 3, 4, 5, 6, 7, 8]);
+        let mut out = std::ptr::dangling_mut::<c_void>();
+        assert_eq!(qi(factory().cast(), &unknown, &mut out), E_NOINTERFACE);
+        assert!(out.is_null(), "a refusal nulls the out pointer");
+    }
+
     #[test]
     fn a_queue_without_options_submits_itself_at_half() {
         /// `DSTORAGE_QUEUE_DESC`: no options.
@@ -4238,8 +4312,14 @@ mod tests {
     }
 
     fn read(lanes: &mut Lanes, id: u64, options: u64, size: u32) {
+        read_sizes(lanes, id, options, size, size);
+    }
+
+    /// A read whose source and destination sizes differ: a compressed page
+    /// write holds a destination-sized buffer beside its compressed input.
+    fn read_sizes(lanes: &mut Lanes, id: u64, options: u64, source_size: u32, destination_size: u32) {
         let mut r = request(options, std::ptr::null_mut(), 0, std::ptr::null(), 0, 0);
-        (r.destination_size, r.source_size) = (size, size);
+        (r.destination_size, r.source_size) = (destination_size, source_size);
         let lane = lanes.lanes.get_mut(&id).unwrap();
         let note = Note::default();
         lane.unsubmitted.push(Command::Read(Read::new(r, note)));
@@ -4508,6 +4588,109 @@ mod tests {
         void(queue, 0x30);
         assert_eq!(wait(array, 0), S_OK);
         assert_eq!(out, bc4_blocks());
+    }
+
+    /// The staging a request holds while it runs: nothing for a raw read or
+    /// a memory source, the source once buffered (a page destination too),
+    /// the inflated source as well when zlib feeds BCPack, and a
+    /// destination-sized buffer for a compressed write to physical pages.
+    #[test]
+    fn staging_bytes_counts_the_intermediate_a_zlib_then_bcpack_read_holds() {
+        let out = std::ptr::null_mut();
+        let no_source = std::ptr::null();
+        let raw = request(0, out, 16, no_source, 0, 4096);
+        assert_eq!(staging_bytes(&raw), 0, "raw read");
+        let page = request(PAGE_DESTINATION, out, 16, no_source, 0, 4096);
+        assert_eq!(staging_bytes(&page), 4096, "page destination");
+        let memory = request(MEMORY_SOURCE | 4 << 1, out, 16, no_source, 0, 88);
+        assert_eq!(staging_bytes(&memory), 0, "memory source");
+        let packed = request(4 << 1, out, 16, no_source, 0, 88);
+        assert_eq!(staging_bytes(&packed), 88, "one buffered stage");
+        let mut two = request(ZLIB | 4 << 1, out, 16, no_source, 0, 88);
+        two.intermediate_size = 256;
+        assert_eq!(staging_bytes(&two), 88 + 256, "zlib then BCPack");
+        // The inflated copy is allocated whatever the source, so a memory
+        // source with both stages holds it too.
+        let mut memory_two = request(MEMORY_SOURCE | ZLIB | 4 << 1, out, 16, no_source, 0, 88);
+        memory_two.intermediate_size = 256;
+        assert_eq!(staging_bytes(&memory_two), 256, "memory zlib then BCPack");
+        // A compressed write to physical pages goes through a buffer of the
+        // destination's size when its pages are not one run: counted whether
+        // or not this request's list turns out to be one.
+        let page_packed = request(PAGE_DESTINATION | 4 << 1, out, 4096, no_source, 0, 88);
+        assert_eq!(staging_bytes(&page_packed), 88 + 4096, "the page write's buffer");
+        let mut page_two = request(PAGE_DESTINATION | ZLIB | 4 << 1, out, 4096, no_source, 0, 88);
+        page_two.intermediate_size = 256;
+        assert_eq!(staging_bytes(&page_two), 88 + 256 + 4096, "two stages and the buffer");
+        let mut memory_page = request(MEMORY_SOURCE | PAGE_DESTINATION | ZLIB | 4 << 1, out, 4096, no_source, 0, 88);
+        memory_page.intermediate_size = 256;
+        assert_eq!(staging_bytes(&memory_page), 256 + 4096, "no input, but the buffer");
+        // A raw write to physical pages from memory stages its bytes too:
+        // the copy's own size, which the request moves through the buffer.
+        let memory_page_raw = request(MEMORY_SOURCE | PAGE_DESTINATION, out, 4096, no_source, 0, 4096);
+        assert_eq!(staging_bytes(&memory_page_raw), 4096, "raw page write from memory");
+    }
+
+    /// The page-write buffer is part of the staging a compressed page read
+    /// is admitted against: with exactly its charge left in the buffer the
+    /// head starts, with one byte less it waits.
+    #[test]
+    fn staging_counts_the_page_write_buffer_at_the_boundary() {
+        // A 50-byte zlib read holds the buffer; the page read's charge is its
+        // 88-byte input beside the 4 KiB destination-sized buffer.
+        let charge = 88 + 4096;
+        let mut l = lanes(50 + charge);
+        l.lanes.insert(0, Lane::new(0, 64));
+        read(&mut l, 0, ZLIB, 50);
+        read_sizes(&mut l, 0, PAGE_DESTINATION | 4 << 1, 88, 4096);
+        l.submit(0, false);
+        let first = l.start().unwrap();
+        assert_eq!((first.staging, l.staged), (50, 50));
+        let second = l.start().expect("50 + 88 + 4096 == the staging");
+        assert_eq!(second.staging, charge);
+        l.finish(second, Ok(()));
+        l.finish(first, Ok(()));
+
+        let mut tight = lanes(49 + charge);
+        tight.lanes.insert(0, Lane::new(0, 64));
+        read(&mut tight, 0, ZLIB, 50);
+        read_sizes(&mut tight, 0, PAGE_DESTINATION | 4 << 1, 88, 4096);
+        tight.submit(0, false);
+        let first = tight.start().unwrap();
+        assert_eq!((first.staging, tight.staged), (50, 50));
+        assert!(tight.start().is_none(), "one byte less than the charge: waits");
+        assert_eq!(tight.refused, 1);
+        // Alone, past the buffer, it still runs, as any single request does.
+        tight.finish(first, Ok(()));
+        assert!(tight.start().is_some());
+
+        // A raw write to physical pages from memory stages its bytes (4096):
+        // with 4096 left after a 50-byte read the head starts, with one less
+        // it waits.
+        let raw_charge = 4096;
+        let mut raw = lanes(50 + raw_charge);
+        raw.lanes.insert(0, Lane::new(0, 64));
+        read(&mut raw, 0, ZLIB, 50);
+        read_sizes(&mut raw, 0, MEMORY_SOURCE | PAGE_DESTINATION, 4096, 4096);
+        raw.submit(0, false);
+        let first = raw.start().unwrap();
+        assert_eq!((first.staging, raw.staged), (50, 50));
+        let second = raw.start().expect("50 + 4096 == the staging");
+        assert_eq!(second.staging, raw_charge);
+        raw.finish(second, Ok(()));
+        raw.finish(first, Ok(()));
+
+        let mut raw_tight = lanes(49 + raw_charge);
+        raw_tight.lanes.insert(0, Lane::new(0, 64));
+        read(&mut raw_tight, 0, ZLIB, 50);
+        read_sizes(&mut raw_tight, 0, MEMORY_SOURCE | PAGE_DESTINATION, 4096, 4096);
+        raw_tight.submit(0, false);
+        let first = raw_tight.start().unwrap();
+        assert_eq!((first.staging, raw_tight.staged), (50, 50));
+        assert!(raw_tight.start().is_none(), "one byte less than the charge: waits");
+        assert_eq!(raw_tight.refused, 1);
+        raw_tight.finish(first, Ok(()));
+        assert!(raw_tight.start().is_some());
     }
 
     /// BCPack tables we made (uniform models; BC4 index pairs: low 3 bits,

@@ -173,6 +173,367 @@ fn forces() -> bool {
     *ON.get_or_init(|| std::env::var_os("LVINUX_WAIT_FORCE").is_none_or(|v| v != "0"))
 }
 
+/// Whether a heavy submission is sent as prepared: its lists grouped into
+/// two or three dependency-closed parts, each prepared and sent in a call
+/// of its own, so the card runs the group before while this thread prepares
+/// the group after (`LVINUX_SEND_PREPARED=1`, exactly; off otherwise, and
+/// read once). Ported from skuza-oss/vodka (`target/fork-review/vodka`,
+/// commit 6185e400f38e35ee6d71060fb584735675ac58ee,
+/// `crates/larp-gpu/src/host/sendprep.rs`, GPL-3.0-or-later as this tree
+/// is), where it is live by default and its CHANGELOG credits it with up to
+/// 1.29 ms a frame of CPU/GPU overlap and +4-7 FPS on the 1% low.
+///
+/// Why: our queue cuts a submission at its waits for memory values
+/// ([`cuts`]) and at nothing else, so a heavy submission that waits for no
+/// value goes to the card in one call while the thread that prepares it
+/// stands idle. That is the shape of the measured hardware-RT frame (the
+/// heavy graphics submissions have no waits). The fork's planner is here in
+/// our model's terms: [`crate::host::joinable`] is the same closure its
+/// `rest_reason` checks (`sendprep.rs:264-292`: what the lists after a
+/// boundary prepare reads or writes of the lists before it), and
+/// [`crate::list::cut_list`] is an explicit wait. What our model does not
+/// carry here is the fork's per-step read and write ranges (its `Summary`,
+/// `sendprep.rs:160-235`), so a title-memory copy anywhere after a boundary
+/// refuses the cut (`joinable` refuses a `Step::Copy` in the rest) where
+/// the fork refuses one only over what the prefix reads
+/// (`CUT_TITLE_WRITE`): the cut is rarer here, never less safe.
+///
+/// The direction is the whole requirement: a dependency may cross a
+/// boundary from the earlier group to the later one, never back. The groups
+/// keep the submission's order on the one host queue, so every GPU-side
+/// edge still runs earlier to later; and each boundary is only taken where
+/// [`crate::host::joinable`] holds, so the later preparation neither reads
+/// what the earlier flights may write nor changes title memory they read
+/// (a `Step::Copy` or `Step::Run` after the boundary is refused outright).
+/// A submission whose closure cannot be proven is sent as one, as before.
+#[cfg(windows)]
+fn prepared() -> bool {
+    crate::asked_for!("LVINUX_SEND_PREPARED")
+}
+
+/// The most groups a heavy submission is cut into: two on a machine of
+/// twelve threads or fewer, three above (`LVINUX_SEND_PREPARED_PARTS`,
+/// clamped to 2..=3), as in the fork (`sendprep.rs:84-98`). Two cuts keep
+/// the calls to the queue down while still overlapping the card.
+#[cfg(windows)]
+fn prepared_parts() -> usize {
+    static PARTS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PARTS.get_or_init(|| {
+        let default = if std::thread::available_parallelism().map_or(8, |n| n.get()) <= 12 { 2 } else { 3 };
+        std::env::var("LVINUX_SEND_PREPARED_PARTS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(default)
+            .clamp(2, 3)
+    })
+}
+
+/// A submission lighter than this (in [`prepared_weight`]'s units) is sent
+/// as one: 512 on a machine of twelve threads or fewer, 256 above, as in
+/// the fork (`sendprep.rs:27-41`; `LVINUX_SEND_PREPARED_MIN` overrides).
+/// The constants are the fork's; the unit below is ours.
+#[cfg(windows)]
+fn prepared_min() -> u64 {
+    static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("LVINUX_SEND_PREPARED_MIN")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or_else(|| {
+                if std::thread::available_parallelism().map_or(8, |n| n.get()) <= 12 { 512 } else { 256 }
+            })
+    })
+}
+
+/// A list's share of its submission's preparation weight: one for the list
+/// and one per title call recorded into it since it was last submitted (a
+/// draw, dispatch, copy or state set, the work its host side does when the
+/// submission is prepared). The fork weighs a list by its deferred steps and
+/// by its copies' and fills' bytes in 64 KiB units (`sendprep.rs:181-235`),
+/// which our list model does not expose here; this is the closest proxy it
+/// does.
+///
+/// `now` is the host list's `title_calls`, and that is a lifetime count: a
+/// reset does not clear it (`crate::host::HostList::reset`) and the host
+/// side is reused across submissions (the pool, `crate::list::IDLE`), so
+/// weighing by the count itself makes every submission heavier than the
+/// last and, seconds into a run, passes [`prepared_min`] whatever the
+/// submission holds: the gate in [`prepared_groups`] stops seeing a light
+/// submission and the boundaries track the lists' age, not the work this
+/// submission gives the thread. What this submission holds is the
+/// difference from the count at the list's last submission (`at_last`,
+/// kept by [`prepared_weights`] for a submission it weighs and by
+/// [`prepared_note`] for one sent without weighing).
+#[cfg(windows)]
+fn prepared_weight(now: u64, at_last: Option<u64>) -> u64 {
+    let since = match at_last {
+        Some(last) if now >= last => now - last,
+        // No baseline yet, or a count below the last one (a host list made
+        // anew at the same address): the whole count is what it has
+        // recorded as far as we know.
+        _ => now,
+    };
+    1 + since
+}
+
+/// The most lists [`PREPARED_AT`] keeps: the live host lists fit well inside
+/// (the pool keeps 512, `crate::list::IDLE_MOST`), and a clearance costs one
+/// submission weighed by its lifetime counts, where the path was before the
+/// baseline — never a wrong split, since every boundary taken is still one
+/// [`crate::host::joinable`] closes.
+#[cfg(windows)]
+const PREPARED_AT_MOST: usize = 8192;
+
+/// The title calls each list had at its last submission, by the command
+/// list the count belongs to: that object names a host list across the
+/// moves a submission makes of its host side (into the queue and back
+/// through the pool, `crate::list::detach`), where its address does not.
+#[cfg(windows)]
+static PREPARED_AT: Mutex<Option<std::collections::HashMap<usize, u64>>> = Mutex::new(None);
+
+/// The lists' shares of this submission's preparation weight
+/// ([`prepared_weight`]), from each list's name and lifetime count now; the
+/// counts now become the baselines for the next submission.
+#[cfg(windows)]
+fn prepared_weights(lists: &[(usize, u64)]) -> Vec<u64> {
+    let mut prepared = lock(&PREPARED_AT);
+    let prepared = prepared.get_or_insert_with(Default::default);
+    if prepared.len() > PREPARED_AT_MOST {
+        prepared.clear();
+    }
+    lists
+        .iter()
+        .map(|&(key, now)| {
+            let at_last = prepared.insert(key, now);
+            prepared_weight(now, at_last)
+        })
+        .collect()
+}
+
+/// The title calls each of `lists` has recorded now, by the command list the
+/// count belongs to. A list whose host side is already gone (it was taken by
+/// an earlier submission in the same frame) is left out: its count was
+/// recorded then.
+#[cfg(windows)]
+fn list_counts(lists: &[This]) -> Vec<(usize, u64)> {
+    use windows::core::Interface;
+    lists
+        .iter()
+        .filter_map(|&list| crate::list::host_list(list))
+        .map(|host| (host.list.as_raw() as usize, host.title_calls()))
+        .collect()
+}
+
+/// Records the lists' counts as their baselines without weighing them: a
+/// submission that [`prepared_groups`] sends as one (too few lists, a list
+/// named twice, a wait, or a light submission) or that is held part by part
+/// (`crate::list::detach_parts`) still prepares these lists, so the next
+/// weighing counts only what the title records after this submission, not
+/// the work this one already gave it.
+#[cfg(windows)]
+fn prepared_note(lists: &[This]) {
+    prepared_record(&list_counts(lists));
+}
+
+/// [`prepared_note`]'s bookkeeping, from counts alone so a test can drive it:
+/// each list's count now becomes its baseline.
+#[cfg(windows)]
+fn prepared_record(counts: &[(usize, u64)]) {
+    let mut prepared = lock(&PREPARED_AT);
+    let prepared = prepared.get_or_insert_with(Default::default);
+    if prepared.len() > PREPARED_AT_MOST {
+        prepared.clear();
+    }
+    for &(key, now) in counts {
+        prepared.insert(key, now);
+    }
+}
+
+/// Boundaries looked at and found not closed, at most, in one submission:
+/// each look scans what follows (`sendprep.rs:43-44`).
+#[cfg(windows)]
+const PREPARED_TRIES: usize = 4;
+
+/// The groups of a submission, as positions `[0, b1, .., n]`: the fork's
+/// `cut_bounds_with` (`sendprep.rs:366-411`). `weights[i]` is list i's
+/// preparation weight ([`prepared_weight`]); `closed(j)` says a boundary
+/// before list j is dependency-closed, every edge between the lists before
+/// it and the lists after it running from the earlier group to the later.
+#[cfg(windows)]
+fn prepared_bounds(weights: &[u64], groups: usize, threshold: u64, closed: impl Fn(usize) -> bool) -> Vec<usize> {
+    let n = weights.len();
+    let total: u64 = weights.iter().sum();
+    if total < threshold || n < 2 {
+        return vec![0, n];
+    }
+    let targets: Vec<u64> = (1..groups).map(|k| total >> (groups - k)).collect();
+    let mut bounds = vec![0];
+    let mut t = 0;
+    let mut weight = 0u64;
+    let mut tries = 0;
+    for j in 1..n {
+        weight += weights[j - 1];
+        if t >= targets.len() {
+            break;
+        }
+        if weight < targets[t] {
+            continue;
+        }
+        if closed(j) {
+            bounds.push(j);
+            while t < targets.len() && weight >= targets[t] {
+                t += 1;
+            }
+        } else {
+            tries += 1;
+            if tries >= PREPARED_TRIES {
+                break;
+            }
+        }
+    }
+    bounds.push(n);
+    bounds
+}
+
+/// Whether the boundary before list `j` is dependency-closed: the lists
+/// before it go ahead of it and those at and after it are prepared behind
+/// them, and [`crate::host::joinable`] is asked about those two sides in
+/// that order. Split out so a test can drive the sides the real predicate
+/// is given, which needs host lists, and a host list needs a host GPU
+/// (`a_backward_edge_forbids_the_split`).
+#[cfg(windows)]
+fn prepared_closed<T>(lists: &[T], j: usize, joins: impl Fn(&[T], &[T]) -> bool) -> bool {
+    let (ahead, next) = lists.split_at(j);
+    joins(ahead, next)
+}
+
+/// The ranges [`prepared_groups`]' boundaries name, or `None` for one group:
+/// the path without the switch, where [`submit_cut`] takes the original
+/// detach-and-send branch.
+#[cfg(windows)]
+fn prepared_ranges(bounds: &[usize]) -> Option<Vec<(usize, usize)>> {
+    (bounds.len() > 2).then(|| bounds.windows(2).map(|w| (w[0], w[1])).collect())
+}
+
+/// Since the last frame-rate line for [`prepared`]: submissions looked at,
+/// those sent in groups, the groups sent, and the microseconds spent
+/// planning (the fork's counters, `sendprep.rs:100-127`, kept to what this
+/// model can measure).
+#[cfg(windows)]
+static PREPARED_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+#[cfg(windows)]
+const PREPARED_CALLS: usize = 0;
+#[cfg(windows)]
+const PREPARED_SPLITS: usize = 1;
+#[cfg(windows)]
+const PREPARED_GROUPS: usize = 2;
+#[cfg(windows)]
+const PREPARED_PLAN_US: usize = 3;
+
+/// The prepared path's line every 5 s while it is on: what it looked at,
+/// what it split, and what planning cost.
+#[cfg(windows)]
+fn prepared_line(now: u64) {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static SHOWN: std::sync::Mutex<([u64; 4], u64, u64)> = std::sync::Mutex::new(([0; 4], 0, 0));
+    let last = LAST.load(Ordering::Relaxed);
+    if now < last + 5_000 || LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let total: [u64; 4] = std::array::from_fn(|i| PREPARED_STATS[i].load(Ordering::Relaxed));
+    let frame = crate::frame::current();
+    let (d, frames, secs) = {
+        let mut shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+        let d: [u64; 4] = std::array::from_fn(|i| total[i].saturating_sub(shown.0[i]));
+        let since = if shown.2 == 0 { frame } else { shown.1 };
+        let secs = if shown.2 == 0 { 0 } else { now.saturating_sub(shown.2) } as f64 / 1e3;
+        *shown = (total, frame, now.max(1));
+        (d, frame.saturating_sub(since).max(1) as f64, secs)
+    };
+    tracing::info!(
+        "send as prepared (LVINUX_SEND_PREPARED=1) last {secs:.0} s: frames={frames:.0} calls={} split_calls={} \
+         groups_per_frame={:.2} plan_ms_per_frame={:.3}",
+        d[PREPARED_CALLS],
+        d[PREPARED_SPLITS],
+        d[PREPARED_GROUPS] as f64 / frames,
+        d[PREPARED_PLAN_US] as f64 / 1e3 / frames,
+    );
+}
+
+/// The ranges `lists` — the lists of a submission that run at once — are
+/// sent in, or `None` when they go as one: the switch is off, the
+/// submission is light, a list is named twice or waits for a memory value,
+/// or no boundary's closure is proven. [`submit_cut`] sends each range in a
+/// call of its own, in order, so the card runs the group before while this
+/// thread prepares the group after.
+#[cfg(windows)]
+fn prepared_groups(lists: &[This]) -> Option<Vec<(usize, usize)>> {
+    if !prepared() || lists.len() < 2 {
+        return None;
+    }
+    PREPARED_STATS[PREPARED_CALLS].fetch_add(1, Ordering::Relaxed);
+    prepared_line(crate::host::now_ms());
+    let Some(hosts) = lists.iter().map(|&l| crate::list::host_list(l)).collect::<Option<Vec<_>>>() else {
+        tracing::debug!(lists = lists.len(), "send as prepared: a list has no host side, sent as one");
+        return None;
+    };
+    // A list named twice shares its one host recording, so a boundary
+    // between the namings would leave the second group a list that has
+    // already run (`detach` runs the one host side for both). The fork
+    // refuses a cut at a list named twice likewise (`sendprep.rs:339-343`).
+    let mut named = std::collections::HashSet::with_capacity(lists.len());
+    if lists.iter().any(|&l| !named.insert(l as usize)) {
+        tracing::debug!(lists = lists.len(), "send as prepared: a list is named twice, sent as one");
+        return None;
+    }
+    // A wait for a memory value is an ordering edge whose writer this
+    // model does not name: no boundary may cross one. The caller's lists
+    // hold none by construction (the prefix stops at the first list that
+    // waits); this keeps the predicate sound if it is ever asked of others.
+    if lists.iter().any(|&l| crate::list::cut_list(l)) {
+        tracing::debug!(lists = lists.len(), "send as prepared: a list waits for a memory value, sent as one");
+        return None;
+    }
+    // A host list is named by its command list, which outlives the moves a
+    // submission makes of it, and counted by its `title_calls`; what the
+    // submission holds is the difference from the count at its last
+    // preparation ([`prepared_weight`], [`prepared_weights`]).
+    let counts: Vec<(usize, u64)> = {
+        use windows::core::Interface;
+        hosts.iter().map(|host| (host.list.as_raw() as usize, host.title_calls())).collect()
+    };
+    let weights = prepared_weights(&counts);
+    let total: u64 = weights.iter().sum();
+    let threshold = prepared_min();
+    if total < threshold {
+        tracing::debug!(lists = lists.len(), weight = total, threshold, "send as prepared: a light submission, sent as one");
+        return None;
+    }
+    let started = std::time::Instant::now();
+    let bounds = prepared_bounds(&weights, prepared_parts(), threshold, |j| {
+        prepared_closed(&hosts, j, |ahead, next| crate::host::joinable(ahead.iter().copied(), next))
+    });
+    PREPARED_STATS[PREPARED_PLAN_US].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+    let Some(ranges) = prepared_ranges(&bounds) else {
+        tracing::debug!(
+            lists = lists.len(),
+            weight = total,
+            "send as prepared: no boundary's closure holds, sent as one"
+        );
+        return None;
+    };
+    PREPARED_STATS[PREPARED_SPLITS].fetch_add(1, Ordering::Relaxed);
+    PREPARED_STATS[PREPARED_GROUPS].fetch_add(ranges.len() as u64, Ordering::Relaxed);
+    tracing::info!(
+        lists = lists.len(),
+        groups = ranges.len(),
+        weight = total,
+        bounds = ?bounds,
+        "a submission is sent as prepared (each group to the card once prepared)"
+    );
+    Some(ranges)
+}
+
 /// A submission to a queue whose lists are cut at their waits ([`cuts`]).
 /// The lists before the first one that waits run at once if the queue
 /// holds nothing; the rest goes behind what the queue holds, part by part
@@ -211,9 +572,30 @@ fn submit_cut(this: This, lists: &[This]) {
         // Sent to the card and not waited for: their host sides are taken
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
-        let (taken, order) = crate::list::detach(&lists[..first]);
-        crate::host::two_queues::for_title(Some(queue(this).kind), 0, || host.execute_late(taken, order));
+        let groups = prepared_groups(&lists[..first]);
+        // Weighed or sent as one ([`prepared_groups`] may refuse the split
+        // or find the submission light), these lists are prepared by this
+        // submission: their counts now are the baselines the next weighing
+        // counts from ([`prepared_note`]).
+        prepared_note(&lists[..first]);
+        if let Some(groups) = groups {
+            // Each group is prepared and sent in a call of its own, in the
+            // submission's order: the card runs the group before while this
+            // thread prepares the group after. Every boundary was checked
+            // closed ([`prepared_groups`]); nothing else changes.
+            crate::host::two_queues::for_title(Some(queue(this).kind), 0, || {
+                for (from, to) in groups {
+                    let (taken, order) = crate::list::detach(&lists[from..to]);
+                    host.execute_late(taken, order);
+                }
+            });
+        } else {
+            let (taken, order) = crate::list::detach(&lists[..first]);
+            crate::host::two_queues::for_title(Some(queue(this).kind), 0, || host.execute_late(taken, order));
+        }
     } else if first > 0 {
+        // Ran at once, not weighed: its lists are prepared all the same.
+        prepared_note(&lists[..first]);
         let now: Vec<_> = lists[..first]
             .iter()
             .filter_map(|&l| crate::list::host_list(l))
@@ -227,6 +609,9 @@ fn submit_cut(this: This, lists: &[This]) {
         crate::list::tables_done(&lists[..first]);
     }
     if first < lists.len() {
+        // Held part by part and never weighed, here or in
+        // [`release_held`]: their counts now are their baselines.
+        prepared_note(&lists[first..]);
         let parts = crate::list::detach_parts(&lists[first..]);
         static SEEN: AtomicU64 = AtomicU64::new(0);
         if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -285,6 +670,10 @@ fn submit_split(this: This, lists: &[This]) {
             cut < lists.len()
         )
     });
+    // Nothing on this path is weighed ([`prepared_groups`] belongs to
+    // [`submit_cut`]): what runs now and what is held are both prepared by
+    // this submission, so their counts now are their baselines.
+    prepared_note(lists);
     if cut > 0 {
         let now: Vec<_> = lists[..cut]
             .iter()
@@ -671,6 +1060,30 @@ fn value_met(wait: &crate::list::ValueWait) -> bool {
     wait.met() || (crate::host::late() && crate::host::late_met(wait))
 }
 
+/// Whether a signal of `f` at `v` meets a wait on `fence` for `value`: the
+/// same fence and a value not below it. A `const fn`, so the comparison is
+/// also pinned by the `const` assertions beside the queue test
+/// ([`crate::queue::behind`]), which fail the build if it is changed.
+#[cfg(any(windows, test))]
+pub(crate) const fn reaches(f: usize, v: u64, fence: usize, value: u64) -> bool {
+    f == fence && v >= value
+}
+
+/// Whether `signals` — a line's fence signals, as (fence, value) — holds
+/// `fence` reaching `value`: a wait for that value may go behind those
+/// signals instead of its thread standing until the card drains
+/// ([`crate::host::late_fence_met`], `LVINUX_LATE_FENCE=1`).
+///
+/// The card runs what is sent to a host queue in the order it is sent, so a
+/// signal already in the line is reached before anything sent behind it runs;
+/// [`crate::host::late_signal`] puts a queue's signal there when flights are
+/// in the air. The comparison itself is here, away from the line, so the
+/// answer it gives can be checked without a device.
+#[cfg(any(windows, test))]
+pub(crate) fn signal_reaches(signals: impl IntoIterator<Item = (usize, u64)>, fence: usize, value: u64) -> bool {
+    signals.into_iter().any(|(f, v)| reaches(f, v, fence, value))
+}
+
 fn queue<'a>(this: This) -> &'a Queue {
     // SAFETY: called from queue methods only.
     unsafe { &*this.cast::<Queue>() }
@@ -824,6 +1237,11 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
                 register(this);
             }
         }
+        // Neither branch below weighs the submission: the lists are
+        // prepared all the same, so their counts now are their baselines
+        // ([`prepared_note`]), whether they are held, detached and run, or
+        // run from the title's lists in place.
+        prepared_note(lists);
         let kept = hold(this, || {
             let (taken, order) = crate::list::detach(lists);
             Held::Run(taken, order)
@@ -886,6 +1304,82 @@ struct RetailPlane {
 #[cfg(windows)]
 const _: () = assert!(size_of::<RetailPlane>() == 72);
 
+/// The colour space the title marks an HDR10 plane with
+/// (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`): PQ (SMPTE ST 2084) on
+/// BT.2020 primaries, carried at `RetailPlane::color_space` (offset 0x28).
+/// Bygone calls it `HDR10_COLOR_SPACE`, LARP `HDR10_COLOUR_SPACE`; both
+/// promote such a plane to the base of an HDR present.
+pub(crate) const COLOR_SPACE_HDR10: u32 = 12;
+
+/// scRGB (`DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709`): linear light on BT.709
+/// primaries, 1.0 = 80 nits, presented on an FP16 chain.
+pub(crate) const COLOR_SPACE_SCRGB: u32 = 1;
+
+/// `DXGI_FORMAT_R10G10B10A2_UNORM`: the only chain HDR10 may present on
+/// (never force a format on a title's plane; `swap_format` maps 23..=25 to
+/// it).
+const FORMAT_R10G10B10A2_UNORM: u32 = 24;
+
+/// `DXGI_FORMAT_R16G16B16A16_FLOAT`: the only chain scRGB may present on.
+const FORMAT_R16G16B16A16_FLOAT: u32 = 10;
+
+/// Which plane of a present is the base and which the overlay: under HDR the
+/// title passes its SDR interface first and the HDR10 scene second (Bygone
+/// `README.md:34-36`, LARP `planes.rs:20-23`, Darner `host/hdr.rs:5-7`), so a
+/// plane in HDR10's colour space with a resource to show becomes the base
+/// wherever it sits. Taken as plane 0, the interface would fix an 8-bit chain
+/// format — on which HDR10 may never be set — and the opaque scene would
+/// cover it; Bygone's `select_present_planes` and LARP's `base_plane` are
+/// this decision. `spaces[i]` is plane `i`'s colour space when it has a
+/// resource, `None` when it has none; all-SDR presents keep plane 0 as the
+/// base, as before.
+pub(crate) fn plane_order(spaces: [Option<u32>; 2]) -> [usize; 2] {
+    match spaces {
+        [Some(COLOR_SPACE_HDR10), _] => [0, 1],
+        [_, Some(COLOR_SPACE_HDR10)] => [1, 0],
+        _ => [0, 1],
+    }
+}
+
+/// The colour space to ask of the swap chain for a present whose base plane
+/// carries `plane_space` (offset 0x28) and whose back buffer is `format` (a
+/// `DXGI_FORMAT` value): HDR10 (12) only on a 10-bit `R10G10B10A2` chain
+/// (24), scRGB (1) only on `R16G16B16A16_FLOAT` (10). Anything else —
+/// including a word the chain's format cannot carry (12 on 28, 1 on 24) —
+/// is SDR's gamma 2.2 / BT.709 (0). Darner's `target_color_space` and
+/// Tapin's `plane_space` make the same pairing; Bygone and Retterry fall
+/// back to SDR when the formats disagree. The host turns the value into a
+/// `DXGI_COLOR_SPACE_TYPE` and checks it can be presented before asking.
+pub(crate) fn swap_chain_color_space(format: u32, plane_space: Option<u32>) -> u32 {
+    match (format, plane_space) {
+        (FORMAT_R10G10B10A2_UNORM, Some(COLOR_SPACE_HDR10)) => COLOR_SPACE_HDR10,
+        (FORMAT_R16G16B16A16_FLOAT, Some(COLOR_SPACE_SCRGB)) => COLOR_SPACE_SCRGB,
+        _ => 0,
+    }
+}
+
+/// The host display's HDR luminance range `[min, max, max_full_frame]` in
+/// nits when `LVINUX_HDR=1` and the display is in HDR mode
+/// (`crate::host::hdr_display`). `host` is private to this crate and `queue`
+/// is the public module the title's present path lives in, so the title's
+/// display query reaches the probe through here.
+#[cfg(windows)]
+pub fn hdr_display() -> Option<[f32; 3]> {
+    crate::host::hdr_display()
+}
+
+/// Whether the title's HDR10 presentation has reached the swap chain
+/// (`crate::host::hdr10_applied`): `None` before the title has presented an
+/// HDR10 plane (its first display query is answered from the display alone:
+/// a prediction), `Some(true)` after the chain took the colour space,
+/// `Some(false)` after it refused, the host presenting SDR then. The HLE's
+/// `XDisplayTryEnableHdrMode` reads this with [`hdr_display`]: a refusal must
+/// not be answered as enabled on a later query.
+#[cfg(windows)]
+pub fn hdr10_applied() -> Option<bool> {
+    crate::host::hdr10_applied()
+}
+
 /// Where plane `index` of a retail PresentX is shown: its first source
 /// rectangle (`pSrcViewRects`, a `D3D12_RECT` per resource) and its place
 /// (`pDestPlacementBase`, fractions of the screen). Only values that make
@@ -941,13 +1435,17 @@ fn dest_rect([l, t, r, b]: [f32; 4]) -> Option<[f32; 4]> {
     inside.then_some([l, t, r, b])
 }
 
+/// Plane `index`'s first resource, read only at the 72-byte retail PresentX
+/// stride and only where the plane lists one that is a console resource: a
+/// caller using a different layout can still present its base plane safely.
 #[cfg(windows)]
-fn overlay_resource(parameters: *const Plane) -> Option<This> {
-    // Read only the second prefix at the 72-byte retail PresentX stride. A
-    // caller using a different layout can still present its base plane safely.
-    let second = parameters.cast::<RetailPlane>().wrapping_add(1).cast::<u8>();
+fn plane_resource(parameters: *const Plane, index: usize) -> Option<This> {
+    if parameters.is_null() {
+        return None;
+    }
+    let at = parameters.cast::<RetailPlane>().wrapping_add(index).cast::<u8>();
     let mut prefix = [0; size_of::<Plane>()];
-    if !crate::host::read_into(second, &mut prefix) {
+    if !crate::host::read_into(at, &mut prefix) {
         return None;
     }
     // SAFETY: the prefix has the C layout above and its bytes were copied.
@@ -961,6 +1459,88 @@ fn overlay_resource(parameters: *const Plane) -> Option<This> {
     }
     let resource = usize::from_ne_bytes(pointer) as This;
     crate::resource::is_resource(resource).then_some(resource)
+}
+
+/// Plane `index`'s colour space (`RetailPlane::color_space`, offset 0x28),
+/// `None` where the title passed only the common prefix or the bytes cannot
+/// be read. Darner reads it the same way (`queue.rs:984-995`); the value is
+/// only a hint until a resource makes the plane presentable.
+#[cfg(windows)]
+fn plane_color_space(parameters: *const Plane, index: usize) -> Option<u32> {
+    if parameters.is_null() {
+        return None;
+    }
+    let at = parameters
+        .cast::<RetailPlane>()
+        .wrapping_add(index)
+        .cast::<u8>()
+        .wrapping_add(std::mem::offset_of!(RetailPlane, color_space));
+    let mut word = [0; size_of::<u32>()];
+    crate::host::read_into(at, &mut word).then(|| u32::from_ne_bytes(word))
+}
+
+/// The first two planes of a present, each with its first resource and that
+/// plane's colour space: `(None, None)` where the title passed fewer planes,
+/// no resource, or memory that cannot be read. A present that names no plane
+/// reads none — its array can still be the title's reusable one, holding the
+/// previous frame's resources.
+#[cfg(windows)]
+fn planes_at(parameters: *const Plane, planes: u32) -> [(Option<This>, Option<u32>); 2] {
+    let count = planes_read(planes);
+    let at = |index: usize| {
+        plane_resource(parameters, index).map_or((None, None), |resource| {
+            (Some(resource), plane_color_space(parameters, index))
+        })
+    };
+    [
+        if count > 0 { at(0) } else { (None, None) },
+        if count > 1 { at(1) } else { (None, None) },
+    ]
+}
+
+/// How many of a present's planes [`planes_at`] reads: none when the title
+/// names none (`PresentX(0, ...)`), one for a single plane, two for more.
+/// The count is the present's own; reading plane 0 of a zero-plane present
+/// would take title memory it did not describe, and a reusable plane array
+/// can still name the previous frame's resource — which the behind lane
+/// would then copy and show as a ghost frame. Pure, so the zero case is
+/// pinned by a test without a device.
+#[cfg(windows)]
+fn planes_read(planes: u32) -> u32 {
+    match planes {
+        0 => 0,
+        1 => 1,
+        _ => 2,
+    }
+}
+
+/// Logs the title's present planes once per new (count, colour spaces, first
+/// formats) combination: the word at 0x28 is otherwise invisible until a
+/// present goes wrong (Tapin `note_planes`; Darner `queue.rs:1005-1011` logs
+/// the spaces on the same change). Formats are read only when the
+/// combination changes, as they cost a resource lookup each.
+#[cfg(windows)]
+fn note_planes(planes: u32, spaces: [Option<u32>; 2], parameters: *const Plane) {
+    static LAST: std::sync::Mutex<Option<(u32, [Option<u32>; 2])>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.as_ref().is_some_and(|(count, seen)| *count == planes && *seen == spaces) {
+        return;
+    }
+    *last = Some((planes, spaces));
+    let format = |index: usize| {
+        plane_resource(parameters, index).map(|resource| {
+            crate::resource::host_resource(resource).map_or(0, |texture| {
+                // SAFETY: a live host resource.
+                unsafe { texture.GetDesc() }.Format.0
+            })
+        })
+    };
+    tracing::info!(
+        planes,
+        ?spaces,
+        formats = ?[format(0), format(1)],
+        "the title's present planes: colour space at 0x28 and the first resource's format"
+    );
 }
 /// Submission tagged with the frame it belongs to `(count, lists, frame
 /// token, flags)`; frames are paced elsewhere, so it runs as a plain one.
@@ -1277,9 +1857,11 @@ pub(crate) fn frame_count() -> u64 {
 /// Shows the first plane's first resource in our window, the second plane's
 /// over it, each from its source rectangle into its place on the screen.
 ///
-/// shortcut: two planes at most, one resource (view) of each, linear
-/// filtering whatever the plane's scale filter, and no colour-space
-/// conversion between planes.
+/// shortcut: two planes at most, one resource (view) of each, and linear
+/// filtering whatever the plane's scale filter. The composer does convert
+/// between the planes' colour spaces: an HDR10 present decodes the scene
+/// from PQ and lifts the SDR interface to paper white before blending in
+/// linear light (`compose.rs`'s `ps_pq`).
 extern "system" fn present(
     this: This,
     planes: u32,
@@ -1374,17 +1956,11 @@ extern "system" fn present(
     #[cfg(windows)]
     if behind::on() && !this.is_null() {
         const COPY_SOURCE: u32 = 0x800;
-        let base_res = if planes > 0
-            // SAFETY: the title passes `planes` plane descriptions.
-            && let Some(plane) = unsafe { plane_parameters.as_ref() }
-            && plane.count > 0
-            && !plane.resources.is_null()
-        {
-            // SAFETY: the plane lists `count` resources.
-            Some(unsafe { *plane.resources })
-        } else {
-            None
-        };
+        let at = planes_at(plane_parameters, planes);
+        let spaces = at.map(|(_, space)| space);
+        let order = plane_order(spaces);
+        note_planes(planes, spaces, plane_parameters);
+        let base_res = at[order[0]].0;
         let take_copy = |resource: This| {
             crate::resource::host_copy(resource).map(|copy| {
                 let state = crate::resource::host_transition(resource, COPY_SOURCE).map_or(COPY_SOURCE, |(_, before)| before);
@@ -1396,10 +1972,7 @@ extern "system" fn present(
             })
         };
         let texture = base_res.and_then(take_copy);
-        let over_res = (planes > 1 && !plane_parameters.is_null())
-            .then(|| overlay_resource(plane_parameters))
-            .flatten()
-            .filter(|&over_res| base_res != Some(over_res));
+        let over_res = at[order[1]].0.filter(|&over_res| base_res != Some(over_res));
         let overlay = over_res.and_then(take_copy);
         let resource = texture.as_ref().map_or(0, |t| t.0);
         // The movie class belongs to this title frame. Decide it here, before
@@ -1407,13 +1980,13 @@ extern "system" fn present(
         // caused it, and carry the answer with the present.
         let video = crate::streamline::take_movie_plane(frame);
         let placement = base_res.map_or([crate::compose::Placement::WHOLE; 2], |base| {
-            placements(plane_parameters, base, over_res.filter(|_| overlay.is_some()))
+            placements(plane_parameters, order, base, over_res.filter(|_| overlay.is_some()))
         });
         behind::present(
             this,
             texture.map(|(_, copy, state)| (copy, state)),
             overlay.map(|(_, copy, state)| (copy, state)),
-            Shown { frame, resource, video, placement },
+            Shown { frame, resource, video, placement, color_space: spaces[order[0]] },
         );
         called.end();
         #[cfg(feature = "diagnostics")]
@@ -1423,41 +1996,39 @@ extern "system" fn present(
         return S_OK;
     }
     #[cfg(windows)]
-    if planes > 0
-        // SAFETY: the title passes `planes` plane descriptions.
-        && let Some(plane) = unsafe { plane_parameters.as_ref() }
-        && plane.count > 0
-        && !plane.resources.is_null()
-        // SAFETY: the plane lists `count` resources.
-        && let resource = unsafe { *plane.resources }
-        && let Some(texture) = crate::resource::host_resource(resource)
-        && let Some(host) = crate::host::host()
-    {
-        const COPY_SOURCE: u32 = 0x800;
-        let state = crate::resource::host_transition(resource, COPY_SOURCE)
-            .map_or(COPY_SOURCE, |(_, before)| before);
-        let overlay = (planes > 1)
-            .then(|| overlay_resource(plane_parameters))
-            .flatten()
-            .filter(|&over_res| over_res != resource)
-            .and_then(|over_res| {
-                crate::resource::host_resource(over_res).map(|over_tex| {
-                    let over_state = crate::resource::host_transition(over_res, COPY_SOURCE)
-                        .map_or(COPY_SOURCE, |(_, before)| before);
-                    (over_res, over_tex, over_state)
-                })
-            });
-        let video = crate::streamline::take_movie_plane(frame);
-        let placement = placements(plane_parameters, resource, overlay.as_ref().map(|(over_res, ..)| *over_res));
-        show_planes(
-            texture,
-            state,
-            overlay.as_ref().map(|(_, tex, st)| (*tex, *st)),
-            Shown { frame, resource: resource as usize, video, placement },
-        );
-        crate::resource::host_transition(resource, state);
-        if let Some((over_res, _, over_state)) = overlay {
-            crate::resource::host_transition(over_res, over_state);
+    if planes > 0 && let Some(host) = crate::host::host() {
+        let at = planes_at(plane_parameters, planes);
+        let spaces = at.map(|(_, space)| space);
+        let order = plane_order(spaces);
+        note_planes(planes, spaces, plane_parameters);
+        if let Some(resource) = at[order[0]].0
+            && let Some(texture) = crate::resource::host_resource(resource)
+        {
+            const COPY_SOURCE: u32 = 0x800;
+            let state = crate::resource::host_transition(resource, COPY_SOURCE)
+                .map_or(COPY_SOURCE, |(_, before)| before);
+            let overlay = at[order[1]]
+                .0
+                .filter(|&over_res| over_res != resource)
+                .and_then(|over_res| {
+                    crate::resource::host_resource(over_res).map(|over_tex| {
+                        let over_state = crate::resource::host_transition(over_res, COPY_SOURCE)
+                            .map_or(COPY_SOURCE, |(_, before)| before);
+                        (over_res, over_tex, over_state)
+                    })
+                });
+            let video = crate::streamline::take_movie_plane(frame);
+            let placement = placements(plane_parameters, order, resource, overlay.as_ref().map(|(over_res, ..)| *over_res));
+            show_planes(
+                texture,
+                state,
+                overlay.as_ref().map(|(_, tex, st)| (*tex, *st)),
+                Shown { frame, resource: resource as usize, video, placement, color_space: spaces[order[0]] },
+            );
+            crate::resource::host_transition(resource, state);
+            if let Some((over_res, _, over_state)) = overlay {
+                crate::resource::host_transition(over_res, over_state);
+            }
         }
         let _ = host;
     }
@@ -1538,17 +2109,28 @@ struct Shown {
     frame: u64,
     resource: usize,
     video: bool,
+    /// The base plane's colour space (`RetailPlane::color_space`, offset
+    /// 0x28): 12 is HDR10 (PQ / BT.2020), 1 scRGB, 0 or absent SDR. Carried
+    /// with the present so the async lane and the host decide on the same
+    /// word the title sent.
+    color_space: Option<u32>,
     /// Where the base plane and the overlay are shown.
     placement: [crate::compose::Placement; 2],
 }
 
-/// Where the base plane (`base`) and the overlay (`overlay`) of a present
-/// are shown.
+/// Where the base plane (`base`, plane `order[0]`) and the overlay
+/// (`overlay`, plane `order[1]`) of a present are shown: each from its own
+/// plane's source rectangle and place.
 #[cfg(windows)]
-fn placements(parameters: *const Plane, base: This, overlay: Option<This>) -> [crate::compose::Placement; 2] {
+fn placements(
+    parameters: *const Plane,
+    order: [usize; 2],
+    base: This,
+    overlay: Option<This>,
+) -> [crate::compose::Placement; 2] {
     [
-        placement(parameters, 0, base),
-        overlay.map_or(crate::compose::Placement::WHOLE, |o| placement(parameters, 1, o)),
+        placement(parameters, order[0], base),
+        overlay.map_or(crate::compose::Placement::WHOLE, |o| placement(parameters, order[1], o)),
     ]
 }
 
@@ -1566,7 +2148,7 @@ fn show_planes(
     if held(what.frame) {
         return;
     }
-    let shown = host.present_placed(texture, state, overlay, what.placement, what.frame, what.video);
+    let shown = host.present_placed(texture, state, overlay, what.placement, what.frame, what.video, what.color_space);
     #[cfg(feature = "diagnostics")]
     blinks(what.frame, what.resource as This, state, shown);
     #[cfg(not(feature = "diagnostics"))]
@@ -1955,6 +2537,75 @@ mod tests {
         assert_eq!(std::mem::offset_of!(RetailPlane, color_space), 0x28);
     }
 
+    /// The base plane's colour-space word is read from the retail 72-byte
+    /// plane at +0x28, at that stride for the plane after it too, and nothing
+    /// is read from a null plane pointer. (Sabotage: read the word at +0x2C
+    /// or use the common prefix's stride and these assertions go red.)
+    #[test]
+    #[cfg(windows)]
+    fn the_present_planes_colour_space_is_read_at_0x28() {
+        let mut planes = [0u8; 144];
+        planes[0x28..0x2c].copy_from_slice(&12u32.to_ne_bytes());
+        planes[0x28 + 72..0x2c + 72].copy_from_slice(&1u32.to_ne_bytes());
+        let at = planes.as_ptr().cast::<Plane>();
+        assert_eq!(plane_color_space(at, 0), Some(12), "HDR10 on the base plane");
+        assert_eq!(plane_color_space(at, 1), Some(1), "scRGB on the plane after it");
+        assert_eq!(plane_color_space(std::ptr::null(), 0), None);
+        assert_eq!(planes_at(at, 1)[1], (None, None), "one plane: no second");
+    }
+
+    /// A present that names no plane reads none, however plausible the plane
+    /// array it points at: the count alone decides, and the behind lane must
+    /// not copy and show a resource still named there from the last frame.
+    /// (Sabotage: make `planes_read` return at least one for a zero count —
+    /// the old unconditional `at(0)` — and the first assertion goes red.)
+    #[test]
+    #[cfg(windows)]
+    fn a_present_naming_no_plane_reads_none() {
+        assert_eq!(planes_read(0), 0, "a count-only present names no plane");
+        assert_eq!(planes_read(1), 1, "one plane");
+        assert_eq!(planes_read(2), 2, "two planes");
+        assert_eq!(planes_read(u32::MAX), 2, "two planes at most");
+        // A reusable array that still describes the last frame: its plane 0
+        // has a resource pointer, but a zero count means it is not read.
+        let mut prefix = [0u8; size_of::<Plane>()];
+        prefix[8..12].copy_from_slice(&1u32.to_ne_bytes()); // count
+        let resources = [0usize; 1];
+        prefix[16..24].copy_from_slice(&(resources.as_ptr() as usize).to_ne_bytes());
+        assert_eq!(planes_at(prefix.as_ptr().cast::<Plane>(), 0), [(None, None); 2]);
+    }
+
+    /// The HDR10 plane becomes the base wherever the title puts it, and only
+    /// when it has a resource to show; an all-SDR present keeps plane 0, as
+    /// before. (Bygone `select_present_planes`, LARP `base_plane`, Darner
+    /// `plane_order`.)
+    #[test]
+    fn a_hdr10_plane_becomes_the_base_wherever_the_title_puts_it() {
+        assert_eq!(plane_order([Some(0), Some(12)]), [1, 0], "the interface first, the scene second");
+        assert_eq!(plane_order([Some(12), Some(0)]), [0, 1], "the scene first");
+        assert_eq!(plane_order([None, Some(12)]), [1, 0], "no interface resource: the scene");
+        assert_eq!(plane_order([Some(12), None]), [0, 1]);
+        assert_eq!(plane_order([Some(0), None]), [0, 1], "one plane, as before");
+        assert_eq!(plane_order([Some(0), Some(0)]), [0, 1], "all SDR, as before");
+        assert_eq!(plane_order([None, None]), [0, 1], "nothing to show");
+        assert_eq!(plane_order([Some(1), Some(12)]), [1, 0], "scRGB is not promoted");
+    }
+
+    /// HDR10 is asked of the chain only on `R10G10B10A2` and scRGB only on
+    /// FP16: a word its chain's format cannot carry stays SDR, and so does an
+    /// all-SDR present. (Darner `target_color_space`; Bygone and Retterry fall
+    /// back to SDR when formats disagree.)
+    #[test]
+    fn the_swap_chain_colour_space_pairs_the_format_with_the_plane() {
+        assert_eq!(swap_chain_color_space(24, Some(12)), 12, "HDR10 on a 10-bit chain");
+        assert_eq!(swap_chain_color_space(10, Some(1)), 1, "scRGB on FP16");
+        assert_eq!(swap_chain_color_space(28, Some(12)), 0, "an 8-bit chain cannot carry HDR10");
+        assert_eq!(swap_chain_color_space(24, Some(1)), 0, "scRGB wants FP16");
+        assert_eq!(swap_chain_color_space(10, Some(12)), 0, "HDR10 wants R10G10B10A2");
+        assert_eq!(swap_chain_color_space(24, Some(0)), 0, "SDR");
+        assert_eq!(swap_chain_color_space(24, None), 0, "the title passed no word");
+    }
+
     /// Both queue tables reach the console's last slot: `EnableLiveDebuggingX`
     /// 0x120 and `WaitX` 0x128 fail as unwritten slots do instead of
     /// jumping through what follows the table. The methods we answer sit
@@ -2297,6 +2948,20 @@ mod tests {
         title_release(f);
     }
 
+    /// A line's signal reaches the value it is at or above, for the fence it
+    /// is on and no other: a wait for it may go behind the flight the signal
+    /// is behind. (The test of the port from Darner PR #93;
+    /// `crate::host::late_fence_met` adds the switch and the line there.)
+    #[test]
+    fn a_line_signal_reaches_the_values_it_is_at_or_above() {
+        let signals = [(0x1000usize, 5u64), (0x2000, 9)];
+        assert!(signal_reaches(signals, 0x1000, 5), "the value signalled");
+        assert!(signal_reaches(signals, 0x1000, 4), "a value below it");
+        assert!(!signal_reaches(signals, 0x1000, 6), "a value above it is not reached");
+        assert!(!signal_reaches(signals, 0x1008, 1), "another fence is not reached");
+        assert!(!signal_reaches([], 0x1000, 0), "nothing in the line");
+    }
+
     #[test]
     fn remapped_spans_skips_untouched_ranges_and_joins_adjacent_ones() {
         let base = 0x5_0000_0000;
@@ -2314,5 +2979,197 @@ mod tests {
                 (base + (1024 + 5 + 500) * PAGE, 4 * PAGE),
             ]
         );
+    }
+
+    /// The prepared path cuts a heavy submission at list boundaries and
+    /// keeps every list in the submission's order: the groups' ranges meet
+    /// end to end, from the first list to the last. (Sabotage: drop the
+    /// final `push(n)` and the walk stops at the last accepted boundary —
+    /// the ranges no longer reach the last list and this goes red.)
+    #[test]
+    #[cfg(windows)]
+    fn prepared_groups_keep_the_submissions_order() {
+        let weights = [100u64, 100, 100, 100];
+        // total 400, two groups: the second boundary's target is 200 and
+        // lists 0 and 1 together reach it.
+        let bounds = prepared_bounds(&weights, 2, 1, |_| true);
+        assert_eq!(bounds, [0, 2, 4]);
+        let ranges: Vec<(usize, usize)> = bounds.windows(2).map(|w| (w[0], w[1])).collect();
+        assert_eq!(ranges, [(0, 2), (2, 4)]);
+        assert_eq!(
+            ranges.iter().flat_map(|&(a, b)| a..b).collect::<Vec<_>>(),
+            [0, 1, 2, 3],
+            "every list exactly once, in order"
+        );
+    }
+
+    /// A dependency that runs from a later list back to an earlier one
+    /// forbids every boundary it crosses, and the submission is sent as
+    /// one. The test asks the predicate the call site asks
+    /// ([`prepared_closed`]): what a boundary leaves ahead goes first, what
+    /// it leaves next is prepared behind it. (Sabotage: have
+    /// `prepared_bounds` accept a boundary without asking `closed` — the
+    /// fork's `rest_reason` check dropped — and this goes red: the plan
+    /// becomes `[0, 2, 4]`. Swap the sides the predicate is asked about,
+    /// `joins(next, ahead)`, and it accepts every boundary likewise:
+    /// `[true, false, false]` becomes `[true, true, true]`, and the plan
+    /// `[0, 2, 4]`.)
+    #[test]
+    #[cfg(windows)]
+    fn a_backward_edge_forbids_the_split() {
+        let lists = [0usize, 1, 2, 3];
+        let weights = [100u64, 100, 100, 100];
+        // List 3 depends on list 1 (what a later list writes meeting an
+        // earlier list's wait, or a later preparation changing what an
+        // earlier one reads): every boundary after 1 and up to 3 crosses
+        // it, from the later side back to the earlier.
+        let joins = |ahead: &[usize], next: &[usize]| !(ahead.contains(&1) && next.contains(&3));
+        let closed = |j: usize| prepared_closed(&lists, j, joins);
+        // The predicate's own answers at the boundaries the walk looks at:
+        let answers: Vec<bool> = (1..lists.len()).map(closed).collect();
+        assert_eq!(answers, [true, false, false], "the edge crosses every boundary after 1, up to 3");
+        assert_eq!(prepared_bounds(&weights, 2, 1, closed), [0, 4], "no boundary crosses the edge");
+        // The same submission without the edge is split, so the refusal is
+        // the edge's.
+        assert_eq!(prepared_bounds(&weights, 2, 1, |_| true), [0, 2, 4]);
+    }
+
+    /// A dependency wholly inside one group is no boundary's business: an
+    /// edge from list 1 to list 2 lies in the second group when the cut is
+    /// before list 1, and the split stands.
+    #[test]
+    #[cfg(windows)]
+    fn an_edge_inside_a_group_is_fine() {
+        let weights = [150u64, 10, 10, 10];
+        // total 180, two groups: the target is 90 and list 0 alone reaches
+        // it. The edge 1 -> 2 does not cross a boundary before list 1.
+        let closed = |j: usize| j <= 1;
+        assert_eq!(prepared_bounds(&weights, 2, 1, closed), [0, 1, 4]);
+        // The edge is inside [1, 4): no group boundary separates 1 and 2.
+        let bounds = prepared_bounds(&weights, 2, 1, closed);
+        assert!(bounds.windows(2).any(|w| w[0] <= 1 && 2 < w[1]));
+    }
+
+    /// A boundary refused at one weight is tried again where the next
+    /// target is reached, rather than ending the walk.
+    #[test]
+    #[cfg(windows)]
+    fn a_refused_boundary_is_tried_again_at_the_next_weight() {
+        let weights = [100u64, 100, 100, 100, 100, 100];
+        // total 600, two groups: the only boundary that crosses the edge is
+        // before list 3; the walk refuses it and cuts before list 4 instead.
+        let closed = |j: usize| j != 3;
+        assert_eq!(prepared_bounds(&weights, 2, 1, closed), [0, 4, 6]);
+    }
+
+    /// A light submission is sent as one, as in the fork: extra calls to the
+    /// queue cost more than the overlap they buy.
+    #[test]
+    #[cfg(windows)]
+    fn a_light_submission_is_sent_as_one() {
+        assert_eq!(prepared_bounds(&[10, 10], 3, 512, |_| true), [0, 2]);
+    }
+
+    /// A list's weight is what it recorded since its last preparation, not
+    /// its lifetime count: the reviewer's replay. Four lists whose lifetime
+    /// counters stand at [3.6M, 40, 40, 40] weigh the first alone past the
+    /// halfway target and cut before list 1 ([0, 1, 4]); weighed by what
+    /// each recorded since its last preparation (40 calls each) the
+    /// submission is light and goes as one. Six lists through the same
+    /// history give [0, 4, 6] by their counters (the boundary before 4
+    /// taken after the ones before it were refused) and one group by their
+    /// own work. (Sabotage: weigh a list by its lifetime counter again,
+    /// `1 + now` and no baseline, and this goes red: `[0, 1, 4]` against
+    /// `[0, 4]`.)
+    #[test]
+    #[cfg(windows)]
+    fn prepared_weight_counts_the_work_since_the_last_preparation() {
+        let own = |keys: &[usize], now: &[u64]| -> Vec<u64> {
+            let lists: Vec<(usize, u64)> = keys.iter().copied().zip(now.iter().copied()).collect();
+            prepared_weights(&lists)
+        };
+        // The counts at the lists' first preparation and at the next, each
+        // list having recorded 40 more calls in between. The first list has
+        // been alive and busy since the title started; the others are young.
+        let first = [3_600_000u64, 40, 40, 40];
+        let next = [3_600_040u64, 80, 80, 80];
+        let _ = own(&[11, 12, 13, 14], &first); // the first preparation keeps the baselines
+        let weight = own(&[11, 12, 13, 14], &next);
+        assert_eq!(weight, [41, 41, 41, 41], "40 calls each, and one for the list");
+        // By the counters themselves the old list alone reaches the target.
+        let lifetime: Vec<u64> = next.iter().map(|&calls| 1 + calls).collect();
+        assert_eq!(prepared_bounds(&lifetime, 2, 512, |_| true), [0, 1, 4]);
+        // By their own work they are light: one group.
+        assert_eq!(prepared_bounds(&weight, 2, 512, |_| true), [0, 4]);
+
+        // A heavy recording (400 calls each since the last preparation) is
+        // weighed as such and cut where its own weight says.
+        let first = [3_600_000u64, 40, 40, 40];
+        let next = [3_600_400u64, 440, 440, 440];
+        let _ = own(&[21, 22, 23, 24], &first);
+        let weight = own(&[21, 22, 23, 24], &next);
+        assert_eq!(weight, [401, 401, 401, 401]);
+        assert_eq!(prepared_bounds(&weight, 2, 512, |_| true), [0, 2, 4]);
+        let lifetime: Vec<u64> = next.iter().map(|&calls| 1 + calls).collect();
+        assert_eq!(prepared_bounds(&lifetime, 2, 512, |_| true), [0, 1, 4]);
+
+        // Six lists: cut at the fourth boundary by the counters, once the
+        // ones before it are refused; one group by their own work.
+        let first = [3_600_000u64, 40, 40, 40, 40, 40];
+        let next = [3_600_040u64, 80, 80, 80, 80, 80];
+        let _ = own(&[31, 32, 33, 34, 35, 36], &first);
+        let weight = own(&[31, 32, 33, 34, 35, 36], &next);
+        assert_eq!(weight, [41; 6]);
+        let lifetime: Vec<u64> = next.iter().map(|&calls| 1 + calls).collect();
+        let closed = |j: usize| j >= 4;
+        assert_eq!(prepared_bounds(&lifetime, 2, 512, closed), [0, 4, 6]);
+        assert_eq!(prepared_bounds(&weight, 2, 512, closed), [0, 6]);
+    }
+
+    /// A submission that goes without the prepared path is prepared all the
+    /// same: one list, a refused split, or lists held part by part never
+    /// reach [`prepared_weights`], so [`prepared_note`] moves their
+    /// baselines where they leave, and the next weighing counts only what
+    /// the title recorded after that submission. The reviewer's replay: a
+    /// compute list of 433 commands with waits (`submit_cut`'s
+    /// `detach_parts`, the frame the module doc cites at `queue.rs:154`) is
+    /// later recycled into a light submission; without the note it weighs
+    /// its 433 old calls again (444), with it only the ten it recorded in
+    /// the light submission (11). (Sabotage: make [`prepared_record`] insert
+    /// nothing — the refresh removed — and this goes red: `[444, 444]`
+    /// against `[11, 444]`.)
+    #[test]
+    #[cfg(windows)]
+    fn an_unweighed_submission_moves_the_baseline_too() {
+        // Key 41's last weighing was long ago, at 3.6M calls; it then
+        // records 433 calls and is sent through an unweighed submission
+        // (held part by part), which notes the count; recycled, it records
+        // ten more calls, and this submission is weighed.
+        let _ = prepared_weights(&[(41, 3_600_000)]);
+        prepared_record(&[(41, 3_600_433)]);
+        // Key 42 has the same history but its unweighed submission is not
+        // noted, standing for the bookkeeping before the fix beside it.
+        let _ = prepared_weights(&[(42, 3_600_000)]);
+        let weight = prepared_weights(&[(41, 3_600_443), (42, 3_600_443)]);
+        assert_eq!(weight, [11, 444], "only key 41's old work was noted away");
+        // What the weights do to the split: the two lists' own work is
+        // light and goes as one, the stale count alone would split it.
+        assert_eq!(prepared_bounds(&[11, 11], 2, 512, |_| true), [0, 2]);
+        assert_eq!(prepared_bounds(&[444, 444], 2, 512, |_| true), [0, 1, 2]);
+    }
+
+    /// The call site sends one range per group, and a plan of one group is
+    /// the path without the switch, byte for byte: the caller takes the
+    /// original detach-and-send branch. (Sabotage: make `prepared_ranges`
+    /// return a one-element vector for `[0, n]` and the caller would send
+    /// the same lists twice.)
+    #[test]
+    #[cfg(windows)]
+    fn a_single_group_is_the_path_without_the_switch() {
+        for n in 0..8 {
+            assert_eq!(prepared_ranges(&[0, n]), None, "one group, n={n}");
+        }
+        assert_eq!(prepared_ranges(&[0, 2, 4]), Some(vec![(0, 2), (2, 4)]));
+        assert_eq!(prepared_ranges(&[0, 2, 3, 4]), Some(vec![(0, 2), (2, 3), (3, 4)]));
     }
 }

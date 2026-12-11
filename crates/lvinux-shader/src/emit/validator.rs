@@ -2,13 +2,23 @@
 //! offline batch. Translated shaders do not need it: they carry the
 //! container hash we compute (`container::hash`).
 //!
+//! Its version is the native half of the SM 6.9 opacity-micromap gate
+//! ([`supports_dxil_1_9`]): DXC's validator rejects a module whose
+//! `dx.valver` is newer than itself (`ValidateValidatorVersion`,
+//! `MetaVersionSupported`), so an old `dxil.dll` would reject the route's
+//! `[1, 9]` container. `IDxcVersionInfo::GetVersion` answers from that same
+//! `GetValidationVersion`, which makes the gate exact rather than a proxy.
+//! No validator can be loaded: `None`, nothing to check. Wine: skipped,
+//! because vkd3d-proton translates the DXIL itself and does not load
+//! `dxil.dll`.
+//!
 //! The DLL is found at `LVINUX_DXIL` if set, else the newest Windows SDK's
 //! `bin\<version>\x64\dxil.dll`, else wherever `LoadLibrary` finds it.
 
 use std::ffi::c_void;
 use std::path::PathBuf;
 
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress, LoadLibraryW};
 
 type Hresult = i32;
 
@@ -26,6 +36,17 @@ const IID_IDXC_VALIDATOR: Guid = Guid(
     0x1fd7,
     0x4826,
     [0x98, 0x11, 0x28, 0x57, 0xe7, 0x97, 0xf4, 0x9a],
+);
+/// `IDxcVersionInfo` (`include/dxc/dxcapi.h`,
+/// `b04f5b50-2059-4f12-a8ff-a1e0cde1cc7e`): `GetVersion` is slot 3 (after
+/// IUnknown's three), `GetFlags` slot 4. The validator implements it —
+/// `DxcValidator : IDxcValidator2, IDxcVersionInfo{,2}` in
+/// `tools/clang/tools/dxcvalidator/dxcvalidator.cpp`.
+const IID_IDXC_VERSION_INFO: Guid = Guid(
+    0xb04f_5b50,
+    0x2059,
+    0x4f12,
+    [0xa8, 0xff, 0xa1, 0xe0, 0xcd, 0xe1, 0xcc, 0x7e],
 );
 /// `DxcValidatorFlags_InPlaceEdit`: sign the container we pass.
 const IN_PLACE_EDIT: u32 = 1;
@@ -161,6 +182,31 @@ impl Validator {
         }
     }
 
+    /// The validator's own `(major, minor)` from
+    /// `IDxcVersionInfo::GetVersion` — the pair `ValidateValidatorVersion`
+    /// compares `dx.valver` against — or `None` when the object does not
+    /// implement the interface (no shipped `dxil.dll` is known to lack it).
+    pub fn version(&self) -> Option<(u32, u32)> {
+        // SAFETY: QueryInterface (slot 0) with a live object we own, then
+        // IDxcVersionInfo::GetVersion (slot 3); the out-parameter types are
+        // the interface's.
+        unsafe {
+            let mut info: Object = std::ptr::null_mut();
+            let query: unsafe extern "system" fn(Object, *const Guid, *mut Object) -> Hresult =
+                method(self.object, 0);
+            if query(self.object, &IID_IDXC_VERSION_INFO, &mut info) < 0 || info.is_null() {
+                return None;
+            }
+            let mut major = 0;
+            let mut minor = 0;
+            let get: unsafe extern "system" fn(Object, *mut u32, *mut u32) -> Hresult =
+                method(info, 3);
+            let hr = get(info, &mut major, &mut minor);
+            release(info);
+            if hr < 0 { None } else { Some((major, minor)) }
+        }
+    }
+
     /// Validates `container` and signs it in place; the error text if it
     /// is rejected.
     pub fn validate(&mut self, container: &mut [u8]) -> Result<(), String> {
@@ -227,4 +273,45 @@ impl Drop for Validator {
         // SAFETY: we own one reference.
         unsafe { release(self.object) };
     }
+}
+
+/// Whether a native validator accepts the SM 6.9 route's `dx.valver`
+/// `[1, 9]`: `None` when no `dxil.dll` can be loaded (nothing to check —
+/// the D3D12 runtime does not validate), `Some(verdict)` when one can.
+///
+/// Skipped under Wine (Proton included): vkd3d-proton translates the DXIL
+/// itself and never loads `dxil.dll`, so a stale DLL in a prefix must not
+/// turn the Proton route off. On native Windows an old validator would
+/// reject the route's container (`ValidateValidatorVersion`), which is the
+/// case this leg exists to catch. A validator that cannot answer
+/// [`Validator::version`] counts as not 1.9.
+pub fn supports_dxil_1_9() -> Option<bool> {
+    static SUPPORT: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *SUPPORT.get_or_init(|| {
+        if under_wine() {
+            return None;
+        }
+        let validator = Validator::load(Validator::default_path().as_deref()).ok()?;
+        Some(
+            validator
+                .version()
+                .is_some_and(|(major, minor)| super::validator_takes_dxil_1_9(major, minor)),
+        )
+    })
+}
+
+/// Whether this process runs under Wine (Proton included): its ntdll
+/// exports `wine_get_version`. The same probe as `lvinux-gpu`'s
+/// `watch::on_wine`, repeated here because that one is private to that
+/// crate.
+fn under_wine() -> bool {
+    static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WINE.get_or_init(|| {
+        // SAFETY: plain lookups in ntdll, loaded in every process.
+        unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            !ntdll.is_null()
+                && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+        }
+    })
 }

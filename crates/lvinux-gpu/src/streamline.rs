@@ -312,9 +312,33 @@ struct Calls {
     /// the frame whose simulation began.
     framegen_on: bool,
     framegen_times: u32,
+    /// The last present's `slDLSSGGetState` read nothing, so the times it set are the
+    /// asked ones, not the card's: the next present asks again rather than take them
+    /// as applied.
+    framegen_state_unread: bool,
     simulating: Option<u32>,
     /// Whether Reflex low latency is on ([`set_reflex`]).
     reflex_on: bool,
+}
+
+impl Calls {
+    /// Whether the options must be set again this present: they changed, or the last
+    /// present could not read the card's state and must ask again.
+    fn framegen_due(&self, on: bool, times: u32) -> bool {
+        on != self.framegen_on || times != self.framegen_times || self.framegen_state_unread
+    }
+
+    /// Records a `slDLSSGSetOptions` that was accepted. The times are the ones applied,
+    /// except when the state was not read: then they are the asked ones, which are not
+    /// recorded as applied (the last confirmed ones stay, and [`Self::framegen_due`]
+    /// makes the next present ask again).
+    fn framegen_applied(&mut self, on: bool, times: u32, state_unread: bool) {
+        self.framegen_on = on;
+        self.framegen_state_unread = on && state_unread;
+        if !self.framegen_state_unread {
+            self.framegen_times = times;
+        }
+    }
 }
 
 static CALLS: Mutex<Calls> = Mutex::new(Calls {
@@ -322,6 +346,7 @@ static CALLS: Mutex<Calls> = Mutex::new(Calls {
     last: None,
     framegen_on: false,
     framegen_times: 0,
+    framegen_state_unread: false,
     simulating: None,
     reflex_on: false,
 });
@@ -359,23 +384,30 @@ static NGX_FAILED: AtomicU64 = AtomicU64::new(0);
 static DLSS_GIVEN_UP: AtomicBool = AtomicBool::new(false);
 
 /// Failed evaluations from which DLSS is given up, if they are nine in
-/// ten of the evaluations recorded.
+/// ten of the evaluations attempted (failed or recorded).
 const NGX_FAILED_ENOUGH: u64 = 90;
 
-/// Whether DLSS is given up for the run (see [`NGX_FAILED`]).
-fn dlss_failing(failed: u64, evaluated: u64) -> bool {
-    failed >= NGX_FAILED_ENOUGH && failed * 10 >= evaluated * 9
+/// Whether DLSS is given up for the run (see [`NGX_FAILED`]): `failed` of
+/// the `successful` evaluations recorded, weighed against every attempt —
+/// the failed ones and the recorded ones together. Against the recorded ones
+/// alone, 90 failures among 100 successes (47% of the attempts) would read as
+/// nine in ten.
+fn dlss_failing(failed: u64, successful: u64) -> bool {
+    let attempts = failed.saturating_add(successful);
+    failed >= NGX_FAILED_ENOUGH && failed.saturating_mul(10) >= attempts.saturating_mul(9)
 }
 
 fn ngx_evaluate_failed(text: &str) {
     let failed = NGX_FAILED.fetch_add(1, Relaxed) + 1;
+    let successful = EVALUATED_ALL.load(Relaxed);
     if !DLSS_GIVEN_UP.load(Relaxed)
-        && dlss_failing(failed, EVALUATED_ALL.load(Relaxed))
+        && dlss_failing(failed, successful)
         && !DLSS_GIVEN_UP.swap(true, Relaxed)
     {
         tracing::error!(
             failed,
-            evaluated = EVALUATED_ALL.load(Relaxed),
+            successful,
+            attempts = failed.saturating_add(successful),
             last = text,
             "DLSS: the driver refused nearly every upscaling, which leaves the picture black; DLSS and frame generation are off for this run and the game's own FSR upscales.              If the NVIDIA App has a DLSS override on for this game (Graphics > the program > DLSS Override), turn it off"
         );
@@ -477,7 +509,7 @@ pub fn init(asked: &Asked) -> Available {
         dlss_fg_supported: available.framegen,
         mfg_loaded,
         fsr_asked: asked.fsr_framegen,
-        fsr_loaded: fsr_framegen,
+        fsr_loaded: AtomicBool::new(fsr_framegen),
         fsr_needs_dlss,
     });
     Available { fsr_framegen, ..available }
@@ -493,6 +525,7 @@ struct InitOutcome {
 }
 
 /// What the start found out about frame generation on this card ([`notice`]).
+#[derive(Default)]
 struct Facts {
     adapter: String,
     /// Why DLSS upscaling is not running (`None`: it runs).
@@ -505,7 +538,10 @@ struct Facts {
     /// Generation itself, whatever the card's driver says.
     mfg_loaded: bool,
     fsr_asked: bool,
-    fsr_loaded: bool,
+    /// FSR frame generation loaded. The host FidelityFX upscaler can be
+    /// enabled after the start ([`enable_host_fsr4`]) and still bring frame
+    /// generation, so this is not fixed with the rest.
+    fsr_loaded: AtomicBool,
     /// FSR 3 frame generation was asked and stays off: DLSS upscaling is not running.
     fsr_needs_dlss: bool,
 }
@@ -596,7 +632,14 @@ pub fn notice_at_start() -> Vec<String> {
 
 /// Whether either frame-generation backend was actually made available.
 pub(crate) fn framegen_available() -> bool {
-    FACTS.get().is_some_and(|f| f.dlss_fg_supported || f.fsr_loaded)
+    FACTS.get().is_some_and(backend_available)
+}
+
+/// Whether `f`'s card has a frame-generation backend: DLSS Frame Generation
+/// supported, or FidelityFX loaded ([`enable_host_fsr4`] may load it after
+/// the start, and it brings frame generation with it).
+fn backend_available(f: &Facts) -> bool {
+    f.dlss_fg_supported || f.fsr_loaded.load(Relaxed)
 }
 
 fn notice_of(f: &Facts, dlss_live: bool, fsr_live: bool) -> Vec<String> {
@@ -674,7 +717,7 @@ fn notice_of(f: &Facts, dlss_live: bool, fsr_live: bool) -> Vec<String> {
             Some(NoDlss::Other(_)) => "DLSS UPSCALING DID NOT START (SEE THE LOG)",
             _ => "DLSS UPSCALING IS OFF: TURN IT ON IN F1 > DLSS",
         }.into());
-    } else if f.fsr_asked && !f.fsr_loaded {
+    } else if f.fsr_asked && !f.fsr_loaded.load(Relaxed) {
         lines.push("FRAME GEN OFF: AMD FSR 3 FILES NOT FOUND".into());
         lines.push("(AMD FIDELITYFX DLLS, LVINUX_FIDELITYFX_DIR)".into());
     } else if no_dlss_fg {
@@ -1218,9 +1261,15 @@ pub fn fsr4_requested() -> bool {
 }
 
 /// Prepares the AMD presentation path after the host FidelityFX upscaler
-/// has been validated on the selected device.
+/// has been validated on the selected device. Frame generation comes with
+/// it, so a success here makes [`framegen_available`] true even though the
+/// start found none (the FSR 4 path is decided after it).
 pub fn enable_host_fsr4(dir: &Path) -> bool {
-    fsr::ml_requested() && fsr::init(dir)
+    let loaded = fsr::ml_requested() && fsr::init(dir);
+    if loaded && let Some(f) = FACTS.get() {
+        f.fsr_loaded.store(true, Relaxed);
+    }
+    loaded
 }
 
 pub fn serving() -> bool {
@@ -1235,10 +1284,13 @@ static LAST_UPSCALE: std::sync::Mutex<Option<(u32, [u32; 2], [u32; 2], u32, std:
 
 /// What DLSS upscaled in the last two seconds: the mode's name, the scene's
 /// size, the output's and the preset's letter (`None` for the default).
+/// `LVINUX_DLSS_PRESET=auto` names the model per mode: the letter is the one
+/// that mode resolved to, the model actually used, not "no letter".
 pub(crate) fn upscaled_lately() -> Option<(&'static str, [u32; 2], [u32; 2], Option<char>)> {
     let last = *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner());
     let (mode, render, output, preset, at) = last?;
     (at.elapsed() < std::time::Duration::from_secs(2)).then(|| {
+        let preset = plan::resolve(preset, mode);
         let letter = (preset > 0 && preset <= 26).then(|| char::from(b'A' + (preset - 1) as u8));
         (plan::sl_mode_name(mode), render, output, letter)
     })
@@ -1584,6 +1636,13 @@ pub fn upscale(up: &Upscale) -> Taken {
     let asked = crate::list::external(
         up.list,
         Box::new(move |host| {
+            // The default path notes the frame's inputs from host copies before the
+            // evaluation, whether or not DLSS records: the copies are cheap and keep the
+            // present's tags in step with the frame. The snapshot path is deliberately the
+            // other way: it copies depth and motion into the snapshot only after a
+            // successful evaluation (eff3eb29), because a snapshot exists for the frame
+            // DLSS actually upscaled — with the evaluation failed the output keeps what it
+            // had, and the present must not tag inputs for a frame that was not generated.
             if framegen && !snapshot {
                 note(host, &up, id, false);
             }
@@ -1691,7 +1750,7 @@ fn validate(up: &Upscale) -> Result<(), &'static str> {
         let Some(copy) = crate::resource::host_copy(resource) else {
             return Err("a texture of the upscaling has no host copy (a buffer?)");
         };
-        let wanted = if i == OUTPUT { plan::output_state(state) } else { plan::input_state(state) };
+        let wanted = if i == OUTPUT { plan::output_state() } else { plan::input_state(state) };
         if crate::host::legal_state(&copy.texture, wanted) != wanted {
             return Err(if i == OUTPUT {
                 "the output cannot be written by a shader (no unordered access)"
@@ -2185,7 +2244,7 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         if i != OUTPUT && crate::external::prepare_input(host, resource).is_none() {
             return fail("an input could not be prepared");
         }
-        let wanted = if i == OUTPUT { plan::output_state(state) } else { plan::input_state(state) };
+        let wanted = if i == OUTPUT { plan::output_state() } else { plan::input_state(state) };
         let Some((texture, legal)) = crate::external::host_texture(host, resource, wanted) else {
             return fail("a texture has no host copy");
         };
@@ -2312,9 +2371,23 @@ fn state_read(code: i32) -> bool {
 
 /// The most frames frame generation makes for each rendered one, from a state
 /// `slDLSSGGetState` returned `code` for: its `num_frames_to_generate_max`,
-/// or one where it read nothing ([`state_read`]).
-fn most_generated(code: i32, max: u32) -> u32 {
-    if state_read(code) { max.max(1) } else { 1 }
+/// or nothing where it read nothing ([`state_read`]) — an unread state must
+/// not cap what was asked.
+fn most_generated(code: i32, max: u32) -> Option<u32> {
+    state_read(code).then(|| max.max(1))
+}
+
+/// `LVINUX_DLSS_RANGE`, read once: the range decision is taken at every
+/// upscaling, but the switch does not change under it.
+fn range_asked() -> bool {
+    static RANGE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *RANGE.get_or_init(|| range_on(std::env::var_os("LVINUX_DLSS_RANGE").as_deref()))
+}
+
+/// Whether the switch's value asks for the mode's whole render range: on
+/// unless exactly `0`.
+fn range_on(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v != "0")
 }
 
 /// The DLSS evaluation of `textures` recorded into the open command list
@@ -2373,7 +2446,7 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
     // minimum and maximum: where the optimal size is smaller than the scene but the range
     // holds it, the mode is offered at its maximum. `LVINUX_DLSS_RANGE=0`: as before.
     // Decided here, not cached: the same output and mode see other render sizes.
-    let range = std::env::var_os("LVINUX_DLSS_RANGE").is_none_or(|v| v != "0");
+    let range = range_asked();
     let render = camera.render;
     let optimal = |calls: &mut Calls, mode: u32| -> Option<[u32; 2]> {
         let [opt, min, max] = answered(calls, mode)?;
@@ -2424,7 +2497,6 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
     }
     let changed = calls.last != Some((mode, camera.render, output));
     calls.last = Some((mode, camera.render, output));
-    *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()) = Some((mode, camera.render, output, plan.asked.preset, std::time::Instant::now()));
     let token = frame_token(sl, id as u32).ok_or("no frame token")?;
     let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
     // SAFETY: constants for this frame and viewport.
@@ -2454,12 +2526,10 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
     inputs.extend(tags.iter_mut().map(|t| std::ptr::from_ref(&t.base)));
     // SAFETY: an open command list; inputs that live through the call.
     let code = unsafe { (sl.evaluate_feature)(abi::FEATURE_DLSS, token, inputs.as_ptr(), inputs.len() as u32, list) };
-    let Some(over_budget) = evaluated(code) else {
-        return Err(format!("slEvaluateFeature: {} ({code})", abi::result_name(code)));
-    };
-    if let Some(began) = began {
-        spent(T_UPSCALE, began);
-    }
+    let over_budget = finish_evaluation(code, began, || {
+        *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((mode, camera.render, output, plan.asked.preset, std::time::Instant::now()));
+    })?;
     Ok(Recorded {
         mode,
         optimal: optimal_of_mode(mode),
@@ -2468,6 +2538,22 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
         mvec_scale: constants.mvec_scale,
         over_budget,
     })
+}
+
+/// The tail of a recording: `code` is what `slEvaluateFeature` answered, and
+/// `note` records the upscaling for the F3 panel — run only when Streamline
+/// accepted the evaluation, so a refused one is not "upscaled lately". The
+/// timing is added on that path too. Whether the card's memory was past its
+/// budget.
+fn finish_evaluation(code: i32, began: Option<std::time::Instant>, note: impl FnOnce()) -> Result<bool, String> {
+    let Some(over_budget) = evaluated(code) else {
+        return Err(format!("slEvaluateFeature: {} ({code})", abi::result_name(code)));
+    };
+    note();
+    if let Some(began) = began {
+        spent(T_UPSCALE, began);
+    }
+    Ok(over_budget)
 }
 
 /// The title's FidelityFX upscaler `context` is destroyed: what DLSS made
@@ -2713,14 +2799,40 @@ pub(crate) struct Presenting {
     snapshot: Option<Arc<FgSnapshot>>,
 }
 
+/// Whether frame generation runs on this present: not for a movie plane, and
+/// only when the frame's constants and its tags were both accepted. With
+/// refused constants the camera is one frame old (or none), and a generated
+/// frame from it would interpolate the wrong motion.
+fn generating_this_frame(video: bool, tagged: i32, constants: i32) -> bool {
+    !video && tagged == 0 && constants == 0
+}
+
+/// The latency markers in front of a present of `frame`, in the order PCL
+/// expects: `SIMULATION_START` (already out, and so skipped, when the
+/// previous present started this frame's simulation for it),
+/// `SIMULATION_END`, `RENDER_SUBMIT_START` and `RENDER_SUBMIT_END`. Render
+/// submit is opened and closed here as a pair, before any path that returns
+/// `None` without tracking the present, so no start is left open when frame
+/// generation is not ready (docs/dlss.md:146-148). The index says where to
+/// begin sending (`1` when the simulation start is already out).
+fn begin_markers(simulating: Option<u32>, frame: u32) -> ([u32; 4], usize) {
+    (
+        [abi::SIMULATION_START, abi::SIMULATION_END, abi::RENDER_SUBMIT_START, abi::RENDER_SUBMIT_END],
+        usize::from(simulating == Some(frame)),
+    )
+}
+
 /// Before our swap chain's Present of title frame `frame`: with frame
 /// generation, the frame's latency markers, constants and tags, and whether
 /// frame generation runs on it (it does when an upscaling was submitted
-/// since the last present, and the present is not a movie plane).
+/// since the last present, the present is not a movie plane, and the frame's
+/// constants and tags were accepted).
 pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Option<Presenting> {
     if !FG_READY.load(Acquire) || !SWAP_CHAIN_PROXIED.load(Acquire) {
         // PCL markers are latency statistics from the title's input to its
-        // present: sent even when frame generation is not ready. Nothing
+        // present: sent even when frame generation is not ready. Render
+        // submit is opened and closed here as a pair, before the return, so
+        // no start is left open when the present is not tracked. Nothing
         // happens when Streamline gave us no marker function (no PCL feature,
         // or no device yet), so a start without it is unchanged.
         if let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get())
@@ -2729,14 +2841,12 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
         {
             let began = std::time::Instant::now();
             let mut calls = calls();
+            let (markers, from) = begin_markers(calls.simulating, frame as u32);
             // SAFETY: markers for a token of ours.
             unsafe {
-                if calls.simulating != Some(frame as u32) {
-                    marker(abi::SIMULATION_START, token);
+                for &code in &markers[from..] {
+                    marker(code, token);
                 }
-                marker(abi::SIMULATION_END, token);
-                marker(abi::RENDER_SUBMIT_START, token);
-                marker(abi::RENDER_SUBMIT_END, token);
             }
             calls.simulating = None;
             drop(calls);
@@ -2780,13 +2890,11 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
         spent(T_MARKERS, began);
     };
     let mut calls = calls();
-    if calls.simulating != Some(frame) {
-        mark(abi::SIMULATION_START);
+    let (markers, from) = begin_markers(calls.simulating, frame);
+    for &code in &markers[from..] {
+        mark(code);
     }
     calls.simulating = None;
-    mark(abi::SIMULATION_END);
-    mark(abi::RENDER_SUBMIT_START);
-    mark(abi::RENDER_SUBMIT_END);
     let fresh = {
         let latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
         latest
@@ -2807,9 +2915,9 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
         let camera = camera.planes_in_order();
         let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
         // SAFETY: constants for this frame and viewport.
-        let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
-        if code != 0 {
-            once!(warn, "frame generation: slSetConstants: {} ({code})", abi::result_name(code));
+        let constants_code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
+        if constants_code != 0 {
+            once!(warn, "frame generation: slSetConstants: {} ({constants_code})", abi::result_name(constants_code));
         }
         let mut resources = vec![
             (depth.tagged(), abi::BUFFER_DEPTH, camera.render),
@@ -2837,9 +2945,9 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
             .collect();
         // SAFETY: tags of live textures in the states they are in at the
         // present (the line of submissions sends the present after them).
-        let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
-        if code != 0 {
-            once!(warn, "frame generation: slSetTagForFrame: {} ({code})", abi::result_name(code));
+        let tagged = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
+        if tagged != 0 {
+            once!(warn, "frame generation: slSetTagForFrame: {} ({tagged})", abi::result_name(tagged));
         }
         once!(
             info,
@@ -2859,8 +2967,10 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
             "DLSS Frame Generation: first frame with depth and motion vectors tagged"
         );
         // A movie plane was recorded for this present: the tags are kept in
-        // step, but generation must not interpolate the black bars.
-        if video { false } else { code == 0 }
+        // step, but generation must not interpolate the black bars. Constants
+        // the driver refused leave the camera of a frame before: generate
+        // nothing from them.
+        generating_this_frame(video, tagged, constants_code)
     } else {
         if calls.framegen_on {
             // No upscaling this frame (a menu, a load): what was tagged may
@@ -2893,17 +3003,35 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
     }
     let on = on && wanted != 0;
     let times = if on { wanted } else { 0 };
-    if on != calls.framegen_on || times != calls.framegen_times {
-        let mut options = abi::DlssgOptions::new(if on { abi::DLSSG_ON } else { abi::DLSSG_OFF });
-        // `LVINUX_FRAMEGEN_X=2..6`: frames shown for each one rendered (2 unless set), no more
-        // than this card and driver generate (the state says how many: 5 on an RTX 50).
-        // The state is asked with the options the switch sets: the back buffers and the
-        // picture's size, which the driver takes into what it says it generates.
-        options.num_back_buffers = crate::host::BUFFERS;
-        options.num_frames_to_generate = wanted.max(2) - 1;
-        options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
-        options.color_width = planes.size[0];
-        options.color_height = planes.size[1];
+    if calls.framegen_due(on, times) {
+        // `LVINUX_DLSS_DYNAMIC_MFG=1`: Dynamic MFG (`DLSSGMode::eDynamic`) with the target
+        // rate from `LVINUX_DLSS_DYNAMIC_MFG_RATE` (Hz; 0 or unset = the display's refresh,
+        // `sl_dlss_g.h:118-120`). Fixed multiplier otherwise. The guide (§14.2) says check
+        // the state's `bIsDynamicMFGSupported` before asking for `eDynamic`; where it is not
+        // set, `eOn` stays (the guide's fallback) and one line says why.
+        let mut dynamic = on && crate::asked_for!("LVINUX_DLSS_DYNAMIC_MFG");
+        if dynamic {
+            // The probe asks with `eOn`: the state is asked about support, not for support.
+            let mut probe = abi::DlssgOptions::new(abi::DLSSG_ON);
+            probe.num_back_buffers = crate::host::BUFFERS;
+            probe.color_width = planes.size[0];
+            probe.color_height = planes.size[1];
+            if !dynamic_mfg_supported(functions, &viewport, &probe) {
+                tracing::warn!(
+                    "DLSS Frame Generation: LVINUX_DLSS_DYNAMIC_MFG=1 was asked, but this card/driver reports no Dynamic MFG support (bIsDynamicMFGSupported); using the fixed multiplier"
+                );
+                dynamic = false;
+            }
+        }
+        let (mode, rate_hz, rate_warning) = framegen_mode(dynamic, dynamic_mfg_rate_asked());
+        say_dynamic_mfg_rate_once(rate_warning);
+        let mut options = present_options(
+            if on { mode } else { abi::DLSSG_OFF },
+            if dynamic { rate_hz as f32 } else { 0.0 },
+            wanted.max(2) - 1,
+            planes.size,
+            planes.overlay.is_some(),
+        );
         // What frame generation expects of the card's memory: asked once,
         // with `eRequestVRAMEstimate` set (the flag is too expensive to leave
         // at every present), then cleared again for the calls below.
@@ -2923,23 +3051,28 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
             );
             options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
         }
+        // (Only the popular sizes reach the query: 2X needs no cap, and the
+        // state is expensive. Whether it read anything is kept for the next
+        // present, which asks again instead of taking the asked times as applied.)
+        let mut state_unread = false;
         let (generated, clamped_from) = dlssg_generated_frames(on, wanted, || {
-            functions.dlssg_get_state.map_or(1, |get_state| {
-                let mut state = abi::DlssgState::default();
-                // SAFETY: a structure to fill, with options informing the driver of back buffers and dimensions.
-                let code = unsafe { get_state(&viewport, &mut state, &options) };
-                most_generated(code, state.num_frames_to_generate_max)
-            })
+            let Some(get_state) = functions.dlssg_get_state else {
+                state_unread = true;
+                return None;
+            };
+            let mut state = abi::DlssgState::default();
+            // SAFETY: a structure to fill, with options informing the driver of back buffers and dimensions.
+            let code = unsafe { get_state(&viewport, &mut state, &options) };
+            state_unread = !state_read(code);
+            most_generated(code, state.num_frames_to_generate_max)
         });
         if let Some(asked) = clamped_from {
             tracing::warn!(asked = asked + 1, given = generated + 1, "DLSS Frame Generation: more frames asked than this card generates");
         }
         options.num_frames_to_generate = generated;
-        FG_TIMES.store(if on { generated + 1 } else { 1 }, Relaxed);
+        // (The state query above asked with `eRequestVRAMEstimate` set: the
+        // options that take effect carry only the retain flag.)
         options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
-        options.num_back_buffers = crate::host::BUFFERS;
-        options.color_width = planes.size[0];
-        options.color_height = planes.size[1];
         options.on_error_callback = Some(present_error);
         // SAFETY: filled options for viewport 0, on the presenting thread.
         let code = unsafe { set_options(&viewport, &options) };
@@ -2958,9 +3091,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
             tracing::warn!(times = generated + 1, "DLSS Frame Generation is on with the card's memory past its budget: frames may come unevenly (the launcher leaves it room when it is on from the start)");
         }
         if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
-            calls.framegen_on = on;
-            // What was asked (the driver may give fewer): not set again until that changes.
-            calls.framegen_times = times;
+            calls.framegen_applied(on, times, state_unread);
             FG_PER.store(if on { FG_AWAITING_SAMPLE } else { FG_DISABLED }, Relaxed);
         }
     }
@@ -3033,21 +3164,191 @@ unsafe extern "C" fn present_error(error: *const i32) {
 /// generation off (Streamline checks `numFramesToGenerate <= numFramesToGenerateMax`
 /// even for `DLSSG_OFF`, so passing an uncapped 3x-6x choice on an RTX 40
 /// fails with code 38 and leaves `calls.framegen_on` stuck true), and
-/// `wanted - 1` clamped to the card's `num_frames_to_generate_max` when on.
+/// `wanted - 1` clamped to the card's `num_frames_to_generate_max` when on —
+/// but only when the state was read: an unread state (a refused
+/// `slDLSSGGetState`) leaves the asked multiplier as it is, and the caller
+/// asks again at the next present.
 /// Returns `(generated, clamped_from)` where `clamped_from` is `Some(asked)`
 /// if the card caps the request below what was asked.
-fn dlssg_generated_frames(on: bool, wanted: u32, max_supported: impl FnOnce() -> u32) -> (u32, Option<u32>) {
+fn dlssg_generated_frames(on: bool, wanted: u32, max_supported: impl FnOnce() -> Option<u32>) -> (u32, Option<u32>) {
     if !on {
         return (1, None);
     }
     let asked = wanted.max(2) - 1;
-    if asked > 1 {
-        let most = max_supported().max(1);
-        if asked > most {
-            return (most, Some(asked));
-        }
+    if asked > 1
+        && let Some(most) = max_supported().map(|most| most.max(1))
+        && asked > most
+    {
+        return (most, Some(asked));
     }
     (asked, None)
+}
+
+/// The options of a per-present `slDLSSGSetOptions`: the mode, the dynamic
+/// target rate, the frames asked for each rendered one (`LVINUX_FRAMEGEN_X`
+/// 2..6, 2 unless set: `wanted.max(2) - 1`), and the swap chain's shape —
+/// the back buffers and the picture's size, which the driver takes into what
+/// it says it generates. Two fields are set here rather than at each call
+/// site:
+///
+/// - `DLSSG_RETAIN_RESOURCES_WHEN_OFF` (guide §6.4): an `eOff` without it
+///   releases frame generation's internal resources, and switching it on
+///   again may stutter. Every per-present options carries it; the off
+///   options of the rearm do too ([`frame_generation_off`]).
+/// - `enable_user_interface_recomposition` (guide §6.6): on when this
+///   present's tags are the two-plane kind — the scene's
+///   `BUFFER_HUDLESS_COLOR` beside the interface's
+///   `BUFFER_UI_COLOR_AND_ALPHA` (Series S) — so the driver interpolates
+///   the interface separately ("significantly improved UI interpolation
+///   quality" for a slight cost). A one-plane present (Series X: a HUD-less
+///   colour copy only, docs/dlss.md:160-178) leaves it off.
+fn present_options(
+    mode: u32,
+    dynamic_target_frame_rate: f32,
+    num_frames_to_generate: u32,
+    size: [u32; 2],
+    interface_plane: bool,
+) -> abi::DlssgOptions {
+    let mut options = abi::DlssgOptions::new(mode);
+    options.dynamic_target_frame_rate = dynamic_target_frame_rate;
+    options.num_frames_to_generate = num_frames_to_generate;
+    options.num_back_buffers = crate::host::BUFFERS;
+    options.color_width = size[0];
+    options.color_height = size[1];
+    options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+    options.enable_user_interface_recomposition = abi::boolean(interface_plane);
+    options
+}
+
+/// The options of a `slDLSSGSetOptions` that turns frame generation off.
+/// `retain` adds `DLSSG_RETAIN_RESOURCES_WHEN_OFF`, which keeps its internal
+/// resources allocated (guide §6.4: without it an `eOff` releases them and
+/// the next switch-on may stutter). The rearm sets it — its whole point is to
+/// recover without a hitch — while a resize releases: the buffers those
+/// resources were sized for are about to be made again, so keeping them would
+/// hold memory the new chain needs (docs/dlss.md:190-192).
+fn frame_generation_off(retain: bool) -> abi::DlssgOptions {
+    let mut options = abi::DlssgOptions::new(abi::DLSSG_OFF);
+    if retain {
+        options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+    }
+    options
+}
+
+/// `sl::DLSSGMode::eDynamic` (`sl_dlss_g.h`, v2.14.16 `DLSSGMode`: eOff 0, eOn 1, eAuto 2,
+/// eDynamic 3). `abi` names the two modes the layer used before; this is the third.
+const DLSSG_DYNAMIC: u32 = 3;
+
+/// The largest explicit Dynamic MFG target this layer asks for, in Hz. The v2.14.16 header
+/// gives no upper bound (0 means the display's refresh); 1000 is above any display, so a
+/// larger number is treated as a typo and clamped rather than passed to the driver.
+const DYNAMIC_MFG_RATE_MAX: u32 = 1000;
+
+/// Why an asked Dynamic MFG rate was not used as given; said once by
+/// [`say_dynamic_mfg_rate_once`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DynamicMfgRate {
+    /// Not a whole number, or negative: refused, and 0 (the display's refresh) is used.
+    Refused,
+    /// Above [`DYNAMIC_MFG_RATE_MAX`]: clamped to it.
+    Clamped,
+}
+
+/// `value` as a decimal `u32`, or `None`. `const` so the rate's bounds are checked at
+/// compile time as well as by the test below; a target rate is a whole number of Hz.
+const fn decimal(value: &str) -> Option<u32> {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut n: u32 = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < b'0' || b > b'9' {
+            return None;
+        }
+        n = match n.checked_mul(10) {
+            Some(n) => n,
+            None => return None,
+        };
+        n = match n.checked_add((b - b'0') as u32) {
+            Some(n) => n,
+            None => return None,
+        };
+        i += 1;
+    }
+    Some(n)
+}
+
+/// What `LVINUX_DLSS_DYNAMIC_MFG_RATE` asks for, in Hz, and whether it had to be changed:
+/// unset or `0` is the display's refresh (the header's `dynamicTargetFrameRate = 0.0`);
+/// `1..=DYNAMIC_MFG_RATE_MAX` is passed through; text is refused to `0`; a larger number is
+/// clamped to the maximum.
+const fn dynamic_mfg_rate(value: Option<&str>) -> (u32, Option<DynamicMfgRate>) {
+    match value {
+        None => (0, None),
+        Some(value) => match decimal(value) {
+            None => (0, Some(DynamicMfgRate::Refused)),
+            Some(0) => (0, None),
+            Some(n) if n > DYNAMIC_MFG_RATE_MAX => (DYNAMIC_MFG_RATE_MAX, Some(DynamicMfgRate::Clamped)),
+            Some(n) => (n, None),
+        },
+    }
+}
+
+/// The mode and target rate for [`abi::DlssgOptions`]: `eDynamic` and the asked rate only
+/// when `dynamic_asked` (from `asked_for!("LVINUX_DLSS_DYNAMIC_MFG")`, exactly `"1"`,
+/// `switch.rs:51-69`); `eOn` and 0 otherwise. `const` so the switch's exclusivity is a
+/// compile-time check (the test below and the sabotage run that broke it).
+const fn framegen_mode(dynamic_asked: bool, asked_rate: (u32, Option<DynamicMfgRate>)) -> (u32, u32, Option<DynamicMfgRate>) {
+    if dynamic_asked {
+        (DLSSG_DYNAMIC, asked_rate.0, asked_rate.1)
+    } else {
+        (abi::DLSSG_ON, 0, None)
+    }
+}
+
+/// `LVINUX_DLSS_DYNAMIC_MFG_RATE`, parsed once: `LVINUX_*` values do not change mid-run
+/// (the switches in `switch.rs` are cached the same way).
+fn dynamic_mfg_rate_asked() -> (u32, Option<DynamicMfgRate>) {
+    static RATE: std::sync::OnceLock<(u32, Option<DynamicMfgRate>)> = std::sync::OnceLock::new();
+    *RATE.get_or_init(|| dynamic_mfg_rate(std::env::var("LVINUX_DLSS_DYNAMIC_MFG_RATE").ok().as_deref()))
+}
+
+/// Says once why the asked rate was not used verbatim. The value is parsed once, so there
+/// is at most one such line; the `Once` makes the "warn once" explicit and testable.
+fn say_dynamic_mfg_rate_once(warning: Option<DynamicMfgRate>) {
+    let Some(warning) = warning else { return };
+    static SAID: std::sync::Once = std::sync::Once::new();
+    let mut first = false;
+    SAID.call_once(|| first = true);
+    if !first {
+        return;
+    }
+    match warning {
+        DynamicMfgRate::Refused => tracing::warn!(
+            max_hz = DYNAMIC_MFG_RATE_MAX,
+            "DLSS Frame Generation: LVINUX_DLSS_DYNAMIC_MFG_RATE is not a whole number of Hz (or is negative); dynamic MFG asks for the display's refresh rate instead"
+        ),
+        DynamicMfgRate::Clamped => tracing::warn!(
+            max_hz = DYNAMIC_MFG_RATE_MAX,
+            "DLSS Frame Generation: LVINUX_DLSS_DYNAMIC_MFG_RATE is above this layer's range; dynamic MFG asks for the maximum"
+        ),
+    }
+}
+
+/// `DLSSGState::bIsDynamicMFGSupported` (`sl_dlss_g.h`, v2.14.16: "Whether or not Dynamic
+/// Multi Frame Generation (DLSSGMode::eDynamic) is supported"). The guide (§14.2) says ask
+/// this before setting `eDynamic`; the probe passes `eOn` so the answer is not the question.
+fn dynamic_mfg_supported(functions: &Functions, viewport: &abi::ViewportHandle, options: &abi::DlssgOptions) -> bool {
+    let Some(get_state) = functions.dlssg_get_state else {
+        return false;
+    };
+    let mut state = abi::DlssgState::default();
+    // SAFETY: a structure to fill, with options that describe the swap chain.
+    let code = unsafe { get_state(viewport, &mut state, options) };
+    code == abi::RESULT_OK && state.is_dynamic_mfg_supported != 0
 }
 
 /// Frames shown for each one rendered with frame generation on, as asked at the start:
@@ -3058,9 +3359,6 @@ pub(crate) fn framegen_times() -> u32 {
         std::env::var("LVINUX_FRAMEGEN_X").ok().and_then(|v| v.trim().parse::<u32>().ok()).map_or(2, |n| if n == 0 { 0 } else { n.clamp(2, 6) })
     })
 }
-
-/// Frames shown for each one rendered, as last given to frame generation.
-static FG_TIMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(2);
 
 /// What is asked of frame generation now: 0 off, 2..6 frames shown for each one rendered;
 /// `u32::MAX`: not asked yet (then [`framegen_times`], the start's).
@@ -3133,16 +3431,29 @@ pub(crate) fn framegen_reading() -> FramegenReading {
     }
 }
 
+/// Whether a tracked present gets its `PRESENT_END`: yes, whenever
+/// [`present_begins`] returned a [`Presenting`] and so sent `PRESENT_START`.
+/// The markers come in start/end pairs (docs/dlss.md:146-148). `state` —
+/// whether `slDLSSGGetState` exists — deliberately does not enter: that call
+/// gates only the frame counts read after the markers, and its absence must
+/// not leave the present open (it used to skip `PRESENT_END` with it).
+fn present_end_owed(presented: bool, _state: bool) -> bool {
+    presented
+}
+
 /// After our swap chain's Present: the frame's last marker, the next
 /// frame's first, and what frame generation reports.
 pub(crate) fn present_ends(presenting: Option<Presenting>) {
+    let tracked = presenting.is_some();
     let Some(Presenting { token, frame, snapshot }) = presenting else { return };
     snapshot_presented(snapshot.as_deref());
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
-    let (Some(marker), Some(get_state)) = (functions.pcl_set_marker, functions.dlssg_get_state) else { return };
+    let Some(marker) = functions.pcl_set_marker else { return };
     let began = std::time::Instant::now();
-    // SAFETY: a marker for this frame's token.
-    unsafe { marker(abi::PRESENT_END, token) };
+    if present_end_owed(tracked, functions.dlssg_get_state.is_some()) {
+        // SAFETY: a marker for this frame's token.
+        unsafe { marker(abi::PRESENT_END, token) };
+    }
     let mut calls = calls();
     let next_index = frame.wrapping_add(1);
     let next = frame_token(sl, next_index);
@@ -3152,7 +3463,9 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
         calls.simulating = Some(next_index);
     }
     spent(T_MARKERS, began);
-    if calls.framegen_on {
+    if calls.framegen_on
+        && let Some(get_state) = functions.dlssg_get_state
+    {
         let mut state = abi::DlssgState::default();
         let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
         let asked = std::time::Instant::now();
@@ -3199,7 +3512,9 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
             }
             if rearm && let Some(set_options) = functions.dlssg_set_options {
                 // Off now; the next present with an upscaling asks it on again, as after a resize.
-                let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
+                // Retained, not released: the rearm exists to recover without a hitch, and the
+                // flag keeps frame generation's internal resources for the switch-on (guide §6.4).
+                let options = frame_generation_off(true);
                 // SAFETY: filled options for viewport 0, on the presenting thread.
                 let code = unsafe { set_options(&viewport, &options) };
                 calls.framegen_on = false;
@@ -3300,7 +3615,11 @@ pub(crate) fn resizing() {
     let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else { return };
     let mut calls = calls();
     if calls.framegen_on {
-        let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
+        // Released, not retained: the swap chain's buffers these resources were sized for
+        // are about to be made again, so keeping them would hold memory the new chain needs
+        // (docs/dlss.md:190-192); the next present with an upscaling asks frame generation
+        // on from scratch.
+        let options = frame_generation_off(false);
         let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
         // SAFETY: filled options.
         unsafe { set_options(&viewport, &options) };
@@ -3765,6 +4084,33 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_mfg_is_asked_only_by_the_exact_switch_and_rates_are_bounded() {
+        // The switch is `asked_for!` (exactly `"1"`, `switch.rs:51-69`): these are the two
+        // answers it can give, and only the second may select `eDynamic`.
+        assert!(matches!(framegen_mode(false, (120, None)), (abi::DLSSG_ON, 0, None)));
+        assert!(matches!(framegen_mode(true, (120, None)), (DLSSG_DYNAMIC, 120, None)));
+        // Rate: unset/0 is the display's refresh; 1..=max passes; above it clamps; text refuses.
+        assert!(matches!(dynamic_mfg_rate(None), (0, None)));
+        assert!(matches!(dynamic_mfg_rate(Some("0")), (0, None)));
+        assert!(matches!(dynamic_mfg_rate(Some("120")), (120, None)));
+        assert!(matches!(dynamic_mfg_rate(Some("1000")), (1000, None)));
+        assert!(matches!(dynamic_mfg_rate(Some("1001")), (1000, Some(DynamicMfgRate::Clamped))));
+        assert!(matches!(dynamic_mfg_rate(Some("abc")), (0, Some(DynamicMfgRate::Refused))));
+        assert!(matches!(dynamic_mfg_rate(Some("-1")), (0, Some(DynamicMfgRate::Refused))));
+        assert!(matches!(dynamic_mfg_rate(Some("12.5")), (0, Some(DynamicMfgRate::Refused))));
+    }
+
+    // The same invariants at compile time: a sabotage that lets `eDynamic` through without
+    // the switch, or that drops the clamp/refusal, fails `cargo xwin check --all-targets`
+    // here without anyone running the tests.
+    const _: () = {
+        assert!(matches!(framegen_mode(false, (120, None)), (abi::DLSSG_ON, 0, None)));
+        assert!(matches!(framegen_mode(true, (120, None)), (DLSSG_DYNAMIC, 120, None)));
+        assert!(matches!(dynamic_mfg_rate(Some("1001")), (1000, Some(DynamicMfgRate::Clamped))));
+        assert!(matches!(dynamic_mfg_rate(Some("nope")), (0, Some(DynamicMfgRate::Refused))));
+    };
+
+    #[test]
     fn reflex_sleep_is_off_unless_asked_and_names_the_token_one_past_the_present() {
         assert_eq!(reflex_sleep_frame(41, false), None, "no switch, no sleep");
         assert_eq!(reflex_sleep_frame(41, true), Some(42));
@@ -3986,6 +4332,91 @@ mod tests {
         assert!(!take_movie_plane(until + 1));
         reset_gate();
     }
+
+    /// The F3 panel's letter is the model the mode actually used: with
+    /// `LVINUX_DLSS_PRESET=auto` the stored value is the auto marker, which
+    /// has no letter of its own.
+    #[test]
+    fn the_panel_names_the_preset_auto_resolved_to() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let letter = |preset| {
+            *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((abi::DLSS_MAX_PERFORMANCE, [1280, 720], [1920, 1080], preset, std::time::Instant::now()));
+            upscaled_lately().map(|(_, _, _, letter)| letter)
+        };
+        assert_eq!(letter(plan::AUTO), Some(Some('M')), "auto is M for performance");
+        assert_eq!(letter(11), Some(Some('K')));
+        assert_eq!(letter(0), Some(None), "the default model has no letter");
+        // A frame from more than two seconds ago is not "lately".
+        *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()) = Some((
+            abi::DLSS_MAX_PERFORMANCE,
+            [1280, 720],
+            [1920, 1080],
+            11,
+            std::time::Instant::now() - std::time::Duration::from_secs(3),
+        ));
+        assert!(upscaled_lately().is_none());
+        *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// `LVINUX_DLSS_RANGE` is on unless exactly `0` (read once by
+    /// [`range_asked`]'s `OnceLock`), pinned without touching the process
+    /// environment.
+    #[test]
+    fn the_range_switch_is_on_unless_exactly_zero() {
+        use std::ffi::OsStr;
+        assert!(range_on(None), "unset: the mode's whole range may be offered");
+        assert!(!range_on(Some(OsStr::new("0"))));
+        for value in ["1", "yes", ""] {
+            assert!(range_on(Some(OsStr::new(value))), "{value:?}");
+        }
+    }
+
+    /// FSR 4's host upscaler is enabled after the start's facts are taken:
+    /// frame generation comes with it, and the room line must see it.
+    #[test]
+    fn fsr_made_after_the_start_makes_frame_generation_available() {
+        let mut f = Facts::default();
+        assert!(!backend_available(&f), "nothing loaded");
+        f.dlss_fg_supported = true;
+        assert!(backend_available(&f), "DLSS Frame Generation");
+        f.dlss_fg_supported = false;
+        f.fsr_loaded.store(true, Relaxed);
+        assert!(backend_available(&f), "FSR 4 enabled after the start");
+    }
+
+    /// The latency markers in front of a present open and close render submit
+    /// as a pair — including in the path that returns before the present when
+    /// frame generation is not ready — and simulation start is sent only when
+    /// the previous present did not already send it for this frame.
+    #[test]
+    fn the_markers_before_a_present_open_and_close_in_pairs() {
+        let (markers, from) = begin_markers(None, 7);
+        assert_eq!(
+            &markers[from..],
+            &[abi::SIMULATION_START, abi::SIMULATION_END, abi::RENDER_SUBMIT_START, abi::RENDER_SUBMIT_END]
+        );
+        // The previous present sent SIMULATION_START for frame 7 after its
+        // own: only the end, then the render submit pair.
+        let (markers, from) = begin_markers(Some(7), 7);
+        assert_eq!(&markers[from..], &[abi::SIMULATION_END, abi::RENDER_SUBMIT_START, abi::RENDER_SUBMIT_END]);
+        // A start for another frame does not count: this frame's is sent.
+        let (markers, from) = begin_markers(Some(6), 7);
+        assert_eq!(
+            &markers[from..],
+            &[abi::SIMULATION_START, abi::SIMULATION_END, abi::RENDER_SUBMIT_START, abi::RENDER_SUBMIT_END]
+        );
+    }
+
+    /// A tracked present's `PRESENT_END` does not depend on
+    /// `slDLSSGGetState`: an absent state call gates only the frame counts read
+    /// after the markers, never the marker that closes `PRESENT_START`.
+    #[test]
+    fn a_tracked_present_closes_even_without_a_state_call() {
+        assert!(present_end_owed(true, false));
+        assert!(present_end_owed(true, true));
+        assert!(!present_end_owed(false, true), "nothing was started");
+    }
 }
 
 #[cfg(test)]
@@ -4025,7 +4456,10 @@ mod card_tests {
 
 #[cfg(test)]
 mod failing_tests {
-    use super::{Mode, OUT_OF_VRAM, abi, dlss_failing, evaluated, fsr_needs_dlss, most_generated, past_budget, state_read};
+    use super::{
+        Mode, NGX_FAILED_ENOUGH, OUT_OF_VRAM, abi, dlss_failing, evaluated, finish_evaluation, fsr_needs_dlss,
+        most_generated, past_budget, state_read,
+    };
 
     #[test]
     fn an_upscaling_with_the_card_past_its_budget_is_recorded() {
@@ -4053,21 +4487,44 @@ mod failing_tests {
         for code in [15, 20, 25] {
             assert!(!state_read(code), "{}", abi::result_name(code));
         }
-        assert_eq!(most_generated(0, 5), 5);
-        assert_eq!(most_generated(OUT_OF_VRAM, 5), 5);
-        assert_eq!(most_generated(15, 5), 1);
-        assert_eq!(most_generated(0, 0), 1);
+        assert_eq!(most_generated(0, 5), Some(5));
+        assert_eq!(most_generated(OUT_OF_VRAM, 5), Some(5));
+        assert_eq!(most_generated(15, 5), None, "unread: no cap");
+        assert_eq!(most_generated(0, 0), Some(1));
     }
 
     #[test]
-    fn dlss_is_given_up_only_when_nearly_every_upscaling_fails() {
-        // #449: 599 failed of about 600.
-        assert!(dlss_failing(599, 600));
-        assert!(dlss_failing(90, 100));
+    fn dlss_is_given_up_only_when_nine_in_ten_attempts_fail() {
+        // #449: 599 failed of about 600 attempted (one recorded).
+        assert!(dlss_failing(599, 1));
+        assert!(dlss_failing(599, 0));
+        // The line is nine in ten of the attempts: 90 of 100.
+        assert!(dlss_failing(90, 10));
+        assert!(!dlss_failing(89, 12), "89 of 101 attempts is under nine in ten");
+        // The defect this guards: 90 failures among 100 recorded successes is
+        // 47% of the attempts, not nine in ten.
+        assert!(!dlss_failing(90, 100));
         // Too few to tell yet, or a few refusals among working upscalings.
-        assert!(!dlss_failing(89, 89));
+        assert!(!dlss_failing(NGX_FAILED_ENOUGH - 1, 0));
         assert!(!dlss_failing(120, 1000));
         assert!(!dlss_failing(500, 600));
+        // The ratio is computed without overflowing at the counters' end.
+        assert!(dlss_failing(u64::MAX, 0));
+    }
+
+    #[test]
+    fn a_refused_evaluation_is_not_upscaled_lately() {
+        // The tail runs once Streamline accepted the evaluation: 0 (ok) and 39
+        // (past the card's budget) are accepted, every error is not, and only
+        // then is the upscaling noted for the F3 panel.
+        let mut noted = 0;
+        assert!(finish_evaluation(15, None, || noted += 1).is_err());
+        assert!(finish_evaluation(20, None, || noted += 1).is_err());
+        assert_eq!(noted, 0, "a refused evaluation must not be recorded as upscaled");
+        assert_eq!(finish_evaluation(0, None, || noted += 1), Ok(false));
+        assert_eq!(noted, 1);
+        assert_eq!(finish_evaluation(OUT_OF_VRAM, None, || noted += 1), Ok(true));
+        assert_eq!(noted, 2, "the card past its budget still upscaled");
     }
 
     #[test]
@@ -4160,73 +4617,98 @@ mod framegen_tests {
         assert_eq!(options.num_back_buffers, 8);
     }
 
+    /// A two-plane present (Series S) asks frame generation to recompose the
+    /// separate interface it tagged; a one-plane present (Series X) does not.
+    /// Every per-present options carries the retain flag (guide §6.4), and the
+    /// off options keep resources for the rearm but release them for a resize.
     #[test]
-    fn framegen_multiplier_mapping_and_clamping() {
-        // Multiplier clamp in set_framegen: 0 turns off, 1 clamps to 2, 2..=6 pass through, >6 clamps to 6.
-        let clamp_multiplier = |times: u32| -> u32 {
-            if times == 0 {
-                0
-            } else {
-                times.clamp(2, 6)
-            }
-        };
+    fn frame_generation_options_recompose_a_tagged_interface_and_retain_resources() {
+        let two_plane = present_options(abi::DLSSG_ON, 0.0, 1, [1920, 1080], true);
+        assert_eq!(
+            two_plane.enable_user_interface_recomposition,
+            abi::TRUE,
+            "the interface plane is tagged: the driver interpolates it separately"
+        );
+        assert_eq!(two_plane.flags, abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF);
+        assert_eq!(two_plane.num_back_buffers, crate::host::BUFFERS);
+        assert_eq!((two_plane.color_width, two_plane.color_height), (1920, 1080));
+        assert_eq!(two_plane.num_frames_to_generate, 1);
+        let one_plane = present_options(abi::DLSSG_OFF, 0.0, 1, [3840, 2160], false);
+        assert_eq!(
+            one_plane.enable_user_interface_recomposition,
+            abi::FALSE,
+            "no interface plane is tagged: nothing to recompose"
+        );
+        assert_eq!(one_plane.mode, abi::DLSSG_OFF);
+        // The rearm keeps frame generation's internal resources for the switch-on;
+        // a resize releases what was sized for buffers about to be made again.
+        let rearm = frame_generation_off(true);
+        assert_eq!(rearm.mode, abi::DLSSG_OFF);
+        assert_eq!(rearm.flags, abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF);
+        assert_eq!(frame_generation_off(false).flags, 0);
+    }
 
-        assert_eq!(clamp_multiplier(0), 0, "0 must turn off frame generation");
-        assert_eq!(clamp_multiplier(1), 2, "1 must clamp to minimum multiplier 2X");
-        assert_eq!(clamp_multiplier(2), 2, "2X multiplier");
-        assert_eq!(clamp_multiplier(3), 3, "3X multiplier");
-        assert_eq!(clamp_multiplier(4), 4, "4X multiplier");
-        assert_eq!(clamp_multiplier(5), 5, "5X multiplier");
-        assert_eq!(clamp_multiplier(6), 6, "6X multiplier");
-        assert_eq!(clamp_multiplier(7), 6, "multipliers above 6X must clamp to 6X");
-        assert_eq!(clamp_multiplier(10), 6);
+    /// The multiplier the presenter asks for: 0 turns frame generation off,
+    /// 1 clamps to 2X, 2..=6 pass through, and the card caps 3X..6X only when
+    /// its state was read. (The test this replaced re-implemented the mapping
+    /// as a closure: it passed while the caller clamped an unread state to 2X.)
+    #[test]
+    fn frame_generation_multipliers_are_clamped_only_by_a_read_state() {
+        assert_eq!(dlssg_generated_frames(false, 6, || panic!("off asks nothing")), (1, None));
+        // The card generates five frames a rendered one (RTX 50, 6X): 2X..6X pass.
+        for (wanted, generated) in [(1, 1), (2, 1), (3, 2), (6, 5)] {
+            assert_eq!(dlssg_generated_frames(true, wanted, || Some(5)), (generated, None), "wanted {wanted}");
+        }
+        // Above the card's maximum the ask is clamped, and what was asked is reported.
+        assert_eq!(dlssg_generated_frames(true, 7, || Some(5)), (5, Some(6)));
+        assert_eq!(dlssg_generated_frames(true, 10, || Some(5)), (5, Some(9)));
+        // An RTX 40 (2X only): every bigger ask is 2X, with the ask kept for the warning.
+        for wanted in 3..=6 {
+            assert_eq!(dlssg_generated_frames(true, wanted, || Some(1)), (1, Some(wanted - 1)), "wanted {wanted}");
+        }
+        // A state that was not read does not cap anything: an error code, or no
+        // GetState at all, keeps what was asked (the present asks again).
+        assert_eq!(most_generated(1, 5), None);
+        assert_eq!(most_generated(0xbad00005u32 as i32, 5), None);
+        assert_eq!(dlssg_generated_frames(true, 6, || most_generated(1, 5)), (5, None));
+        assert_eq!(dlssg_generated_frames(true, 6, || None), (5, None));
+        // A state read with the card past its budget (39) is read: #856.
+        assert_eq!(dlssg_generated_frames(true, 3, || most_generated(OUT_OF_VRAM, 5)), (2, None));
+    }
 
-        // Generated frames conversion: wanted.max(2) - 1
-        let to_generated = |wanted: u32| -> u32 { wanted.max(2) - 1 };
-        assert_eq!(to_generated(2), 1, "2X generates 1 frame");
-        assert_eq!(to_generated(3), 2, "3X generates 2 frames");
-        assert_eq!(to_generated(4), 3, "4X generates 3 frames");
-        assert_eq!(to_generated(5), 4, "5X generates 4 frames");
-        assert_eq!(to_generated(6), 5, "6X generates 5 frames");
+    /// A present whose state could not be read sets what was asked, but must
+    /// not record it as applied: the next present asks again.
+    #[test]
+    fn an_unread_state_is_asked_again_and_not_recorded_as_applied() {
+        let mut calls = Calls::default();
+        calls.framegen_applied(true, 2, false);
+        assert_eq!(calls.framegen_times, 2);
+        assert!(!calls.framegen_due(true, 2), "confirmed: not set again");
+        assert!(calls.framegen_due(true, 3), "a new ask");
+        // 6X asked, the state unread: 6X is applied but not recorded.
+        calls.framegen_applied(true, 6, true);
+        assert_eq!(calls.framegen_times, 2, "the unconfirmed 6X is not recorded as applied");
+        assert!(calls.framegen_due(true, 6), "the next present asks again");
+        // The state read: the card's cap is applied and recorded.
+        calls.framegen_applied(true, 3, false);
+        assert_eq!(calls.framegen_times, 3);
+        assert!(!calls.framegen_due(true, 3));
+        assert!(!calls.framegen_state_unread);
+        // Off needs no state, whatever the last read said.
+        calls.framegen_applied(false, 0, true);
+        assert!(!calls.framegen_state_unread);
+        assert!(!calls.framegen_due(false, 0));
+    }
 
-        // Clamping against card limits:
-        // let most = if code == 0 && state.num_frames_to_generate_max > 0 {
-        //     state.num_frames_to_generate_max
-        // } else {
-        //     generated
-        // };
-        let resolve_generated = |asked_generated: u32, query_code: i32, max_from_card: u32| -> u32 {
-            let most = if query_code == 0 && max_from_card > 0 {
-                max_from_card
-            } else {
-                asked_generated
-            };
-            if asked_generated > most {
-                most
-            } else {
-                asked_generated
-            }
-        };
-
-        // On an RTX 50 card (max_from_card = 5, i.e. 6X support):
-        // 3X (2 generated), 4X (3 generated), 5X (4 generated), 6X (5 generated) are preserved and NOT capped at 2X (1 generated)
-        assert_eq!(resolve_generated(1, 0, 5), 1, "2X on RTX 50 preserved");
-        assert_eq!(resolve_generated(2, 0, 5), 2, "3X on RTX 50 preserved");
-        assert_eq!(resolve_generated(3, 0, 5), 3, "4X on RTX 50 preserved");
-        assert_eq!(resolve_generated(4, 0, 5), 4, "5X on RTX 50 preserved");
-        assert_eq!(resolve_generated(5, 0, 5), 5, "6X on RTX 50 preserved");
-
-        // On an RTX 40 card (max_from_card = 1, i.e. 2X only):
-        // 3X..6X are clamped to 1 generated frame (2X)
-        assert_eq!(resolve_generated(1, 0, 1), 1, "2X on RTX 40 preserved");
-        assert_eq!(resolve_generated(2, 0, 1), 1, "3X on RTX 40 clamped to 2X");
-        assert_eq!(resolve_generated(3, 0, 1), 1, "4X on RTX 40 clamped to 2X");
-        assert_eq!(resolve_generated(5, 0, 1), 1, "6X on RTX 40 clamped to 2X");
-
-        // When driver query fails or card reports 0 max:
-        // Must NOT clamp down to 1
-        assert_eq!(resolve_generated(3, -1, 0), 3, "Query failure preserves asked multiplier");
-        assert_eq!(resolve_generated(4, 1, 1), 4, "Non-zero error code preserves asked multiplier");
-        assert_eq!(resolve_generated(5, 0, 0), 5, "Zero max from driver falls back to asked multiplier");
+    /// A present whose frame constants were refused generates nothing: the
+    /// camera they would have described is a frame old. (The tag call's code
+    /// used to shadow the constants' and decide alone.)
+    #[test]
+    fn a_frame_whose_constants_were_refused_does_not_generate() {
+        assert!(generating_this_frame(false, 0, 0));
+        assert!(!generating_this_frame(true, 0, 0), "a movie plane");
+        assert!(!generating_this_frame(false, 1, 0), "tags refused");
+        assert!(!generating_this_frame(false, 0, 1), "constants refused");
+        assert!(!generating_this_frame(false, 0, OUT_OF_VRAM), "a constants warning is not an acceptance");
     }
 }

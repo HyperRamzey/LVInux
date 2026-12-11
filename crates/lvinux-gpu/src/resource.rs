@@ -6,7 +6,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::alloc::{Layout, alloc_zeroed, dealloc};
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 
@@ -1065,11 +1065,19 @@ pub(crate) extern "system" fn copyable_footprints(
                     let pitch = u64::from(footprint.row_pitch);
                     let lines = u64::from(row_count).checked_mul(u64::from(footprint.depth))?;
                     let span = pitch.checked_mul(lines.saturating_sub(1))?.checked_add(row_size)?;
-                    offset.checked_add(span).map(|next| (offset, next))
+                    let next = offset.checked_add(span)?;
+                    // The caller's buffer offset is added last, under the
+                    // same check as everything else: a subresource whose
+                    // start or whose end (`+ span`) does not fit takes no
+                    // footprint. The next subresource's start would catch
+                    // the end in a chain of two or more; the last one's end
+                    // has nothing after it.
+                    base.checked_add(offset)
+                        .and_then(|at| at.checked_add(span).map(|_| (at, next)))
                 });
                 match placed {
-                    Some((offset, next)) => {
-                        footprint.offset = base.wrapping_add(offset);
+                    Some((at, next)) => {
+                        footprint.offset = at;
                         end = next;
                         (footprint, row_count, row_size)
                     }
@@ -1124,7 +1132,7 @@ pub(crate) extern "system" fn allocation_info(
         unsafe { std::slice::from_raw_parts(descs, count as usize) }
     };
     // SAFETY: the caller passes room for the value.
-    unsafe { out.write(place(descs.iter(), |_, _| ())) };
+    unsafe { out.write(place(descs.iter().copied(), |_, _| ())) };
     out
 }
 
@@ -1198,8 +1206,7 @@ pub(crate) extern "system" fn allocation_info2(
         // SAFETY: the title passes `count` descriptions.
         unsafe { std::slice::from_raw_parts(descs, count as usize) }
     };
-    let plain: Vec<ResourceDesc> = descs.iter().map(ResourceDesc1::plain).collect();
-    let total = place(plain.iter(), |i, info| {
+    let total = place(descs.iter().map(ResourceDesc1::plain), |i, info| {
         if !each.is_null() {
             // SAFETY: the title passes room for `count` entries.
             unsafe { each.add(i).write(info) };
@@ -1212,8 +1219,10 @@ pub(crate) extern "system" fn allocation_info2(
 
 /// Resources placed one after another: the whole footprint, telling `each`
 /// where every resource goes. Unknown sizes give the documented `u64::MAX`.
-fn place<'a>(
-    descs: impl Iterator<Item = &'a ResourceDesc>,
+/// Descriptions are taken by value, so a caller can map a newer one through
+/// [`ResourceDesc1::plain`] without collecting them first.
+fn place(
+    descs: impl Iterator<Item = ResourceDesc>,
     mut each: impl FnMut(usize, AllocationInfo1),
 ) -> AllocationInfo {
     let mut total = AllocationInfo {
@@ -1221,7 +1230,7 @@ fn place<'a>(
         alignment: 1,
     };
     for (i, desc) in descs.enumerate() {
-        let Some(one) = footprint(desc) else {
+        let Some(one) = footprint(&desc) else {
             tracing::warn!(?desc, "no size for this resource");
             each(
                 i,
@@ -1609,6 +1618,11 @@ struct Hosted {
 /// shows are 1.2 and 1.6 GB of the 6.3 and 6.7 GB of such host copies, and
 /// most of what was found "changed" and uploaded again was other textures'
 /// bytes.
+///
+/// Read here rather than through `toggled!`: the initializer also tells
+/// `cardmem` once that such textures are made level by level, and it asks
+/// `tiles::wanted` — one side effect and a second switch, neither of which a
+/// macro that only reads a name can do.
 #[cfg(windows)]
 pub(crate) fn held_only() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2128,20 +2142,43 @@ pub(crate) fn is_aliased(this: This) -> bool {
     alias_with(this, crate::object::is_alive).unwrap_or(false)
 }
 
+/// The `LVINUX_AB` companion naming the mode reading's own bit
+/// ([`alias_whole`]): named after `LVINUX_ALIAS_COPY` in `LVINUX_AB`'s list
+/// it is bit 1, the switch itself bit 0 (a name's bit is its position there,
+/// `ab::bit`). A test pins the name.
+#[cfg(all(windows, any(feature = "diagnostics", feature = "ab")))]
+const ALIAS_COPY_WHOLE: &str = "LVINUX_ALIAS_COPY_WHOLE";
+
+/// The mode reading behind [`alias_with`] (`LVINUX_ALIAS_COPY=1`: only
+/// textures of one level and one layer): whole unless it is exactly `1`.
+///
+/// `toggled!`/`asked_for!` read the switch's one `LVINUX_AB` bit, so under
+/// `LVINUX_AB` the two readings would share it: the on phase would run the
+/// `=1` restriction and the off phase nothing, comparing the restriction
+/// with no feature at all. This reading has a bit of its own instead
+/// ([`ALIAS_COPY_WHOLE`], bit 1, on = whole), so a run naming both
+/// (`LVINUX_AB=<s>,LVINUX_ALIAS_COPY,LVINUX_ALIAS_COPY_WHOLE`) compares
+/// whole against restricted in its on phases. Off a named companion the
+/// variable decides, exactly as before.
+#[cfg(windows)]
+fn alias_whole() -> bool {
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
+    if let Some(whole) = crate::ab::pick(ALIAS_COPY_WHOLE) {
+        return whole;
+    }
+    static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WHOLE.get_or_init(|| std::env::var_os("LVINUX_ALIAS_COPY").is_none_or(|v| v != "1"))
+}
+
 /// The lookup behind [`alias_of`]: `found` runs on the texture while the
 /// table's lock is still held.
 #[cfg(windows)]
 fn alias_with<R>(this: This, found: impl FnOnce(This) -> R) -> Option<R> {
     use std::sync::atomic::Ordering::Relaxed;
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if this.is_null()
-        || !*ON.get_or_init(|| std::env::var_os("LVINUX_ALIAS_COPY").is_none_or(|v| v != "0"))
-    {
+    if this.is_null() || !crate::toggled!("LVINUX_ALIAS_COPY") {
         return None;
     }
-    static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let whole =
-        *WHOLE.get_or_init(|| std::env::var_os("LVINUX_ALIAS_COPY").is_none_or(|v| v != "1"));
+    let whole = alias_whole();
     let r = resource(this);
     // A level count of 0 asks for a full chain: not counted here.
     let one = |d: &ResourceDesc| {
@@ -2563,9 +2600,18 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
 }
 
 /// The byte limit on host copies of title textures, if
-/// `LVINUX_TEXTURE_BUDGET_MB` is set.
+/// `LVINUX_TEXTURE_BUDGET_MB` is set. The call-site tests in
+/// [`crate::card_guard`] force the limit off on their own thread, so an
+/// ambient `LVINUX_TEXTURE_BUDGET_MB` in the runner cannot route [`room`]
+/// past the wiring those tests exercise ([`TEST_TEXTURE_BUDGET_OFF`]).
 #[cfg(windows)]
 fn texture_budget_limit() -> Option<u64> {
+    #[cfg(test)]
+    {
+        if TEST_TEXTURE_BUDGET_OFF.with(std::cell::Cell::get) {
+            return None;
+        }
+    }
     static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
         let mb = std::env::var("LVINUX_TEXTURE_BUDGET_MB").ok()?;
@@ -2618,6 +2664,14 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
             // line. The 72% setting is unchanged; this only reserves headroom
             // inside it.
             let line = room_line(budget).saturating_sub(face_headroom_bytes());
+            // `LVINUX_CARD_GUARD=1`: the guard's target caps the line, so a
+            // pass cannot spend the lag between two DXGI samples. Off,
+            // `cap_line` returns the line above unchanged.
+            let line = crate::card_guard::cap_line(
+                crate::card_guard::card_guard_on(),
+                line,
+                budget,
+            );
             let credited = queue_use(memory, used) < line;
             // The card's memory in use as the system counts it, with what
             // lies free in texture blocks (`LVINUX_ROOM_REAL`, on by default;
@@ -3090,7 +3144,12 @@ fn targets_kept_from_peak_settled(most: u64, targets: u64, peak: u64, still_ms: 
 /// weighs the textures' own bytes instead).
 #[cfg(windows)]
 pub(crate) fn room_terms(memory: Option<[u64; 4]>) -> Option<[u64; 8]> {
-    if std::env::var_os("LVINUX_TEXTURE_BUDGET_MB").is_some() {
+    #[cfg(test)]
+    let budget_on = !TEST_TEXTURE_BUDGET_OFF.with(std::cell::Cell::get)
+        && std::env::var_os("LVINUX_TEXTURE_BUDGET_MB").is_some();
+    #[cfg(not(test))]
+    let budget_on = std::env::var_os("LVINUX_TEXTURE_BUDGET_MB").is_some();
+    if budget_on {
         return None;
     }
     let [budget, used, ..] = memory?;
@@ -3106,7 +3165,14 @@ pub(crate) fn room_terms(memory: Option<[u64; 4]>) -> Option<[u64; 8]> {
             // kept inside the 72% line, and the texture bytes that count
             // toward first uploads. Logging only the raw line made the
             // starvation look like it began 20 seconds later than it did.
-            room_line(budget).saturating_sub(face_headroom_bytes()),
+            // With `LVINUX_CARD_GUARD=1` the guard's target caps it through
+            // the same `cap_line` `room()` uses, so the log and the decision
+            // agree.
+            crate::card_guard::cap_line(
+                crate::card_guard::card_guard_on(),
+                room_line(budget).saturating_sub(face_headroom_bytes()),
+                budget,
+            ),
             KINDS[1].load(std::sync::atomic::Ordering::Relaxed) + crate::tiles::given_total(),
         ]
         .map(|bytes| bytes >> 20),
@@ -3169,12 +3235,36 @@ fn face_headroom_bytes() -> u64 {
     })
 }
 
+#[cfg(all(windows, test))]
+thread_local! {
+    /// Tests force the line on the test's own thread (`0`: the switches) for
+    /// the call-site tests in [`crate::card_guard`]: [`room`]'s cap only
+    /// binds where the line is high (the 97 % setting, or a zero face
+    /// headroom), which a bare runner must not have to set, and no other
+    /// test thread sees it. Restored on drop by the test's seam guard.
+    pub(crate) static TEST_ROOM_LINE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+
+    /// Tests force the texture budget limit off on the test's own thread
+    /// (`true`) for the same call-site tests: with `LVINUX_TEXTURE_BUDGET_MB`
+    /// set, [`room`] takes its budget-limit early return and [`room_terms`]
+    /// answers `None`, so neither seam reaches the wiring. No other test
+    /// thread sees it; restored on drop by the test's seam guard.
+    pub(crate) static TEST_TEXTURE_BUDGET_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// The line [`room`] weighs the card's use against, in bytes of a budget
 /// of `budget`: `LVINUX_TEXTURE_ROOM_PERCENT`'s share of it if set, else
 /// [`line_for`] it. An automatic frame-generation setting without an
 /// available backend caps this at 80 % to leave more room for other GPU work.
 #[cfg(windows)]
 pub(crate) fn room_line(budget: u64) -> u64 {
+    #[cfg(test)]
+    {
+        let forced = TEST_ROOM_LINE.with(std::cell::Cell::get);
+        if forced != 0 {
+            return forced;
+        }
+    }
     static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let percent = if *SET.get_or_init(|| std::env::var_os("LVINUX_TEXTURE_ROOM_PERCENT").is_some()) {
         Some(room_percent())
@@ -3213,7 +3303,16 @@ fn line_for(budget: u64) -> u64 {
 /// no upscale for want of VRAM (RTX 3070, `LVINUX_MEMORY_CARD_MB=768`, #971).
 #[cfg(windows)]
 pub(crate) fn card_copy_fits(budget: u64, used: u64, len: u64) -> bool {
-    under_line(room_line(budget), used, len)
+    let line = room_line(budget);
+    // `LVINUX_CARD_GUARD=1`: the guard's target caps the line here too; a
+    // window's card side and a ray-tracing arena are made with no room test
+    // of their own. Off, `cap_line` returns the line above unchanged.
+    let line = crate::card_guard::cap_line(
+        crate::card_guard::card_guard_on(),
+        line,
+        budget,
+    );
+    under_line(line, used, len)
 }
 
 #[cfg(any(windows, test))]
@@ -5354,6 +5453,19 @@ impl Drop for Resource {
         // A running submission may still read the host copy (and a depth
         // texture's colour twin).
         if let Some((host, twin)) = made {
+            // Host slots the title never writes again keep showing them:
+            // let go of those two seconds from now (larp-amd 88c323f,
+            // `crate::descriptor::released`).
+            crate::descriptor::released(&host.texture, host.bytes);
+            if let Some(twin) = &twin {
+                // A depth texture's unordered access is its colour twin's;
+                // a stencil plane's is its own twin's (both are what a UAV
+                // slot keeps, `make`).
+                crate::descriptor::released(&twin.colour.texture, twin.colour.bytes);
+                if let Some(plane) = &twin.plane {
+                    crate::descriptor::released(&plane.texture, plane.bytes);
+                }
+            }
             crate::host::retire(host);
             if let Some(twin) = twin {
                 crate::host::retire(twin);
@@ -5434,16 +5546,19 @@ pub(crate) extern "system" fn create_committed3(
     create_committed(this, heap, heap_flags, desc, COMMON, clear, iid, out)
 }
 
-/// Keep the records of live registrations. Issued handles stay retired so a
-/// late unregister cannot remove a newer pool at the same address.
+/// Keep the handles of live registrations. Issued handles stay retired so a
+/// late unregister cannot remove a newer pool at the same address: a handle
+/// is issued once and never again, so only a live one unregisters. The
+/// address and page count are checked when the pool is registered; nothing
+/// reads them back (the title maps the pool itself).
 struct PagePools {
     last_handle: usize,
-    live: BTreeMap<usize, (u64, u32)>,
+    live: BTreeSet<usize>,
 }
 
 static PAGE_POOLS: std::sync::Mutex<PagePools> = std::sync::Mutex::new(PagePools {
     last_handle: 0,
-    live: BTreeMap::new(),
+    live: BTreeSet::new(),
 });
 
 fn page_pools() -> std::sync::MutexGuard<'static, PagePools> {
@@ -5465,7 +5580,7 @@ pub(crate) extern "system" fn register_page_pool(
     let Some(handle) = pools.last_handle.checked_add(1) else {
         return E_OUTOFMEMORY;
     };
-    pools.live.insert(handle, (address, pages));
+    pools.live.insert(handle);
     pools.last_handle = handle;
     // SAFETY: checked non-null; the title passes room for a handle.
     unsafe { out.write(handle) };
@@ -5474,7 +5589,7 @@ pub(crate) extern "system" fn register_page_pool(
 
 /// Device method 0x258.
 pub(crate) extern "system" fn unregister_page_pool(_: This, handle: usize) -> HRESULT {
-    if page_pools().live.remove(&handle).is_some() {
+    if page_pools().live.remove(&handle) {
         S_OK
     } else {
         E_INVALIDARG
@@ -5656,8 +5771,7 @@ pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Diges
 /// (`LVINUX_PLACED_COPIED=0`: no, as before). Ported from ScarlettPort.
 #[cfg(windows)]
 pub(crate) fn placed_copied() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LVINUX_PLACED_COPIED").is_none_or(|v| v != "0"))
+    crate::toggled!("LVINUX_PLACED_COPIED")
 }
 
 /// The subresource of a host copy that holds title subresource `sub` of a
@@ -5755,7 +5869,9 @@ pub(crate) fn twin_copy_left_out(twin: This, sub: u32, why: &str) {
 /// The resources [`texture_at`] made for views placed where title texture
 /// `this` lies, before the host copied into `this`, laid out alike: the same
 /// width, height and layers, the same bytes per element or block, and no
-/// more levels than `this` (each with its levels). They were filled from
+/// more levels than `this` (each with its levels; `MipLevels` 0 is the full
+/// chain on either side, as it is for the title's own descriptions, so it
+/// bounds nothing). They were filled from
 /// title memory, and a copy into `this` is made into them too, level by
 /// level. The title copies compressed blocks through a texture of another
 /// block format (a BC3 texture of 11 levels the make-up is copied into, a
@@ -5776,6 +5892,8 @@ pub(crate) fn placed_twins(this: This) -> Vec<(This, u32)> {
     let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     map.range((address, [0; 14])..=(address, [u32::MAX; 14]))
         .filter(|&((_, k), &r)| {
+            let twin_levels = k[7] >> 16;
+            let levels = words[7] >> 16;
             r != this as usize
                 // The same dimension (word 0: 2D, 3D, buffer) and sample
                 // count (word 9), not just the same extents.
@@ -5783,7 +5901,9 @@ pub(crate) fn placed_twins(this: This) -> Vec<(This, u32)> {
                 && k[9] == words[9]
                 && (k[4], k[5], k[6]) == (words[4], words[5], words[6])
                 && k[7] & 0xFFFF == words[7] & 0xFFFF
-                && (1..=words[7] >> 16).contains(&(k[7] >> 16))
+                // No more levels than `this`; 0 is the full chain on either
+                // side and bounds nothing (each is resolved below).
+                && (twin_levels == 0 || levels == 0 || twin_levels <= levels)
                 && block(k[8]).is_some()
                 && block(k[8]) == block(words[8])
         })
@@ -6840,6 +6960,35 @@ mod tests {
         assert_eq!(each[0].offset, 0);
         assert_eq!(each[1].offset, KIB_64);
         assert_eq!(each[1].size, footprint(&plain[1]).unwrap().size);
+        // An unknown size stops both at the same description: the same
+        // invalid total; the failing entry is written the all-ones value and
+        // the entries after it are left untouched.
+        let invalid = AllocationInfo {
+            size: u64::MAX,
+            alignment: 0,
+        };
+        let invalid_each = AllocationInfo1 {
+            offset: u64::MAX,
+            alignment: 0,
+            size: u64::MAX,
+        };
+        // A sentinel `place` cannot write: not a placement (offset 1 with
+        // alignment 2) and not the invalid value.
+        let untouched = AllocationInfo1 {
+            offset: 1,
+            alignment: 2,
+            size: 3,
+        };
+        let plain = [buffer(100), texture(1, 1, 999, 1), texture(64, 64, 28, 1)];
+        let descs = plain.map(newer);
+        allocation_info(&mut want, std::ptr::null(), 0, 3, plain.as_ptr());
+        let mut each = [untouched; 3];
+        allocation_info2(&mut got, std::ptr::null(), 0, 3, descs.as_ptr(), each.as_mut_ptr());
+        assert_eq!(got, want);
+        assert_eq!(got, invalid);
+        assert_eq!(each[0].offset, 0);
+        assert_eq!(each[1], invalid_each, "the failing entry is written");
+        assert_eq!(each[2], untouched, "nothing after the failing entry is written");
     }
 
     #[test]
@@ -6908,6 +7057,67 @@ mod tests {
         );
         // Two mips require 576 bytes, then 448 bytes of padding, then 288 bytes.
         assert_eq!(total, 1312);
+    }
+
+    /// A base near the end of the address space takes no footprint: the
+    /// placement offset is added to it under the same check as every other
+    /// size here, not wrapped round to a low address. The base leaves room
+    /// for the first mip's 1152-byte span (so its start and end fit) and not
+    /// for the second mip's start, 1536 bytes on. (Sabotage: put back
+    /// `wrapping_add`, and the second offset lands at 335 rather than the
+    /// all-ones value.)
+    #[test]
+    fn an_upload_base_past_the_address_space_leaves_no_footprint() {
+        let desc = texture(32, 20, 98, 3);
+        let base = u64::MAX - 1200;
+        let mut layouts = [NO_FOOTPRINT; 3];
+        let (mut rows, mut sizes, mut total) = ([0; 3], [0; 3], 0);
+        copyable_footprints(
+            std::ptr::null(),
+            &desc,
+            0,
+            3,
+            base,
+            layouts.as_mut_ptr(),
+            rows.as_mut_ptr(),
+            sizes.as_mut_ptr(),
+            &mut total,
+        );
+        // The first mip sits at the base itself and ends 48 bytes below the
+        // top; the second, 1536 bytes on, does not fit.
+        assert_eq!(layouts[0].offset, base);
+        assert_eq!(layouts[1..], [NO_FOOTPRINT; 2]);
+        assert_eq!(rows[1..], [u32::MAX; 2]);
+        assert_eq!(sizes[1..], [u64::MAX; 2]);
+        assert_eq!(total, u64::MAX);
+    }
+
+    /// A subresource's own span is checked, not just where it starts: one
+    /// subresource at `base` may start inside the address space while its
+    /// 1152 bytes end 895 past it, and then it takes no footprint either.
+    /// The multi-subresource case is caught by the next one's start; a
+    /// single one has no next. (Sabotage: check only the start, and the
+    /// layout is written at `base` with a total of 1152.)
+    #[test]
+    fn an_upload_subresource_whose_end_overflows_leaves_no_footprint() {
+        let desc = texture(32, 20, 98, 1);
+        let base = u64::MAX - 256;
+        let mut layout = NO_FOOTPRINT;
+        let (mut rows, mut sizes, mut total) = (0, 0, 0);
+        copyable_footprints(
+            std::ptr::null(),
+            &desc,
+            0,
+            1,
+            base,
+            &mut layout,
+            &mut rows,
+            &mut sizes,
+            &mut total,
+        );
+        assert_eq!(layout, NO_FOOTPRINT);
+        assert_eq!((rows, sizes), (u32::MAX, u64::MAX));
+        assert_eq!(total, u64::MAX);
     }
 
     #[test]
@@ -8171,6 +8381,24 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(room_line_for(budget, Some(86), false, false), budget / 100 * 86);
     }
 
+    /// A live FSR 4 backend keeps the 86 % line: `enable_host_fsr4` loads
+    /// FidelityFX after the start (it sets `Facts.fsr_loaded`, which makes
+    /// `streamline::framegen_available` true), and with a backend actually
+    /// available the automatic frame-generation reserve has nothing to
+    /// reserve for; capping at 80 % there would refuse textures on a card
+    /// whose frame generation is running (fr-stream's FSR 4 route).
+    #[test]
+    fn a_live_fsr_four_backend_keeps_the_eighty_six_percent_line() {
+        const GIB: u64 = 1 << 30;
+        let budget = 12 * GIB;
+        // Pinned with python3 -c: 12 << 30 = 12,884,901,888;
+        // / 100 * 80 = 10,307,921,440; / 100 * 86 = 11,081,015,548
+        // (the division floors before the multiplication, as in
+        // `room_line_for`).
+        assert_eq!(room_line_for(budget, Some(86), true, false), 10_307_921_440);
+        assert_eq!(room_line_for(budget, Some(86), true, true), 11_081_015_548);
+    }
+
     /// The room kept for render targets goes once the world's targets are
     /// made and have stopped growing, and comes back when they grow again.
     #[test]
@@ -9066,7 +9294,7 @@ float4 lit() : SV_Target { return 1.0; }
         let small = || ResourceDesc { alignment: KIB_64, ..buffer(1) };
         let large = || ResourceDesc { alignment: MIB_4, ..buffer(1) };
         let mut each = Vec::new();
-        let total = place([small(), large(), small()].iter(), |i, info| each.push((i, info)));
+        let total = place([small(), large(), small()].into_iter(), |i, info| each.push((i, info)));
         assert_eq!(
             total,
             AllocationInfo {
@@ -9085,7 +9313,7 @@ float4 lit() : SV_Target { return 1.0; }
         );
 
         each.clear();
-        let total = place([large(), small(), small()].iter(), |i, info| each.push((i, info)));
+        let total = place([large(), small(), small()].into_iter(), |i, info| each.push((i, info)));
         assert_eq!(
             total,
             AllocationInfo {
@@ -9146,6 +9374,81 @@ float4 lit() : SV_Target { return 1.0; }
         words[6] = 1;
         words[7] = 64; // depth 64, MipLevels 0
         assert_eq!(placed_levels(&words), 7, "64 deep");
+    }
+
+    /// [`placed_twins`] reads `MipLevels` 0 as the full chain on either
+    /// side: a view with no level count is a twin of a destination that
+    /// names its levels (its count resolved), and a destination with none
+    /// takes every view over the place. (Sabotage: put back
+    /// `(1..=words[7] >> 16).contains(...)` and neither place finds a twin.)
+    #[cfg(windows)]
+    #[test]
+    fn placed_twins_read_no_level_count_as_the_full_chain() {
+        let _serial = PLACED_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let (a, b) = (0x5A5A_0000_4000u64, 0x5A5A_0000_5000u64);
+        // A destination that names one level, a view with no count.
+        let (named, none, five) = (texture(64, 64, 28, 1), texture(64, 64, 28, 0), texture(64, 64, 28, 5));
+        let (a_named, a_none) = (placed_words(&named), placed_words(&none));
+        let (b_none, b_five) = (placed_words(&none), placed_words(&five));
+        let made = texture_at(a, &a_named).expect("the destination");
+        let twin = texture_at(a, &a_none).expect("the view");
+        assert_eq!(placed_twins(made), vec![(twin, 7)], "64x64, MipLevels 0: seven levels");
+        // A destination with no count, a view that names five.
+        let made = texture_at(b, &b_none).expect("the destination");
+        let twin = texture_at(b, &b_five).expect("the view");
+        assert_eq!(placed_twins(made), vec![(twin, 5)]);
+        // The table keeps both places for the run otherwise.
+        for (at, words) in [(a, &a_named), (a, &a_none), (b, &b_none), (b, &b_five)] {
+            forget_placed(at, &placed_key(words));
+        }
+    }
+
+    /// Every exclusion clause of [`placed_twins`]'s filter leaves a view out:
+    /// another dimension (word 0), sample count (word 9), width or height
+    /// (words 4-6), layer count (word 7's low 16), more levels than the
+    /// destination (both nonzero), or another block format. Each case differs
+    /// from a conforming view in one field only. (Sabotage: drop a clause and
+    /// its case admits the view.)
+    #[cfg(windows)]
+    #[test]
+    fn placed_twins_leave_out_views_that_are_not_laid_out_alike() {
+        let _serial = PLACED_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let destination = texture(64, 64, 28, 3);
+        let same = texture(64, 64, 28, 2);
+        let cases = [
+            ("dimension", ResourceDesc { dimension: TEXTURE_3D, ..same }),
+            ("sample count", ResourceDesc { sample_count: 2, ..same }),
+            ("width", ResourceDesc { width: 128, ..same }),
+            ("height", ResourceDesc { height: 32, ..same }),
+            ("layers", ResourceDesc { depth_or_array_size: 2, ..same }),
+            ("levels", texture(64, 64, 28, 7)),
+            ("block format", texture(64, 64, 71, 2)),
+        ];
+        for (i, (why, view)) in cases.into_iter().enumerate() {
+            let at = 0x5A5A_0000_6000 + 0x100 * i as u64;
+            let dest_words = placed_words(&destination);
+            let view_words = placed_words(&view);
+            let made = texture_at(at, &dest_words).expect("the destination");
+            texture_at(at, &view_words).expect("the view");
+            assert!(placed_twins(made).is_empty(), "{why}: not a twin");
+            forget_placed(at, &placed_key(&view_words));
+            forget_placed(at, &placed_key(&dest_words));
+        }
+    }
+
+    /// [`alias_with`]'s two `LVINUX_AB` readings name distinct switches:
+    /// with `LVINUX_AB=<s>,LVINUX_ALIAS_COPY,LVINUX_ALIAS_COPY_WHOLE` the
+    /// switch is bit 0 and the mode reading bit 1 (`ab::bit` is the name's
+    /// position in that list), so the on phases compare whole (companion
+    /// off) against restricted (companion on). The harness cannot give one
+    /// test its own `LVINUX_AB` in a shared process, so the bit choice is
+    /// pinned by name. (Sabotage: give the companion the switch's own name
+    /// and this fails.)
+    #[cfg(all(windows, any(feature = "diagnostics", feature = "ab")))]
+    #[test]
+    fn the_alias_mode_reading_names_its_own_ab_switch() {
+        assert_eq!(ALIAS_COPY_WHOLE, "LVINUX_ALIAS_COPY_WHOLE");
+        assert_ne!(ALIAS_COPY_WHOLE, "LVINUX_ALIAS_COPY", "a bit of its own, not the switch's");
     }
 
     /// Only D3D12's placement alignments are accepted: 0/4 KiB/64 KiB/4 MiB

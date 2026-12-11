@@ -63,6 +63,22 @@ pub fn rect_list_gs(vs: &[u8], ps: Option<&[u8]>) -> Result<Vec<u8>, ShaderError
     build(outputs, &wanted)
 }
 
+/// Interpolation as `emit_program_plain` (`emit/mod.rs`) declares a vertex
+/// shader's outputs; a geometry shader's inputs carry the same modes,
+/// register for register. That table is the source of truth: keep these
+/// rows identical to it, including the kinds a vertex shader does not
+/// output today (front face, barycentrics), so the two cannot drift apart.
+fn interpolation(kind: u8, comp: u8) -> u8 {
+    match (kind, comp) {
+        (3, _) => 4,
+        (13, _) => 1,
+        (28, _) => 2,
+        (0 | 6 | 7, 9) => 2,
+        (0, _) => 1,
+        _ => 0,
+    }
+}
+
 /// [`rect_list_gs`] from the vertex shader's outputs and the pixel
 /// shader's inputs.
 fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u8>, ShaderError> {
@@ -77,14 +93,7 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
         return Err(unsupported("a rectangle list without a four-component position"));
     };
     for e in &mut outputs {
-        // Interpolation as `emit_program` declares a vertex shader's
-        // outputs; a geometry shader's inputs carry the same modes.
-        e.interp = match (e.kind, e.comp) {
-            (3, _) => 4,
-            (0 | 6 | 7, 9) => 2,
-            (0, _) => 1,
-            _ => 0,
-        };
+        e.interp = interpolation(e.kind, e.comp);
         e.usage = (1 << e.cols) - 1;
     }
     let mut s = Shader::new(false);
@@ -481,5 +490,69 @@ mod tests {
             let missing = half.iter().zip(&whole).filter(|(a, b)| a != b).count();
             assert!(missing >= 24, "{name}: only {missing} texels need the stage");
         }
+    }
+
+    /// The interpolation mode of every element record in a `PSV0` part, in
+    /// the order `container::psv` wrote them: inputs, then outputs.
+    fn psv_interpolation(part: &[u8]) -> Vec<u8> {
+        let word = |at: usize| u32::from_le_bytes(part[at..at + 4].try_into().unwrap()) as usize;
+        let info_size = word(0);
+        let info = &part[4..4 + info_size];
+        let mut at = 4 + info_size;
+        let bindings = word(at);
+        at += 4;
+        if bindings != 0 {
+            let stride = word(at);
+            at += 4 + bindings * stride;
+        }
+        at += 4 + word(at); // strings
+        at += 4 + 4 * word(at); // indices
+        let stride = word(at);
+        at += 4;
+        let count = usize::from(info[28]) + usize::from(info[29]);
+        (0..count).map(|i| part[at + i * stride + 13]).collect()
+    }
+
+    /// Every row of the vertex shader's output-interpolation table in
+    /// `emit_program_plain` (`emit/mod.rs`, the source of truth), pinned
+    /// literally here because that table is local to its function: a
+    /// rectangle list's geometry-shader inputs must declare the modes the
+    /// vertex shader's outputs declare (kinds 0, 3, 6, 7, 13 and 28).
+    #[test]
+    fn rectangle_input_interpolation_matches_the_vertex_output_table() {
+        for (kind, comp, want) in [
+            (3, 9, 4), // (3, _) => 4: position
+            (3, 1, 4),
+            (13, 9, 1), // (13, _) => 1: front face, constant
+            (13, 1, 1),
+            (28, 9, 2), // (28, _) => 2: barycentrics, until a read says
+            (28, 1, 2),
+            (0, 9, 2), // (0 | 6 | 7, 9) => 2: a float interpolant
+            (6, 9, 2), // clip distance
+            (7, 9, 2), // cull distance
+            (0, 5, 1), // (0, _) => 1: an integer
+            (6, 5, 0), // the wildcard names no other kind
+            (7, 1, 0),
+            (1, 9, 0), // kinds the table does not name
+            (10, 5, 0),
+        ] {
+            assert_eq!(interpolation(kind, comp), want, "kind {kind}, comp {comp}");
+        }
+
+        // The stage carries those modes into its `PSV0` records, inputs
+        // and outputs alike (position, float, integer, clip, front face,
+        // barycentrics).
+        let outs = vec![
+            element("SV_Position", 0, 3, 9, 0, 4),
+            element("TEXCOORD", 0, 0, 9, 1, 2),
+            element("TEXCOORD", 1, 0, 5, 2, 1),
+            element("SV_ClipDistance", 0, 6, 9, 3, 1),
+            element("SV_IsFrontFace", 0, 13, 1, 4, 1),
+            element("SV_Barycentrics", 0, 28, 9, 5, 2),
+        ];
+        let gs = build(outs, &[]).unwrap();
+        let c = Container::parse(&gs).unwrap();
+        let modes = psv_interpolation(c.part(FourCC::PSV0).unwrap().data);
+        assert_eq!(modes, [4, 2, 1, 2, 1, 2, 4, 2, 1, 2, 1, 2]);
     }
 }

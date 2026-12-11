@@ -804,6 +804,9 @@ extern "system" fn window_proc(
     }
     if message == wm::WM_SETFOCUS {
         english_input();
+        // The window that gains focus is the one raw mouse belongs to: a
+        // second window may have taken the process's single registration.
+        super::gameinput::register_raw_mouse(hwnd);
     }
     // The title's own icon is let through; ours arrive the same way.
     if message == wm::WM_SETICON && !super::icon::is_ours(lparam) {
@@ -818,9 +821,13 @@ extern "system" fn window_proc(
         // The wheel as WheelUp / WheelDown in the mouse and keyboard bindings.
         super::gameinput::mnk::wheel_scroll(hwnd, ((wparam >> 16) as u16 as i16).into());
     }
-    // A close asked of the window ends the title as the console would (`close_request`).
+    // A close asked of the window ends the title as the console would
+    // (`close_request`). Both the user's `SC_CLOSE` and another program's
+    // `WM_CLOSE` count only on the top-level window: a child's close is its
+    // own to handle.
     // SAFETY: the window this procedure runs for.
-    let top_level = message == wm::WM_CLOSE && unsafe { wm::GetParent(hwnd) }.is_null();
+    let top_level = matches!(message, wm::WM_CLOSE | wm::WM_SYSCOMMAND)
+        && unsafe { wm::GetParent(hwnd) }.is_null();
     if let Some(why) = close_request(message, wparam, top_level) {
         super::gameinput::on_window_unfocused(hwnd);
         end_title(why, Box::new(|| {}));
@@ -862,6 +869,14 @@ extern "system" fn window_proc(
         wm::WM_INPUT => {
             if super::gameinput::mouse_captured() {
                 super::gameinput::on_raw_input(hwnd, lparam);
+                // `RIM_INPUT` (the low bit clear) is the foreground reading,
+                // and the system's cleanup for it only happens if the
+                // message reaches `DefWindowProc`. `RIM_INPUTSINK` (the bit
+                // set) must not: the window was not foreground.
+                if raw_input_needs_cleanup(wparam) {
+                    // SAFETY: the system's default handling of this message.
+                    unsafe { wm::DefWindowProcW(hwnd, message, wparam, lparam) };
+                }
                 return 0;
             }
         }
@@ -1072,13 +1087,24 @@ extern "system" fn window_proc(
 /// `WM_CLOSE` to the top-level window from another program (`Process.CloseMainWindow`,
 /// `taskkill` without `/F`). A console title never sees either. Passed on to the
 /// title, a `WM_CLOSE` destroyed the window while the title went on presenting to
-/// it, until the process was killed (#726).
+/// it, until the process was killed (#726). Only the top-level window's close
+/// counts: a child window's is its own to handle, and `SC_CLOSE` is addressed
+/// to one window just as `WM_CLOSE` is.
 fn close_request(message: u32, wparam: WPARAM, top_level: bool) -> Option<&'static str> {
     match message {
-        wm::WM_SYSCOMMAND if wparam & 0xFFF0 == wm::SC_CLOSE as usize => Some("window closed"),
+        wm::WM_SYSCOMMAND if top_level && wparam & 0xFFF0 == wm::SC_CLOSE as usize => {
+            Some("window closed")
+        }
         wm::WM_CLOSE if top_level => Some("window closed (WM_CLOSE)"),
         _ => None,
     }
+}
+
+/// `WM_INPUT`'s `wParam` is the input code: `RIM_INPUT` is 0, the foreground
+/// reading whose message must reach the default procedure for the system's
+/// cleanup; `RIM_INPUTSINK` is 1 and must not.
+fn raw_input_needs_cleanup(wparam: WPARAM) -> bool {
+    wparam & 1 == 0
 }
 
 /// Suspends the title as the console does when it ends it, runs `then`
@@ -1809,6 +1835,11 @@ mod tests {
         let command = |c: u32| close_request(wm::WM_SYSCOMMAND, c as usize, true);
         assert_eq!(command(wm::SC_CLOSE), Some("window closed"));
         assert_eq!(command(wm::SC_CLOSE | 2), Some("window closed")); // the low bits are the system's
+        assert_eq!(
+            close_request(wm::WM_SYSCOMMAND, wm::SC_CLOSE as usize, false),
+            None,
+            "a child window's SC_CLOSE is its own"
+        );
         assert_eq!(close_request(wm::WM_CLOSE, 0, true), Some("window closed (WM_CLOSE)"));
         assert_eq!(close_request(wm::WM_CLOSE, 0, false), None); // a child window's
         for c in [wm::SC_KEYMENU, wm::SC_MINIMIZE, wm::SC_MAXIMIZE] {
@@ -1817,6 +1848,18 @@ mod tests {
         for message in [wm::WM_DESTROY, wm::WM_NCDESTROY, wm::WM_SIZE] {
             assert_eq!(close_request(message, wm::SC_CLOSE as usize, true), None);
         }
+    }
+
+    /// `RIM_INPUT` (the low bit clear) is the foreground reading and gets
+    /// the default procedure; a `RIM_INPUTSINK` reading does not. The call
+    /// itself has no unit-observable effect without real raw input: this
+    /// pins the decision that guards it.
+    #[test]
+    fn foreground_raw_input_needs_cleanup_and_sink_input_does_not() {
+        assert!(raw_input_needs_cleanup(0)); // RIM_INPUT
+        assert!(!raw_input_needs_cleanup(1)); // RIM_INPUTSINK
+        assert!(raw_input_needs_cleanup(0x100)); // the code is in the low byte
+        assert!(!raw_input_needs_cleanup(0x101));
     }
 
     #[test]

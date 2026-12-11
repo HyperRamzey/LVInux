@@ -52,6 +52,16 @@ mod trips;
 
 type Why = &'static str;
 
+/// The most a packed structure's header can count. Its second dword is the
+/// structure's size in 64-byte nodes, not bytes or dwords: `lvinux-gpu`'s
+/// `memory.rs` `packed_len` reads the same dword from the title's memory as
+/// `(nodes + 1) * 64` bytes, and takes no structure larger than `PACKED`
+/// (64 MiB), so a real one counts fewer than this. [`Lower::root_memory`]'s
+/// bound already treats a byte offset of 64 MiB or more as the end of a
+/// structure. A 1 MiB structure counts 16,384 nodes; the greatest seen
+/// (14 MiB, `root_memory`'s comment) counts 229,376.
+const STRUCTURE_NODES: u32 = 1 << 20;
+
 /// How an interpolation evaluates an input channel.
 #[derive(Debug, Clone, Copy)]
 enum Eval {
@@ -547,6 +557,13 @@ struct Lower<'a> {
     console_lanes: bool,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
+    /// Mesh with `LVINUX_MESH_EXACT=1` where the shape is proven: the
+    /// program's count values and the block whose exit the
+    /// `setMeshOutputCounts` call goes at ([`super::meshexact::plan`]).
+    mesh_plan: Option<super::meshexact::Plan>,
+    /// Mesh with that call made: the vertex and primitive counts the host
+    /// was told, which bound every lane's export.
+    mesh_counts: Option<(V, V)>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
     /// IR blocks whose `s_barrier` not every lane is sure to reach (a lane
@@ -1262,7 +1279,7 @@ thread_local! {
 
 /// Runs `f` with [`exchange_join`] on or off on this thread (tests only; puts the previous
 /// answer back also when `f` panics).
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub(super) fn with_exchange_join<R>(on: bool, f: impl FnOnce() -> R) -> R {
     let was = EXCHANGE_JOIN_TEST.replace(Some(on));
     let _restore = Restore {
@@ -1708,9 +1725,22 @@ impl<'a> Lower<'a> {
                 });
             s.lds_dwords = if live_lds { cs.lds_bytes() / 4 } else { 0 };
             s.title_lds_dwords = s.lds_dwords;
+            // An implicit-derivative sample takes its gradients from the
+            // quad's lanes (lanes 4k..4k+3), so lane n must be console lane n.
+            let implicit_derivatives = |n: &str| {
+                matches!(
+                    n,
+                    "image_sample"
+                        | "image_sample_o"
+                        | "image_sample_cl"
+                        | "image_sample_b"
+                        | "image_sample_b_cl"
+                )
+            };
             // Code reading other lanes needs the console's wave size and
-            // lane order; so do lane masks read as numbers, and LDS shared
-            // within one wave, where the console compiler leaves out barriers.
+            // lane order; so do lane masks read as numbers, implicit-
+            // derivative samples, and LDS shared within one wave, where the
+            // console compiler leaves out barriers.
             console_lanes = insts().any(|i| {
                 let n = i.name();
                 n.starts_with("ds_swizzle")
@@ -1719,6 +1749,7 @@ impl<'a> Lower<'a> {
                     || n.starts_with("v_mbcnt")
                     || matches!(n, "v_readlane_b32" | "v_writelane_b32")
                     || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
+                    || implicit_derivatives(n)
                     || reads_mask_as_data(x.st, i)
                     || selects_on_mask_data(x.st, i)
             }) || lane_constant_masks(x.st)
@@ -1936,6 +1967,7 @@ impl<'a> Lower<'a> {
             _ => UavOrder::default(),
         };
         let mut no_barrier = HashSet::new();
+        let mut mesh_plan = None;
         if let StageIo::Ms(ms) = &x.native.io {
             s.prims = x.prims.clone();
             // The group in whole console waves: a wave64 program sets all
@@ -1983,6 +2015,14 @@ impl<'a> Lower<'a> {
                 };
                 if ms.lds_bytes == 0 || dominated {
                     no_barrier.insert(b);
+                }
+            }
+            // `LVINUX_MESH_EXACT=1`: the program's own counts, where the
+            // shape proves a block every lane runs before every export.
+            if super::meshexact::mesh_exact() {
+                let blocks: HashSet<usize> = x.io.exports.iter().map(|e| e.site.0).collect();
+                if let Ok(plan) = super::meshexact::plan(p, &blocks, GS_ALLOC_REQ) {
+                    mesh_plan = Some(plan);
                 }
             }
         }
@@ -2098,6 +2138,8 @@ impl<'a> Lower<'a> {
             group_blocks,
             pair_safe: true,
             flat: None,
+            mesh_plan,
+            mesh_counts: None,
             no_barrier,
             fence_only,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
@@ -2966,6 +3008,12 @@ impl<'a> Lower<'a> {
             if self.uav_before_exit.get(b).copied().unwrap_or(false) {
                 self.uav_sync();
             }
+            // `LVINUX_MESH_EXACT=1`: the program's counts, at the exit of
+            // the block the plan proved every lane runs before every export.
+            if self.mesh_plan.is_some_and(|plan| plan.block == b) {
+                self.mesh_counts_at()
+                    .map_err(|w| unsupported(self.x.p.blocks[b].offset, w))?;
+            }
             self.exit(b)?;
             // After the exit: a meet while the branch is emitted moves the terminator
             // into the continuation, and the joins name that block.
@@ -2988,6 +3036,12 @@ impl<'a> Lower<'a> {
         #[cfg(test)]
         if let Some(inspect) = tests::INSPECT_OFFSETS.take() {
             inspect(&self.s.m);
+        }
+        // A test's look at the values left in registers, for one that reaches
+        // no call (a load's extraction, stored to LDS).
+        #[cfg(test)]
+        if let Some(inspect) = tests::INSPECT_VALUES.take() {
+            inspect(&self.s.m, self.x.p, &self.vals);
         }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
@@ -3829,6 +3883,22 @@ impl<'a> Lower<'a> {
         self.s.m.bin(self.cur, Bin::And, byte, mask)
     }
 
+    /// The byte or half at the address `lo` (its low two bits the index),
+    /// taken from the dword `w` that a load at `lo & !3` gave: shifted down
+    /// and, for the signed forms, extended from the field's top bit.
+    /// shortcut: the field is taken not to cross a dword, as [`Self::flat`]
+    /// takes it; RDNA2's byte accesses and 2-byte-aligned half accesses
+    /// cannot.
+    fn sub_dword(&mut self, w: V, lo: V, width: u32, signed: bool) -> V {
+        let c = self.cur;
+        let (three, left) = (self.s.m.i32(3), self.s.m.i32(32 - width));
+        let within = self.s.m.bin(c, Bin::And, lo, three);
+        let shift = self.s.m.bin(c, Bin::Shl, within, three);
+        let x = self.s.m.bin(c, Bin::LShr, w, shift);
+        let x = self.s.m.bin(c, Bin::Shl, x, left);
+        self.s.m.bin(c, if signed { Bin::AShr } else { Bin::LShr }, x, left)
+    }
+
     /// The raw view at heap slot `slot` and the byte in it of the address
     /// whose low dword is `lo`, for a page that begins at byte `start` there
     /// ([`Lower::memory_entry`]).
@@ -4152,23 +4222,70 @@ impl<'a> Lower<'a> {
         };
         let base = (word(self, 0)?, word(self, 1)?);
         let (lo, hi) = self.address_plus(base.0, base.1, i32::from(*offset));
-        let guard = self.effect_guard(b, i)?;
+        let name = inst.name();
+        // A store or atomic writes: its mask must be the lane's own, not a
+        // quad's (`s_wqm` is lowered as "some lane of the quad",
+        // [`Self::write_guard`]).
+        let guard = if has_memory_or_export_side_effect(inst) {
+            self.write_guard(b, i)?
+        } else {
+            self.effect_guard(b, i)?
+        };
         let (i32t, res, void) = (self.s.t.i32, self.s.t.res_ret, self.s.t.void);
         let iu = self.s.m.undef(i32t);
         let align = self.s.m.i32(4);
-        let name = inst.name();
-        let count = |rest: &str| match rest {
-            "dword" => Ok(1u8),
-            "dwordx2" => Ok(2),
-            "dwordx3" => Ok(3),
-            "dwordx4" => Ok(4),
-            _ => Err(name),
+        // The dwords a name loads or stores, and for a byte or half the
+        // extraction: the bits and whether the load sign-extends.
+        let count = |rest: &str| -> Result<(u8, Option<(u32, bool)>), Why> {
+            match rest {
+                "dword" => Ok((1, None)),
+                "dwordx2" => Ok((2, None)),
+                "dwordx3" => Ok((3, None)),
+                "dwordx4" => Ok((4, None)),
+                // RDNA2's byte and half global accesses, read as `flat`
+                // reads them. The `_d16` and `_addtid` forms stay refused:
+                // `flat` refuses them too (they fill a half of the result).
+                "ubyte" => Ok((1, Some((8, false)))),
+                "sbyte" => Ok((1, Some((8, true)))),
+                "ushort" => Ok((1, Some((16, false)))),
+                "sshort" => Ok((1, Some((16, true)))),
+                // A store names the field without a sign: it puts the low
+                // bits in whatever the sign.
+                "byte" => Ok((1, Some((8, false)))),
+                "short" => Ok((1, Some((16, false)))),
+                _ => Err(name),
+            }
         };
         if let Some(rest) = name.strip_prefix("global_load_") {
-            let n = count(rest)?;
+            let (n, sub) = count(rest)?;
             let Some(Operand::Vector { reg, .. }) = *dst else {
                 return Err("a global load result");
             };
+            if let Some((width, signed)) = sub {
+                // A byte or half in the dword at its aligned address: its
+                // low two bits are the index in it.
+                let at = self.align4(lo);
+                let w = if self.memory_shares() {
+                    self.memory_near_words(at, hi, base, guard, 1)[0]
+                } else {
+                    let (h, byte) = self.memory(at, hi, guard, false);
+                    let c = self.cur;
+                    let mask = self.s.m.i8(1);
+                    let r = self.s.op(
+                        c,
+                        "rawBufferLoad.f32",
+                        Attr::ReadOnly,
+                        res,
+                        139,
+                        &[h, byte, iu, mask, align],
+                    );
+                    let x = self.s.m.extract(c, r, 0);
+                    self.as_int(x)
+                };
+                let x = self.sub_dword(w, lo, width, signed);
+                self.write(inst, Reg::V(reg), x, guard);
+                return Ok(());
+            }
             if self.memory_shares() {
                 let words = self.memory_near_words(lo, hi, base, guard, n);
                 for (k, x) in words.into_iter().enumerate() {
@@ -4195,9 +4312,55 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if let Some(rest) = name.strip_prefix("global_store_") {
-            let n = count(rest)?;
+            let (n, sub) = count(rest)?;
             let d = data.as_ref().ok_or("global store data")?;
             let vals = self.vgprs(inst, d, n)?;
+            if let Some((width, _)) = sub {
+                // A byte or half of the dword at the aligned address: the
+                // host has no such store on a raw view, so the dword is read,
+                // the field put in and the dword written back, the other
+                // bytes as read. `shortcut`: two lanes writing different
+                // bytes of one dword at once lose one here where the
+                // console's memory orders them (a store per lane).
+                let at4 = self.align4(lo);
+                let (h, byte) = self.memory(at4, hi, guard, true);
+                let at = self.begin_guarded(guard);
+                let c = self.cur;
+                let mask = self.s.m.i8(1);
+                let r = self.s.op(
+                    c,
+                    "rawBufferLoad.f32",
+                    Attr::ReadOnly,
+                    res,
+                    139,
+                    &[h, byte, iu, mask, align],
+                );
+                let old = self.s.m.extract(c, r, 0);
+                let old = self.as_int(old);
+                let (three, field, ones) = (
+                    self.s.m.i32(3),
+                    self.s.m.i32((1u32 << width) - 1),
+                    self.s.m.i32(u32::MAX),
+                );
+                let within = self.s.m.bin(c, Bin::And, lo, three);
+                let shift = self.s.m.bin(c, Bin::Shl, within, three);
+                let val = self.s.m.bin(c, Bin::And, vals[0], field);
+                let val = self.s.m.bin(c, Bin::Shl, val, shift);
+                let m = self.s.m.bin(c, Bin::Shl, field, shift);
+                let keep = self.s.m.bin(c, Bin::Xor, m, ones);
+                let old = self.s.m.bin(c, Bin::And, old, keep);
+                let new = self.s.m.bin(c, Bin::Or, old, val);
+                self.s.op(
+                    self.cur,
+                    "rawBufferStore.i32",
+                    Attr::NoUnwind,
+                    void,
+                    140,
+                    &[h, byte, iu, new, iu, iu, iu, mask, align],
+                );
+                self.end_guarded(at, &[]);
+                return Ok(());
+            }
             let (h, byte) = self.memory(lo, hi, guard, true);
             let mut args = vec![h, byte, iu];
             args.extend(&vals);
@@ -5985,6 +6148,32 @@ impl<'a> Lower<'a> {
         })
     }
 
+    /// [`Self::effect_guard`] for an instruction that writes (a store, an
+    /// atomic, an LDS write): refuses a guard derived from a WQM atom.
+    ///
+    /// The structure lane lowers `s_wqm`'s "some lane of the quad is set" as
+    /// true (`Atom::Quad`, whose producer records the contract: those lanes
+    /// may only feed derivatives, exports -- which keep their own masks --
+    /// or reads). A write under such a mask would run for quad lanes the
+    /// console's mask excludes, leaving different memory contents. Checking
+    /// rather than trusting the precondition costs a refusal for a mask a
+    /// later `and` would have made exact (never a wrong write); a load
+    /// under one stays allowed, as derivative work needs it.
+    fn write_guard(&mut self, b: usize, i: usize) -> Result<Option<V>, Why> {
+        if let Some(g) = self.x.st.guards[b][i]
+            && self
+                .x
+                .st
+                .bools
+                .support(g)
+                .iter()
+                .any(|a| matches!(a, Atom::Quad(_)))
+        {
+            return Err("a write gated on a WQM mask");
+        }
+        self.effect_guard(b, i)
+    }
+
     // ---- results ----
 
     fn set(&mut self, v: Option<Value>, val: Val) {
@@ -6238,6 +6427,15 @@ impl<'a> Lower<'a> {
             }
             self.s.mesh = Some(mesh);
         }
+        // With `LVINUX_MESH_EXACT=1` and the shape proven, the counts and
+        // the pre-cull go at the plan's block exit ([`Self::mesh_counts_at`]),
+        // which every lane runs before every export. A program the lifted
+        // ray-query form lowers can skip blocks of its own: it keeps the
+        // maxima here.
+        if self.mesh_plan.is_some() && !self.rq.is_active() {
+            return Ok(());
+        }
+        self.mesh_plan = None;
         let e = self.s.entry;
         let void = self.s.t.void;
         let (v, p) = (
@@ -6246,13 +6444,23 @@ impl<'a> Lower<'a> {
         );
         self.s
             .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
-        let flat = self.mesh_thread();
-        let z = self.s.m.i32(0);
         // Every primitive of the declared count starts culled, also those
         // past the lanes (a count of 256 with 128 lanes): lane n culls
         // primitives n, n + lanes, ... The host draws all it was promised,
         // and one never written has whatever indices its memory held: long
         // triangles over the whole target, each pixel of them shaded.
+        self.mesh_pre_cull(mesh, p, false);
+        Ok(())
+    }
+
+    /// Mesh: start every primitive below `p` culled (its indices zero), each
+    /// lane culling its own. With `always`, every pass is guarded by
+    /// `index < p`; without, only the pass that runs past the declared
+    /// maximum, as [`Self::mesh_prologue`] does it.
+    fn mesh_pre_cull(&mut self, mesh: super::shader::Mesh, p: V, always: bool) {
+        let threads = self.s.threads.expect("mesh")[0];
+        let flat = self.mesh_thread();
+        let z = self.s.m.i32(0);
         let passes = mesh.max_primitives.div_ceil(threads.max(1));
         for pass in 0..passes {
             let index = if pass == 0 {
@@ -6261,19 +6469,58 @@ impl<'a> Lower<'a> {
                 let past = self.s.m.i32(pass * threads);
                 self.s.m.bin(self.cur, Bin::Add, flat, past)
             };
-            let guard = ((pass + 1) * threads > mesh.max_primitives)
+            let guard = (always || (pass + 1) * threads > mesh.max_primitives)
                 .then(|| self.s.m.cmp(self.cur, pred::IULT, index, p));
             let at = self.begin_guarded(guard);
             self.s.op(
                 self.cur,
                 "emitIndices",
                 Attr::NoUnwind,
-                void,
+                self.s.t.void,
                 169,
                 &[index, z, z, z],
             );
             self.end_guarded(at, &[]);
         }
+    }
+
+    /// Mesh with `LVINUX_MESH_EXACT=1`: the program's own counts, told to the
+    /// host at the exit of the block [`super::meshexact::plan`] proved every
+    /// lane runs before every export, clamped to the declared maxima. A count
+    /// with no value here falls back to the maxima, as the prologue says
+    /// them, and the exports keep their own bounds.
+    fn mesh_counts_at(&mut self) -> Result<(), Why> {
+        let Some(plan) = self.mesh_plan.take() else {
+            return Ok(());
+        };
+        let mesh = self.s.mesh.ok_or("mesh counts outside a mesh program")?;
+        let counts = match (self.i32_of(plan.vertices), self.i32_of(plan.primitives)) {
+            (Ok(v), Ok(p)) => Some((v, p)),
+            _ => None,
+        };
+        let c = self.cur;
+        let void = self.s.t.void;
+        let (mv, mp) = (
+            self.s.m.i32(mesh.max_vertices),
+            self.s.m.i32(mesh.max_primitives),
+        );
+        let Some((v, p)) = counts else {
+            self.s
+                .op(c, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[mv, mp]);
+            self.mesh_pre_cull(mesh, mp, false);
+            return Ok(());
+        };
+        // The host was promised no more than the declared maxima.
+        let under_v = self.s.m.cmp(c, pred::IULT, v, mv);
+        let v = self.s.m.select(c, under_v, v, mv);
+        let under_p = self.s.m.cmp(c, pred::IULT, p, mp);
+        let p = self.s.m.select(c, under_p, p, mp);
+        self.s
+            .op(c, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        self.mesh_counts = Some((v, p));
+        // Every primitive below the count starts culled and is overwritten
+        // by the lane that exports it; a lane past the count writes none.
+        self.mesh_pre_cull(mesh, p, true);
         Ok(())
     }
 
@@ -6603,6 +6850,33 @@ impl<'a> Lower<'a> {
         )
     }
 
+    /// [`Self::read_lane`] of a float value: the same lane read as f32
+    /// (`waveReadLaneAt.f32`, opcode 117's float overload). The quad's
+    /// implicit-derivative coordinates are floats, and an i32 read would
+    /// type the gradients and the subtraction that makes them as integers
+    /// (the signature `sampleGrad.f32` does not have).
+    fn read_lane_f32(&mut self, x: V, lane: V) -> V {
+        self.s.op(
+            self.cur,
+            "waveReadLaneAt.f32",
+            Attr::NoUnwind,
+            self.s.t.f32,
+            117,
+            &[x, lane],
+        )
+    }
+
+    /// Whether this block's implicit-derivative sample can take its gradients
+    /// from the quad's lanes ([`Self::image`]'s compute path): the program
+    /// runs with console lanes (lane n is console lane n) and every lane runs
+    /// this block, so each lane's coordinates are there to read. Elsewhere the
+    /// level-0 shortcut stays.
+    fn quad_sample_ok(&self) -> bool {
+        self.console_lanes
+            && all_lane_blocks(self.x.st)
+                .is_some_and(|all| all.get(self.cur_ir).copied().unwrap_or(false))
+    }
+
     /// The float value of a register value.
     fn float_of(&mut self, v: Value) -> Result<V, Why> {
         if let Some(&f) = self.floats.get(&v) {
@@ -6754,9 +7028,13 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         // Lanes past a DispatchX count neither read nor write LDS; a swizzle or
-        // permute moves registers only, under its own guard.
+        // permute moves registers only, under its own guard. A write's mask
+        // must be the lane's own (`s_wqm` is lowered as "some lane of the
+        // quad", [`Self::write_guard`]).
         let guard = if name == "ds_swizzle_b32" || name.contains("permute") {
             self.guard(b, i)?
+        } else if has_memory_or_export_side_effect(inst) {
+            self.write_guard(b, i)?
         } else {
             self.effect_guard(b, i)?
         };
@@ -8099,9 +8377,20 @@ impl<'a> Lower<'a> {
             }
             "s_lshl1_add_u32" | "s_lshl2_add_u32" | "s_lshl3_add_u32" | "s_lshl4_add_u32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
-                let k = self.s.m.i32(u32::from(name.as_bytes()[6] - b'0'));
+                let shift = u32::from(name.as_bytes()[6] - b'0');
+                let k = self.s.m.i32(shift);
                 let t = self.s.m.bin(c, Bin::Shl, a, k);
-                (self.s.m.bin(c, Bin::Add, t, b), None)
+                let r = self.s.m.bin(c, Bin::Add, t, b);
+                // SCC is the 32-bit unsigned carry-out of `(a << shift) + b`:
+                // either non-zero bits were shifted out of `a`, or `t + b`
+                // wrapped. From xmem `49fa1c3` (2026-12-05).
+                let hi_shift = self.s.m.i32(32 - shift);
+                let hi = self.s.m.bin(c, Bin::LShr, a, hi_shift);
+                let z = self.s.m.i32(0);
+                let shift_ov = self.s.m.cmp(c, pred::NE, hi, z);
+                let add_ov = self.s.m.cmp(c, pred::IULT, r, t);
+                let carry = self.s.m.bin(c, Bin::Or, shift_ov, add_ov);
+                (r, Some(carry))
             }
             "s_min_u32" | "s_max_u32" | "s_min_i32" | "s_max_i32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
@@ -8479,7 +8768,8 @@ impl<'a> Lower<'a> {
         }
         if matches!(kind, Some(u) if u.kind == ResourceType::Srv) {
             // The size in a structure's header (its second dword), which a
-            // copy of it loops over.
+            // copy of it loops over: a count of 64-byte nodes (`STRUCTURE_NODES`;
+            // `lvinux-gpu`'s `packed_len` reads the same dword as that count).
             let size = *offset == 4
                 && count == 1
                 && extra.is_none()
@@ -8517,7 +8807,12 @@ impl<'a> Lower<'a> {
                 let x = self.s.m.extract(c, r, 0);
                 let mut x = self.as_int(x);
                 if size && root {
-                    let (most, zero) = (self.s.m.i32(1 << 20), self.s.m.i32(0));
+                    // A count of 64-byte nodes no packed structure can have
+                    // is a header the builder's memory was written over; it
+                    // says gigabytes. `STRUCTURE_NODES` is past every real
+                    // structure's count (64 MiB of nodes), so a real one,
+                    // even a 1 MiB structure's 16,384, is kept.
+                    let (most, zero) = (self.s.m.i32(STRUCTURE_NODES), self.s.m.i32(0));
                     let sane = self.s.m.cmp(c, pred::IULT, x, most);
                     x = self.s.m.select(c, sane, x, zero);
                 }
@@ -13190,7 +13485,13 @@ impl<'a> Lower<'a> {
         // A load or sample with no channel enabled returns the first.
         let dmask = if *dmask == 0 { &1 } else { dmask };
         let site = (b, i);
-        let guard = self.effect_guard(b, i)?;
+        // A store or atomic writes: its mask must be the lane's own
+        // (`s_wqm` is lowered as "some lane of the quad", [`Self::write_guard`]).
+        let guard = if has_memory_or_export_side_effect(inst) {
+            self.write_guard(b, i)?
+        } else {
+            self.effect_guard(b, i)?
+        };
         let c = self.cur;
         let (kind, coords) = match dim {
             0 => (1, 1),
@@ -13718,7 +14019,59 @@ impl<'a> Lower<'a> {
                 l.cur = merge;
                 last_r
             };
+            // With a16 the bias is an f16 in the low half of its word (the
+            // word is whole, the value is not).
+            let read_bias = |l: &mut Self| -> Result<V, Why> {
+                let bias = addr_u32(l, usize::from(offset_word))?;
+                Ok(if *a16 {
+                    let low = l.s.m.i32(0xFFFF);
+                    let bias = l.s.m.bin(c, Bin::And, bias, low);
+                    to_float(l, bias)
+                } else {
+                    l.as_float(bias)
+                })
+            };
             match op {
+                // A compute program: the console runs it in whole-quad mode
+                // and its sampler takes derivatives from each quad (lanes
+                // 4k..4k+3: top-left, top-right, bottom-left, bottom-right).
+                // Compute shaders have no screen derivatives in DXIL, so
+                // synthesize explicit gradients from the quad's lanes via
+                // `sampleGrad`; a bias scales both by 2^bias. From xmem
+                // `49fa1c3` (2026-12-05). Only where every lane runs this
+                // block; elsewhere the shortcut below stays.
+                60 | 61 if self.s.threads.is_some() && self.s.mesh.is_none() && self.quad_sample_ok() => {
+                    let bias = if op == 61 { Some(read_bias(self)?) } else { None };
+                    self.s.flags |= flags::WAVE_OPS;
+                    let i32t = self.s.t.i32;
+                    let lane = self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+                    let not3 = self.s.m.i32(!3);
+                    let first_lane = self.s.m.bin(c, Bin::And, lane, not3);
+                    let one = self.s.m.i32(1);
+                    let two = self.s.m.i32(2);
+                    let lane1 = self.s.m.bin(c, Bin::Or, first_lane, one);
+                    let lane2 = self.s.m.bin(c, Bin::Or, first_lane, two);
+                    let n = if matches!(kind, 5 | 9) { 3 } else { spatial };
+                    let scale = bias.map(|b| self.unary(21, b)); // 2^bias
+                    let mut g = vec![fu; 6];
+                    for k in 0..n {
+                        let q0 = self.read_lane_f32(cs[k], first_lane);
+                        let q1 = self.read_lane_f32(cs[k], lane1);
+                        let q2 = self.read_lane_f32(cs[k], lane2);
+                        let mut dx = self.s.m.bin(c, Bin::Sub, q1, q0);
+                        let mut dy = self.s.m.bin(c, Bin::Sub, q2, q0);
+                        if let Some(s) = scale {
+                            dx = self.s.m.bin(c, Bin::Mul, dx, s);
+                            dy = self.s.m.bin(c, Bin::Mul, dy, s);
+                        }
+                        g[k] = dx;
+                        g[3 + k] = dy;
+                    }
+                    args.extend(&os);
+                    args.extend(g);
+                    args.push(clamp);
+                    call_sample(self, "sampleGrad.f32", 63, &args, &mut gathered)
+                }
                 // Outside a pixel shader there are no screen derivatives:
                 // the validator refuses `sample` there ("features
                 // incompatible with the shader stage": 730 compute programs,
@@ -13726,8 +14079,9 @@ impl<'a> Lower<'a> {
                 // driver does with it is its own affair.
                 // shortcut: such a sample reads level 0 (a bias: that
                 // level). The console takes derivatives from neighbouring
-                // lanes there; compute them from the lanes if a resolve
-                // shows the wrong mip.
+                // lanes there; the quad path above takes them where every
+                // lane runs the block (4,900 of the title's compute
+                // programs translate with it; xmem `49fa1c3`).
                 60 if !self.s.pixel => {
                     args.extend(&os);
                     args.push(self.s.m.f32(0));
@@ -14179,7 +14533,14 @@ impl<'a> Lower<'a> {
             return Err(name);
         }
         let site = (b, i);
-        let guard = self.effect_guard(b, i)?;
+        // A store or atomic (buffer or tbuffer) writes: its mask must be the
+        // lane's own (`s_wqm` is lowered as "some lane of the quad",
+        // [`Self::write_guard`]).
+        let guard = if has_memory_or_export_side_effect(inst) {
+            self.write_guard(b, i)?
+        } else {
+            self.effect_guard(b, i)?
+        };
         let c = self.cur;
         let store = name.starts_with("buffer_store_");
         // DXIL atomic operations: add, and, or, xor, signed and unsigned
@@ -14769,7 +15130,24 @@ impl<'a> Lower<'a> {
         if let Some(g) = guard
             && !mesh
         {
-            if !(e.done && self.s.pixel) {
+            // A pixel program's exports under one EXEC mask (the kills left,
+            // [`crate::ir::without_kill_outs`]): a lane outside it is not
+            // written, and `discard` takes it out of the program there. For an
+            // export before the last (`e.done`) that is safe only when every
+            // export of the program carries that same mask: a lane outside this
+            // one but inside a later export's (or inside an unguarded one) would
+            // lose that write, and a wrong frame must never ship for a corpus
+            // claim. The last export has nothing after it, as before.
+            // (Longroad `84f08fb`, 2026-12-03.)
+            if !self.s.pixel {
+                return Err("a conditional export");
+            }
+            let mine = self.x.st.guards[b][i];
+            if !e.done
+                && self.exports.iter().any(|(&(eb, ei), _)| {
+                    (eb, ei) != (b, i) && self.x.st.guards[eb][ei] != mine
+                })
+            {
                 return Err("a conditional export");
             }
             let t = self.s.m.bool(true);
@@ -14931,6 +15309,19 @@ impl<'a> Lower<'a> {
             } else {
                 guard
             };
+            // `LVINUX_MESH_EXACT=1`: the count the program told the host is
+            // this lane's bound too, beside the declared maximum.
+            let mesh_guard = match self.mesh_counts {
+                Some((count_v, count_p)) => {
+                    let bound = if primitive { count_p } else { count_v };
+                    let inside = self.s.m.cmp(self.cur, pred::IULT, flat, bound);
+                    Some(match mesh_guard {
+                        Some(g) => self.s.m.bin(self.cur, Bin::And, g, inside),
+                        None => inside,
+                    })
+                }
+                None => mesh_guard,
+            };
             self.begin_guarded(mesh_guard)
         } else {
             None
@@ -15035,7 +15426,7 @@ impl<'a> Lower<'a> {
         let v = e.values[0].ok_or("a primitive export without its indices")?;
         let x = self.i32_of(v)?;
         let flat = self.mesh_thread();
-        let guard = if let Some(mesh) = self.s.mesh {
+        let mut guard = if let Some(mesh) = self.s.mesh {
             let threads = self.s.threads.map(|t| t[0]).unwrap_or(u32::MAX);
             if threads > mesh.max_primitives {
                 let p = self.s.m.i32(mesh.max_primitives);
@@ -15050,6 +15441,16 @@ impl<'a> Lower<'a> {
         } else {
             guard
         };
+        // `LVINUX_MESH_EXACT=1`: the program's own primitive count is the
+        // lane's bound too.
+        let counts = self.mesh_counts;
+        if let Some((_, count_p)) = counts {
+            let in_counts = self.s.m.cmp(self.cur, pred::IULT, flat, count_p);
+            guard = Some(match guard {
+                Some(g) => self.s.m.bin(self.cur, Bin::And, g, in_counts),
+                None => in_counts,
+            });
+        }
         let at = self.begin_guarded(guard);
         let c = self.cur;
         let z = self.s.m.i32(0);
@@ -15069,6 +15470,11 @@ impl<'a> Lower<'a> {
             if let Some(n) = written {
                 let n = self.s.m.i32(n);
                 let past = self.s.m.cmp(c, pred::IUGE, i, n);
+                culled = self.s.m.bin(c, Bin::Or, culled, past);
+            }
+            // A primitive naming a vertex at or past the program's count.
+            if let Some((count_v, _)) = counts {
+                let past = self.s.m.cmp(c, pred::IUGE, i, count_v);
                 culled = self.s.m.bin(c, Bin::Or, culled, past);
             }
             *slot = i;

@@ -363,6 +363,11 @@ pub(crate) fn released(owner: usize) {
     invalidate(|ticket| ticket.owner == owner);
 }
 
+/// The title made a texture at the title address `at`: a read-back ticket
+/// of the texture that was there would tile into another texture's memory.
+/// (The texture upload state is keyed by the resource object, not by the
+/// title address, and dropped with the object: `crate::texture::forget`.
+/// Only a remap of live memory is not: [`remapped`].)
 pub(crate) fn replaced(at: usize) {
     invalidate(|ticket| ticket.at == at);
 }
@@ -370,6 +375,11 @@ pub(crate) fn replaced(at: usize) {
 pub(crate) fn remapped(at: usize, len: usize) {
     let end = at.saturating_add(len);
     invalidate(|ticket| at < ticket.end && ticket.at < end);
+    // Recorded for the upload paths, which check it before they let an
+    // upload be skipped (`crate::texture::remapped`). Not applied here:
+    // this runs under the runtime's mapping lock, and the staging table is
+    // taken by paths that read title memory.
+    crate::texture::remapped(at, len);
 }
 
 pub(crate) struct Target {
@@ -626,7 +636,14 @@ static OLD_BYTES_SAVED: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn land(back: &Back) {
     static COPIED: AtomicU64 = AtomicU64::new(0);
     static STALE: AtomicU64 = AtomicU64::new(0);
-    let _mapping = crate::watch::title_memory_reading();
+    // Only the texture's own range: with `LVINUX_RANGE_LOCK=1` the title's
+    // mapping calls elsewhere (its streaming thread's, hundreds of
+    // milliseconds a second of them) no longer hold up the thread that lands
+    // flights here (upstream `25acf1b`). What is read and written below is
+    // inside `[at, at + size)`; the range is taken before the ticket check,
+    // where the whole reader lock was taken.
+    let (at, end) = back.range();
+    let _mapping = crate::watch::title_memory_reading_of(at, end - at);
     let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
     if !back.ticket.valid.load(Ordering::Acquire) {
         let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
@@ -635,7 +652,6 @@ pub(crate) fn land(back: &Back) {
         }
         return;
     }
-    let (at, end) = back.range();
     let size = end - at;
     let data = back.buffer.data();
     let capacity = back.buffer.capacity() as usize;
@@ -804,6 +820,67 @@ mod tests {
         released(93);
         assert!(!far.valid.load(Ordering::Acquire));
         assert!(track(94, 0x2000, 0x3000).valid.load(Ordering::Acquire));
+    }
+
+    /// Serializes the tests that turn the range lock on.
+    static RANGE_LOCK_TEST: Mutex<()> = Mutex::new(());
+
+    /// Puts `LVINUX_RANGE_LOCK` back as the test found it.
+    struct RangeLockMode(bool);
+
+    impl Drop for RangeLockMode {
+        fn drop(&mut self) {
+            crate::watch::set_range_lock(self.0);
+        }
+    }
+
+    /// A landing holds its texture's range alone: a change of mapping
+    /// elsewhere (the title's streaming thread maps hundreds of
+    /// milliseconds a second of ranges that are not this texture's) does
+    /// not hold it up, while a landing on the range being changed waits
+    /// for that change (upstream `25acf1b`).
+    ///
+    /// No device and no read-back buffer: the landing stops at the ticket
+    /// check, and both locks are taken before it ([`land`]). The bounds
+    /// are inside the hold, so a landing that waits for the change
+    /// elsewhere (the whole reader lock) fails the first, and one that
+    /// waits for no change at all (no lock) fails the second.
+    #[test]
+    fn a_landing_waits_only_for_a_change_of_its_own_range() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let _serial = RANGE_LOCK_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let _mode = RangeLockMode(crate::watch::title_memory_by_range());
+        // As `a_read_by_range_waits_only_for_a_remapping_that_meets_it`
+        // does (`crates/lvinux-hle/src/modules/xmem.rs`).
+        crate::watch::set_range_lock(true);
+        const HOLD: Duration = Duration::from_millis(1200);
+        const OWN: usize = 0x10_0000;
+        const FAR: usize = 0x20_0000;
+        // A landing that stops at the ticket check: what it took before it
+        // is the watch lock this test times.
+        let stale = |at: usize| {
+            let back = Back::test_range(at, at + PAGE_BYTES);
+            back.ticket.valid.store(false, Ordering::Release);
+            back
+        };
+        let (acquired, wait) = mpsc::channel();
+        let change = std::thread::spawn(move || {
+            let _changing = crate::watch::title_memory_remapping_of(&[(FAR, PAGE_BYTES)]);
+            acquired.send(()).unwrap();
+            std::thread::sleep(HOLD);
+        });
+        wait.recv().unwrap();
+        let started = Instant::now();
+        land(&stale(OWN));
+        let apart = started.elapsed();
+        let started = Instant::now();
+        land(&stale(FAR));
+        let meeting = started.elapsed();
+        change.join().unwrap();
+        assert!(apart < HOLD / 3, "a landing waited {apart:?} for a change of mapping elsewhere");
+        assert!(meeting > HOLD / 2, "a landing did not wait for the change of its own range ({meeting:?})");
     }
 
     #[test]

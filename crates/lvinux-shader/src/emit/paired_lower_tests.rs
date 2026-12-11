@@ -223,3 +223,52 @@ fn the_paired_form_translates_alike_every_time() {
     let again = emitted(&super::lds_loop_tests::tile(true), NAMED).0.expect("paired");
     assert_eq!(first, again);
 }
+
+/// `LVINUX_KNOWN_SHADERS`'s three raster-classification compute programs of the sun's direct
+/// light (`eae3498e6553afa8`, `67353810417f6c19`, `4e9b58cc637d9272`; larp-amd `e27b679`,
+/// iceboerg00/larp-amd#177). Upstream adds a by-hash lane-pair rule for them because every
+/// other form there refuses them at 32 lanes and the dispatch is dropped every frame; this
+/// tree's form chain already lowers all three at 32 lanes (two folded, two console lanes a
+/// host lane, one wave-wide with the halves meeting on their own), so no rule is added here
+/// and this pins that they stay lowered on a 32-lane host. The containers are the title's
+/// and stay outside the tree: `LVINUX_KNOWN_SHADERS` names a local `known-shaders.bin` (the
+/// record `LVINUX_PIPELINE_BOOK=1` writes: a 37-byte header of stage, BLAKE3 and length,
+/// then the container).
+#[test]
+#[ignore = "reads a local shader cache of the title (LVINUX_KNOWN_SHADERS)"]
+fn the_three_raster_classification_programs_lower_at_32_lanes() {
+    const PROGRAMS: [&str; 3] = [
+        "eae3498e6553afa8",
+        "67353810417f6c19",
+        "4e9b58cc637d9272",
+    ];
+    let path = std::env::var_os("LVINUX_KNOWN_SHADERS")
+        .expect("LVINUX_KNOWN_SHADERS (the ignored cache test reads it)");
+    let bytes = std::fs::read(&path).expect("the shader cache");
+    let mut seen = 0;
+    let mut pos = 0;
+    while pos + 37 <= bytes.len() {
+        let hash = &bytes[pos + 1..pos + 9];
+        let len = u32::from_le_bytes(bytes[pos + 33..pos + 37].try_into().expect("4")) as usize;
+        pos += 37;
+        let Some(container) = bytes.get(pos..pos + len) else { break };
+        pos += len;
+        let short: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+        if !PROGRAMS.contains(&short.as_str()) {
+            continue;
+        }
+        seen += 1;
+        let host = lower::TEST_HOST_WAVE.replace(Some(32));
+        super::TEST_PAIRED.set(None);
+        super::TEST_WAVE_SIZE.set(None);
+        let r = lower::with_program(&short, || super::translate(container));
+        let did = super::TEST_PAIRED.take();
+        let wave = super::TEST_WAVE_SIZE.take();
+        lower::TEST_HOST_WAVE.set(host);
+        assert_eq!(did, None, "{short}: no by-hash rule, the form chain takes it");
+        let shader = r.unwrap_or_else(|e| panic!("{short}: refused at 32 lanes: {e}"));
+        assert_eq!(shader.stage, HwStage::Cs, "{short}");
+        assert_eq!(wave, Some(Some(32)), "{short}: a 32-lane translation");
+    }
+    assert_eq!(seen, 3, "all three programs in the local shader cache");
+}

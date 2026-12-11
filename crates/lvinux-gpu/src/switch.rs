@@ -22,7 +22,7 @@ pub(crate) fn on(name: &str) -> bool {
 #[macro_export]
 #[doc(hidden)]
 macro_rules! toggled {
-    ($name:literal) => {{
+    ($name:expr) => {{
         #[cfg(any(feature = "diagnostics", feature = "ab"))]
         {
             static BIT: std::sync::OnceLock<Result<bool, u32>> = std::sync::OnceLock::new();

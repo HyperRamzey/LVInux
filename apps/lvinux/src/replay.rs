@@ -1,6 +1,6 @@
 //! `lvinux replay`: a captured frame run again (docs/replay.md).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::{Args, ValueEnum};
@@ -236,6 +236,7 @@ fn pair(text: &str, by: char) -> Option<(u32, u32)> {
 
 pub(crate) fn run(r: Replay) -> Result<()> {
     if let Some(text) = &r.dump {
+        checked_dump(&play::find(&r.folder)?)?;
         for line in play::dump(&r.folder, text)? {
             println!("{line}");
         }
@@ -308,6 +309,7 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         return player.slots(list, command, &mut |line| println!("{line}"));
     }
     if let Some(folder) = &r.images {
+        checked_images(folder)?;
         let mut which = Vec::new();
         for text in &r.texture {
             let (id, sub) = text.split_once('.').unwrap_or((text, "0"));
@@ -424,8 +426,10 @@ pub(crate) fn run(r: Replay) -> Result<()> {
             return player
                 .diverge_picture(&search, commands, r.step, &mut |line| println!("{line}"));
         }
+        checked_diverge(&play::find(&r.folder)?)?;
         return player.diverge(&search, &mut |line| println!("{line}"));
     }
+    checked_pictures(options.image.as_deref(), &play::find(&r.folder)?, r.compare)?;
     let reports = play::replay(&r.folder, &options)?;
     for (what, report) in &reports {
         println!("{}", report.text(what));
@@ -436,11 +440,62 @@ pub(crate) fn run(r: Replay) -> Result<()> {
     Ok(())
 }
 
+/// Refuses an output inside a source tree before anything is made there
+/// (rule #1: every output of a replay is game-derived).
+fn refused_in_tree(what: &str, path: &Path) -> Result<()> {
+    lvinux_core::ensure_outside_repo(path).with_context(|| {
+        format!(
+            "refusing to write {what} to {}: keep it outside the LVInux source tree",
+            path.display()
+        )
+    })
+}
+
+/// The capture's shader containers, refused inside a source tree: they are
+/// collected from the title's files when `--retranslate` runs.
+fn checked_containers(capture: &Path) -> Result<PathBuf> {
+    let kept = capture.with_file_name("containers");
+    refused_in_tree("the capture's shader containers", &kept)?;
+    Ok(kept)
+}
+
+/// The `--images` folder, refused inside a source tree: every picture and
+/// `.bin` written into it is game-derived.
+fn checked_images(folder: &Path) -> Result<()> {
+    refused_in_tree("the frame's pictures", folder)
+}
+
+/// The `--dump` folder in the capture, refused inside a source tree: the
+/// DXIL and root blobs written there are the title's.
+fn checked_dump(capture: &Path) -> Result<()> {
+    refused_in_tree("the capture's shaders", &capture.join("shaders"))
+}
+
+/// The `--diverge` folder in the capture, refused inside a source tree:
+/// the compared buffers written there are the frame's own contents.
+fn checked_diverge(capture: &Path) -> Result<()> {
+    refused_in_tree("the diverge contents", &capture.join("diverge"))
+}
+
+/// The replay's pictures, refused inside a source tree: `--image`, else the
+/// default `replay.png` in the capture, and with `--compare` the unchanged
+/// picture the gpu writes beside it.
+fn checked_pictures(image: Option<&Path>, capture: &Path, compare: bool) -> Result<()> {
+    let picture = image.map_or_else(|| capture.join("replay.png"), Path::to_path_buf);
+    refused_in_tree("the replay's picture", &picture)?;
+    if compare {
+        refused_in_tree("the replay's unchanged picture", &capture.join("replay-unchanged.png"))?;
+    }
+    Ok(())
+}
+
 /// Translates the capture's shaders into `into`.
 fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32, raw_views: u32) -> Result<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
+    refused_in_tree("translated shaders", into)?;
+    let capture = play::find(folder)?;
+    let kept = checked_containers(&capture)?;
     let wanted = play::title_shaders(folder)?;
-    let kept = play::find(folder)?.with_file_name("containers");
     std::fs::create_dir_all(&kept)?;
     std::fs::create_dir_all(into)?;
     let mut missing: std::collections::HashSet<&str> = wanted
@@ -506,5 +561,137 @@ mod tests {
         assert_eq!(super::pair("12,7", ','), Some((12, 7)));
         assert_eq!(super::pair("12", ','), None);
         assert_eq!(super::range("1..x"), None);
+    }
+
+    /// Retranslated shaders are game-derived: an output folder inside the
+    /// source tree is refused before anything is made there.
+    #[test]
+    fn translated_shaders_are_refused_inside_the_repository() {
+        let inside = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("retranslated-not-made");
+        let err = super::refused_in_tree("translated shaders", &inside).unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref(),
+                Some(lvinux_core::PolicyError::InsideRepo { .. })
+            ),
+            "{err:#}"
+        );
+        assert!(!inside.exists());
+        let outside = std::env::temp_dir().join("lvinux-retranslate-outside");
+        assert!(super::refused_in_tree("translated shaders", &outside).is_ok());
+    }
+
+    /// The containers `--retranslate` collects are the title's shaders: a
+    /// capture inside the source tree refuses the folder beside it.
+    #[test]
+    fn the_captures_shader_containers_are_refused_inside_the_repository() {
+        let inside = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("capture-not-made");
+        let err = super::checked_containers(&inside).unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref(),
+                Some(lvinux_core::PolicyError::InsideRepo { .. })
+            ),
+            "{err:#}"
+        );
+        let outside = std::env::temp_dir().join("lvinux-capture-outside");
+        assert_eq!(
+            super::checked_containers(&outside).unwrap(),
+            std::env::temp_dir().join("containers")
+        );
+    }
+
+    /// The `--images` folder holds game-derived pictures and bytes: inside the
+    /// tree it is refused before anything is made there.
+    #[test]
+    fn the_frames_pictures_are_refused_inside_the_repository() {
+        let inside = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("images-not-made");
+        let err = super::checked_images(&inside).unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref(),
+                Some(lvinux_core::PolicyError::InsideRepo { .. })
+            ),
+            "{err:#}"
+        );
+        assert!(!inside.exists());
+        let outside = std::env::temp_dir().join("lvinux-images-outside");
+        assert!(super::checked_images(&outside).is_ok());
+    }
+
+    /// The replay's picture: `--image`, the default `replay.png` in a capture
+    /// inside the tree, and `--compare`'s unchanged picture all refuse.
+    #[test]
+    fn the_replays_picture_is_refused_inside_the_repository() {
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let inside_png = repo.join("replay-not-made.png");
+        let inside_capture = repo.join("capture-not-made");
+        let outside_capture = std::env::temp_dir().join("lvinux-capture-outside");
+        let outside_png = std::env::temp_dir().join("lvinux-replay-outside.png");
+        let err =
+            super::checked_pictures(Some(inside_png.as_path()), &outside_capture, false).unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref(),
+                Some(lvinux_core::PolicyError::InsideRepo { .. })
+            ),
+            "{err:#}"
+        );
+        assert!(!inside_png.exists());
+        let err = super::checked_pictures(None, &inside_capture, false).unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref(),
+                Some(lvinux_core::PolicyError::InsideRepo { .. })
+            ),
+            "the default replay.png in a capture inside the tree: {err:#}"
+        );
+        let err =
+            super::checked_pictures(Some(outside_png.as_path()), &inside_capture, true).unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref(),
+                Some(lvinux_core::PolicyError::InsideRepo { .. })
+            ),
+            "the unchanged picture of --compare: {err:#}"
+        );
+        assert!(super::checked_pictures(None, &outside_capture, false).is_ok());
+        assert!(
+            super::checked_pictures(Some(outside_png.as_path()), &outside_capture, true).is_ok()
+        );
+    }
+
+    /// `--diverge` writes the frame's compared buffers into `diverge` in the
+    /// capture: inside the tree the folder is refused.
+    #[test]
+    fn the_diverge_contents_are_refused_inside_the_repository() {
+        let inside = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("capture-not-made");
+        let err = super::checked_diverge(&inside).unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref(),
+                Some(lvinux_core::PolicyError::InsideRepo { .. })
+            ),
+            "{err:#}"
+        );
+        let outside = std::env::temp_dir().join("lvinux-capture-outside");
+        assert!(super::checked_diverge(&outside).is_ok());
+    }
+
+    /// `--dump` writes the title's DXIL and root blobs into `shaders` in the
+    /// capture: inside the tree the folder is refused.
+    #[test]
+    fn the_captures_shaders_are_refused_inside_the_repository() {
+        let inside = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("capture-not-made");
+        let err = super::checked_dump(&inside).unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref(),
+                Some(lvinux_core::PolicyError::InsideRepo { .. })
+            ),
+            "{err:#}"
+        );
+        let outside = std::env::temp_dir().join("lvinux-capture-outside");
+        assert!(super::checked_dump(&outside).is_ok());
     }
 }

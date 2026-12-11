@@ -12,8 +12,13 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 
 #[cfg(windows)]
 pub(crate) mod host;
+#[cfg(windows)]
+mod released;
 #[cfg(any(windows, test))]
 mod slots;
+
+#[cfg(windows)]
+pub(crate) use released::{let_go_released, released, slot_null_line};
 
 thread_local! {
     /// Set while this thread runs the pass over textures picked by index

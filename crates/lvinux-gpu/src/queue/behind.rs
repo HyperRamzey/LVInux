@@ -622,7 +622,9 @@ impl Work for Job {
 
     fn met(ask: &Ask) -> bool {
         match ask {
-            Ask::Wait(fence, value) => crate::fence::completed(fence.as_this()) >= *value,
+            Ask::Wait(fence, value) => {
+                crate::fence::completed(fence.as_this()) >= *value || crate::host::late_fence_met(fence, *value)
+            }
             Ask::Value(wait) => super::value_met(wait),
             Ask::Lists(recordings) => recordings.iter().all(|r| r.done()),
         }
@@ -665,6 +667,7 @@ impl Work for Job {
                 let value = *value;
                 if crate::fence::completed(fence.as_this()) < value
                     && !signals.iter().any(|(f, v)| f.as_this() == fence.as_this() && *v >= value)
+                    && !crate::host::late_fence_met(fence, value)
                 {
                     return Err(next);
                 }
@@ -1354,6 +1357,76 @@ mod tests {
         let state = lane.lock();
         assert_eq!((state.presents, state.runs, state.items.len(), state.stuck), (0, 0, 0, None));
     }
+
+    /// A wait job is met by a signal of that value already in the line, with
+    /// the switch asked for, and not by the fence alone (`LVINUX_LATE_FENCE`;
+    /// ported from Darner PR #93). The signal is queued, not completed: the
+    /// wait is met without a sleep and without the fence being reached. The
+    /// answer comes back through a channel with a deadline, so an
+    /// implementation that waited on the card instead of scanning the line
+    /// fails the test rather than hanging it.
+    #[test]
+    fn a_wait_job_is_met_by_a_signal_already_in_the_line() {
+        let f = fence() as crate::object::This;
+        let other = fence() as crate::object::This;
+        crate::host::queue_signal_in_test(other, 5);
+        crate::host::late_fence_in_test(Some(true));
+        assert!(
+            !Job::met(&Ask::Wait(crate::fence::FenceRef::retain(f), 5)),
+            "a signal of another fence does not meet it"
+        );
+        crate::host::unqueue_signals_in_test(other);
+        crate::host::queue_signal_in_test(f, 5);
+        assert!(
+            crate::fence::completed(f) < 5,
+            "the value is queued as a signal, not completed: only the scan can meet the wait"
+        );
+        crate::host::late_fence_in_test(Some(false));
+        assert!(
+            !Job::met(&Ask::Wait(crate::fence::FenceRef::retain(f), 5)),
+            "off: only the fence meets it"
+        );
+        crate::host::late_fence_in_test(Some(true));
+        let (send, recv) = std::sync::mpsc::channel();
+        // A raw object pointer is not `Send`; the object itself outlives the
+        // probe, which retains it.
+        let probe = f as usize;
+        std::thread::spawn(move || {
+            // The switch is thread-local, as the environment is per test.
+            crate::host::late_fence_in_test(Some(true));
+            let fence = probe as crate::object::This;
+            let met = Job::met(&Ask::Wait(crate::fence::FenceRef::retain(fence), 5));
+            let _ = send.send(met);
+        });
+        assert_eq!(
+            recv.recv_timeout(Duration::from_secs(5)),
+            Ok(true),
+            "the queued signal meets the wait: no sleep and no wait for the fence"
+        );
+        assert!(
+            !Job::met(&Ask::Wait(crate::fence::FenceRef::retain(f), 6)),
+            "a value above it is not met"
+        );
+        crate::host::late_fence_in_test(None);
+        crate::host::unqueue_signals_in_test(f);
+    }
+
+    /// The three cases a wait met by a signal already in the line rests on,
+    /// as compile-time reds: each names its comparison and fails the build
+    /// with E0080 if that comparison is changed, so the invariant does not
+    /// depend on running a Windows test binary.
+    const _: () = assert!(
+        crate::queue::reaches(7, 5, 7, 5),
+        "a queued signal of the value meets the wait"
+    );
+    const _: () = assert!(
+        !crate::queue::reaches(8, 5, 7, 5),
+        "a signal of another fence does not meet it"
+    );
+    const _: () = assert!(
+        !crate::queue::reaches(7, 5, 7, 6),
+        "a signal below the value waited for does not meet it"
+    );
 
     /// With the thread: a fence behind a submission is not reached before the
     /// submission has been done, presents hold the title back a frame later,

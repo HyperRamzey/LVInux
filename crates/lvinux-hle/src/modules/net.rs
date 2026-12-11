@@ -45,6 +45,10 @@ const SIO_GET_EXTENSION_FUNCTION_POINTER: u32 = 0xC800_0006;
 const SIO_GET_MULTIPLE_EXTENSION_FUNCTION_POINTER: u32 = 0xC800_0024;
 const WINHTTP_ACCESS_TYPE_NO_PROXY: u32 = 1;
 const WINHTTP_OPTION_PROXY: u32 = 38;
+const WINHTTP_OPTION_DISABLE_FEATURE: u32 = 63;
+const WINHTTP_DISABLE_REDIRECTS: u32 = 0x2;
+const WINHTTP_OPTION_REDIRECT_POLICY: u32 = 88;
+const WINHTTP_OPTION_REDIRECT_POLICY_NEVER: u32 = 0;
 
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -794,13 +798,52 @@ pub extern "system" fn WinHttpOpen(
     if access != WINHTTP_ACCESS_TYPE_NO_PROXY {
         once("HTTP proxy ignored", format!("access type {access}"));
     }
-    host!("winhttp.dll", "WinHttpOpen": extern "system" fn(*const u16, u32, *const u16, *const u16, u32) -> Handle)(
+    let session = host!("winhttp.dll", "WinHttpOpen": extern "system" fn(*const u16, u32, *const u16, *const u16, u32) -> Handle)(
         agent,
         WINHTTP_ACCESS_TYPE_NO_PROXY,
         std::ptr::null(),
         std::ptr::null(),
         flags,
-    )
+    );
+    pin_redirects(session);
+    session
+}
+
+/// A session follows no redirect. `WinHttpConnect` refuses a server that is
+/// not this machine, but the host would follow a `Location:` to one the
+/// guard never saw (the default is ten automatic redirects), so every
+/// session is pinned to [`WINHTTP_OPTION_REDIRECT_POLICY_NEVER`] here, and
+/// [`WinHttpSetOption`] keeps a later request from changing it.
+fn pin_redirects(session: Handle) {
+    if session.is_null() {
+        return;
+    }
+    let set = host!("winhttp.dll", "WinHttpSetOption": extern "system" fn(Handle, u32, *const c_void, u32) -> i32);
+    let never = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    // Both options take a pointer to a `u32` this long; the locals outlive
+    // the calls.
+    let policy = set(session, WINHTTP_OPTION_REDIRECT_POLICY, (&raw const never).cast(), 4);
+    let disabled = WINHTTP_DISABLE_REDIRECTS;
+    let feature = set(session, WINHTTP_OPTION_DISABLE_FEATURE, (&raw const disabled).cast(), 4);
+    if policy == 0 && feature == 0 {
+        tracing::warn!(
+            error = %std::io::Error::last_os_error(),
+            "WinHTTP: the session would take neither redirect setting"
+        );
+    }
+}
+
+/// The policy a session is given, whatever the title asks for.
+fn redirect_policy(requested: u32) -> u32 {
+    if requested != WINHTTP_OPTION_REDIRECT_POLICY_NEVER {
+        once("HTTP redirects restricted", format!("redirect policy {requested}"));
+    }
+    WINHTTP_OPTION_REDIRECT_POLICY_NEVER
+}
+
+/// The feature mask a session is given: the title's flags, plus redirects.
+fn disabled_features(requested: u32) -> u32 {
+    requested | WINHTTP_DISABLE_REDIRECTS
 }
 
 /// See [`WinHttpOpen`]: a proxy set later is accepted and not used.
@@ -814,9 +857,30 @@ pub extern "system" fn WinHttpSetOption(
         once("HTTP proxy ignored", "WINHTTP_OPTION_PROXY".into());
         return 1;
     }
-    host!("winhttp.dll", "WinHttpSetOption": extern "system" fn(Handle, u32, *const c_void, u32) -> i32)(
-        handle, option, buffer, len,
-    )
+    let set = host!("winhttp.dll", "WinHttpSetOption": extern "system" fn(Handle, u32, *const c_void, u32) -> i32);
+    if option == WINHTTP_OPTION_REDIRECT_POLICY {
+        // SAFETY: the title passes a `u32` for this option, or nothing.
+        let requested = if buffer.is_null() || len < 4 {
+            WINHTTP_OPTION_REDIRECT_POLICY_NEVER
+        } else {
+            unsafe { buffer.cast::<u32>().read() }
+        };
+        let policy = redirect_policy(requested);
+        // `policy` is a `u32` that outlives the call.
+        return set(handle, option, (&raw const policy).cast(), 4);
+    }
+    if option == WINHTTP_OPTION_DISABLE_FEATURE {
+        // SAFETY: the title passes a `u32` feature mask for this option.
+        let requested = if buffer.is_null() || len < 4 {
+            0
+        } else {
+            unsafe { buffer.cast::<u32>().read() }
+        };
+        let disabled = disabled_features(requested);
+        // `disabled` is a `u32` that outlives the call.
+        return set(handle, option, (&raw const disabled).cast(), 4);
+    }
+    set(handle, option, buffer, len)
 }
 
 /// Proxy auto-detection asks the network (DHCP, DNS, a PAC download).
@@ -939,6 +1003,32 @@ mod tests {
     // TEST-NET-1 (192.0.2.0/24): never routed, and never tried here.
     const AWAY: [u8; 4] = [192, 0, 2, 1];
     const HOME: [u8; 4] = [127, 0, 0, 1];
+
+    /// `WinHttpConnect` guards the server the title names; a redirect names
+    /// another one after that call, so the session is pinned to no redirects
+    /// whatever the title asks for, and the feature flag says the same.
+    #[test]
+    fn a_session_never_follows_a_redirect() {
+        for asked in [
+            WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
+            1, // WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP
+            2, // WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS
+            3, // the default, ten redirects
+        ] {
+            assert_eq!(
+                redirect_policy(asked),
+                WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
+                "policy {asked}"
+            );
+        }
+        for asked in [0, 0x4, 0x100] {
+            assert_eq!(
+                disabled_features(asked),
+                asked | WINHTTP_DISABLE_REDIRECTS,
+                "features {asked:#x}"
+            );
+        }
+    }
 
     #[test]
     fn blocked_name_lookups_clear_the_result() {

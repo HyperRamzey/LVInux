@@ -27,6 +27,8 @@ mod mirror;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(windows)]
+mod card_guard;
+#[cfg(windows)]
 mod card_time;
 /// The player's texture detail (`LVINUX_TEXTURE_DETAIL`): host copies of
 /// textures the title fills begin one or two levels below its own choice.
@@ -60,6 +62,11 @@ pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
 mod draw;
+/// Trims the driver's shader-cache views out of the working set
+/// (`LVINUX_DRIVER_CACHE_TRIM=1`; off by default). Built in tests on any
+/// host for its path match, its pieces and its look budget.
+#[cfg(any(windows, test))]
+pub mod drivercache;
 #[cfg(windows)]
 pub mod dxr;
 pub mod dxgi;
@@ -358,7 +365,7 @@ pub use watch::{
 };
 
 #[doc(hidden)]
-pub use watch::set_range_lock;
+pub use watch::{gathered_batches, set_freed_gathered_forced, set_range_lock};
 
 #[cfg(test)]
 mod world_tests {

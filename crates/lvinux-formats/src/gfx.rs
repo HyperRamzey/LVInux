@@ -324,12 +324,15 @@ impl<'a> Movie<'a> {
     }
 
     /// The movie's sprites: an id, a frame count, then tags of their own.
-    /// `None` when a sprite's tags run past its body or a placement is too
-    /// short.
+    /// `None` when a sprite's body is shorter than its id and frame count,
+    /// its tags run past it, or a placement is too short.
     #[must_use]
     pub fn sprites(&self) -> Option<Vec<Sprite>> {
         self.bodies(DEFINE_SPRITE)
             .map(|body| {
+                if body.len() < 4 {
+                    return None;
+                }
                 let own = tags(body, 4..body.len())?;
                 Some(Sprite {
                     id: u16_at(body, 0)?,
@@ -358,9 +361,10 @@ impl<'a> Movie<'a> {
         Some(found)
     }
 
-    /// A copy of the movie in which each body replaces the shape it names,
-    /// and every other tag is as it was. `None` when two bodies name one
-    /// shape, or a body names no `DefineShape3` or more than one.
+    /// A copy of the movie in which each body replaces the shape it names.
+    /// Every other tag, and any bytes after the last one, is kept as it was.
+    /// `None` when two bodies name one shape, or a body names no
+    /// `DefineShape3` or more than one.
     #[must_use]
     pub fn replace_shapes(&self, bodies: &[ShapeBody]) -> Option<Vec<u8>> {
         let counts = &self.shape_counts;
@@ -385,6 +389,9 @@ impl<'a> Movie<'a> {
                 None => out.extend(self.bytes.get(tag.start..tag.body.end)?),
             }
         }
+        // `tags` ends at the first END tag; keep whatever follows it.
+        let end = self.tags.last().map_or(self.first, |tag| tag.body.end);
+        out.extend(self.bytes.get(end..)?);
         let len = u32::try_from(out.len()).ok()?.to_le_bytes();
         out.get_mut(4..8)?.copy_from_slice(&len);
         Some(out)
@@ -718,6 +725,27 @@ mod tests {
     }
 
     #[test]
+    fn replacing_a_shape_keeps_the_bytes_after_the_end_tag() {
+        // The length field covers the whole movie, so bytes after END are
+        // part of it and must survive the rebuild.
+        let mut original = movie(&[tag(DEFINE_SHAPE_3, &[7, 0, 0xAA]), tag(END, &[])]);
+        original.extend([0xEE; 4]);
+        let len = u32::try_from(original.len()).unwrap().to_le_bytes();
+        original[4..8].copy_from_slice(&len);
+
+        let replaced = Movie::parse(&original)
+            .unwrap()
+            .replace_shapes(&[body(7, &[7, 0, 1, 2])])
+            .unwrap();
+
+        let mut expected = movie(&[long_tag(DEFINE_SHAPE_3, &[7, 0, 1, 2]), tag(END, &[])]);
+        expected.extend([0xEE; 4]);
+        let len = u32::try_from(expected.len()).unwrap().to_le_bytes();
+        expected[4..8].copy_from_slice(&len);
+        assert_eq!(replaced, expected);
+    }
+
+    #[test]
     fn a_body_that_names_no_shape_once_is_refused() {
         let twice = movie(&[
             tag(DEFINE_SHAPE_3, &[7, 0]),
@@ -789,6 +817,26 @@ mod tests {
                     at(1, 1, Change::Remove),
                     at(1, 4, Change::Unread),
                 ],
+            }])
+        );
+    }
+
+    #[test]
+    fn a_sprite_body_shorter_than_its_id_and_frame_count_is_refused() {
+        // The body starts with the id and the frame count, 4 bytes; a body
+        // of 2 or 3 must not become a sprite with no tags.
+        for len in [2, 3] {
+            let movie = movie(&[tag(DEFINE_SPRITE, &vec![0; len]), tag(END, &[])]);
+            assert_eq!(Movie::parse(&movie).unwrap().sprites(), None, "{len} bytes");
+        }
+
+        // Those 4 bytes with no tags of their own do name a sprite.
+        let movie = movie(&[tag(DEFINE_SPRITE, &[5, 0, 1, 0]), tag(END, &[])]);
+        assert_eq!(
+            Movie::parse(&movie).unwrap().sprites(),
+            Some(vec![Sprite {
+                id: 5,
+                placements: Vec::new(),
             }])
         );
     }

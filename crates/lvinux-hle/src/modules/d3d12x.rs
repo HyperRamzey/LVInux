@@ -14,11 +14,15 @@ use crate::{HleExport, HleModule};
 /// Hands the device the title's general allocator (`XMemAlloc`, which
 /// honours the title's hooks) for resource memory, before it is made.
 fn prepare_device() {
-    lvinux_gpu::resource::use_allocator(super::xmem::XMemAlloc, super::xmem::XMemFree);
-    lvinux_gpu::resource::use_page_mapper(super::xmem::map_alias);
-    lvinux_gpu::resource::use_many_page_mapper(super::xmem::map_aliases);
+    // `xmem` is the host's `XMemAlloc` shim and exists only on Windows; the
+    // device's default allocator is what a host build gets.
     #[cfg(windows)]
-    lvinux_gpu::on_failure(host_gpu_failed);
+    {
+        lvinux_gpu::resource::use_allocator(super::xmem::XMemAlloc, super::xmem::XMemFree);
+        lvinux_gpu::resource::use_page_mapper(super::xmem::map_alias);
+        lvinux_gpu::resource::use_many_page_mapper(super::xmem::map_aliases);
+        lvinux_gpu::on_failure(host_gpu_failed);
+    }
 }
 
 /// `D3D12XboxCreateDevice(adapter, parameters, iid, out)`.

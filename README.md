@@ -18,6 +18,15 @@
 > Many errors already have an answer in
 > [docs/troubleshooting.md](docs/troubleshooting.md): look there first.
 
+> **Status of this working tree (2026-12-11): not tested.** Everything described
+> below is implemented statically; this tree has not been run — no game session,
+> no benchmark, no GPU measurement. The last measured numbers in this README come
+> from earlier builds on a different setup. This fork is tuned for **Linux + an
+> RTX 50-series card** running the title through Wine/Proton (vkd3d-proton,
+> Streamline, NVIDIA's driver), and **no actual tuning has been done yet** — the
+> full tuning surface is recorded in
+> [docs/env-options.md](docs/env-options.md).
+
 ## Frame generation: what your card supports
 
 | Your card | Frame generation | Limits |
@@ -482,6 +491,158 @@ already in the tree:
 The comparison and the measurement behind each are in
 [docs/optimizations.md](docs/optimizations.md); the run matrix is its section 10.
 
+### The 2026-12-08 – 2026-12-10 static wave — implemented, not tested
+
+This tree adds one more static wave on top of the two above:
+
+- **Ray tracing, four more levers (three off by default).** Enhanced barriers are
+  used only where the device reports support and are on unless
+  `LVINUX_HW_RT_ENHANCED_BARRIERS=0`; a full-content rehydrate cache
+  serves an identical BVH rebuild from byte-verified stored materials instead of
+  rebuilding it (`LVINUX_HW_RT_REHYDRATE_FULL`); modules containing a lifted
+  `RayQuery` can be stamped SM 6.9 / DXIL 1.9 and allocated with
+  `dx.op.allocateRayQuery2(constRayFlags, ALLOW_OPACITY_MICROMAPS)` on a DXR 1.2
+  host whose loaded `dxil.dll` validator accepts DXIL 1.9 (`LVINUX_HW_RT_OMM_SM69`;
+  Wine skips the validator probe; the route only - the per-triangle opacity data
+  does not exist in the title's build path); and a report-only denoise census
+  names the title's compute/denoiser pipelines, their dimensions and roots
+  (`LVINUX_DENOISE_CENSUS`).
+- **HDR told the truth.** The display query answers HDR only when the layer has
+  actually applied an HDR10 space, and the chain's own outcome overrides the
+  display prediction once the first HDR10 present has happened; a refused apply
+  is no longer remembered as success; and a composer failure no longer drops a
+  PQ present to SDR - the base plane's colour-space word is carried through
+  every fallback. A zero-plane present can no longer show the previous scene as
+  a ghost frame.
+- **Shader translator.** A guarded non-last pixel export now discards behind its
+  guard instead of letting one lane kill its neighbours (mixed-quad fixture); the
+  call-index check is bounds-checked; the operandless-VOP and shl-add paths keep
+  their pinned behaviour.
+- **Host.** Meter state moved into `host/meter.rs` (a pure move, verified by
+  reconstruction); empty-list submits are skipped with their accounting when
+  `LVINUX_EMPTY_SUBMIT=1` (off by default); the host/present queue nits from the
+  review wave are closed.
+- **Card guard, phase 1** (ported from Darner D1 — `tyr0nsur/Darner`,
+  GPL-3.0-or-later, `crates/darner-gpu/src/pool.rs` and `resource/park.rs`,
+  fetched 2026-12-10). `room` weighs DXGI's figure against the line once a
+  pass, but a pass may upload hundreds of megabytes while the figure lags it;
+  the guard keeps the card's use at or under a target a margin below the
+  budget. `LVINUX_CARD_GUARD=1` (off by default) lowers the room line to the
+  target and admits the card copies against it; the arithmetic is unit-tested
+  (20 tests), and the park moves that give it full effect are phase 2.
+- **Already committed in this branch's recent waves:** the AS pool, lease trim,
+  heap feed, mapping burst and switch audit; map-run batching and Reflex sleep
+  (`LVINUX_MAP_RUNS`, `LVINUX_REFLEX_SLEEP`); fresh descriptor slots
+  (`LVINUX_FRESH_SLOTS`); skip-unchanged-BLAS (`LVINUX_SKIP_UNCHANGED_BLAS`,
+  off); the hardware-RT artefact wave
+  (late-read, drain, fresh BLAS, EDGE counters, heap mailbox, tripwire); the
+  driver crash on close; VRAM headroom; the CNF-Larp constant-table clamp; the
+  texture-detail drop; and per-program card time.
+- **The remaining Dec 9-10 lanes, named here.** A released texture's slots are
+  nulled two seconds after release, so a stale read cannot sample it
+  (`LVINUX_SLOT_NULL_RELEASED`, on unless `0`; `descriptor/released.rs:31`).
+  Each copy's index-heap span is kept current as slots change instead of
+  re-joining every pass (`LVINUX_INDEX_HEAP_SPANS=1`, off; `draw.rs:1151`).
+  Fixed-function state calls that repeat in the same list epoch are skipped -
+  21.8% of the calls in the source capture (`LVINUX_FF_DEDUPE`, on;
+  `draw.rs:766-772`). BCPack's interior-payload rounds run fused on AVX2,
+  byte-identical to the scalar authority (`LVINUX_BCPACK_SCALAR=1` turns AVX2
+  off; on where AVX2). The display calibration is written as HDR10 metadata
+  with the colour space on a present (`LVINUX_HDR_METADATA`, on unless `0`;
+  `host/hdr.rs:940-984`). The title's LOD distance can be scaled, small
+  geometry culled earlier and vehicles given a LOD bias (`LVINUX_LOD_SCALE`,
+  `LVINUX_SMALL_CULL`, `LVINUX_VEHICLE_LOD_BIAS`, all off; `loader/detail.rs`).
+  The XMA decoder state survives a save-over (`hle/modules/audio.rs:457`),
+  proceeding ray queries are capped at 512 (`rayquery.rs:7771`), and a
+  shader-visible table is committed only after its guard passes (SRT,
+  `rayquery.rs`).
+- **The tuning record.** [docs/env-options.md](docs/env-options.md) lists every
+  `LVINUX_*` name in the tree, with its default where the source settles one,
+  exact value semantics,
+  read-once/liveness behaviour and reading site. The F1 menu exposes the curated
+  subset.
+
+### The 2026-12-10 – 2026-12-11 review-and-fix wave — implemented, not tested
+
+A lane-by-lane review of the wave above: each finding was closed only after its
+test was shown red under a deliberate perturbation and green after. Nothing in
+this subsection has been run against the title either.
+
+- **Eight ports, each behind a switch; seven off by default.** Mesh shaders tell the host their own
+  vertex and primitive counts instead of the declared maxima, where the
+  translator proves the shape from the IR, and an unproven shape keeps the
+  maxima (`LVINUX_MESH_EXACT`, `meshexact.rs:1-43`, the LARP fork's
+  `LARP_MESH_EXACT`). The culling chain can never be dropped by
+  `LVINUX_SKIP_PIPELINES` and is waited for outside the frame's budget
+  (`LVINUX_CULL_FIRST`, `pipeline.rs:788-800`; off because the markers are
+  substrings of program names read from container bytes). A heavy submission is
+  cut only at dependency-closed boundaries into two or three parts, each
+  prepared and sent before the next is built (`LVINUX_SEND_PREPARED`,
+  `queue.rs:176-211`; skuza-oss/vodka's `sendprep.rs` measures up to 1.29 ms a
+  frame of CPU/GPU overlap and +4-7 FPS on the 1% low there). A title buffer
+  that fell back to system memory may be given a device-local side under the
+  same budget that refused it, at most 64 MiB a frame (`LVINUX_PLACE_MOVE`,
+  `shadow/place_move.rs:74-81`). Title threads get the console's float mode —
+  denormal results flushed, denormal inputs read as zero — unless
+  `LVINUX_DENORMALS=keep` (`threads.rs:252-287`: a Windows thread starts with
+  both bits off, and in the source reverb tails and fading voices then run 10
+  to 100 times slower and crackle). The XMA decoder thread can take
+  time-critical and Pro Audio MMCSS (`LVINUX_AUDIO_MMCSS`,
+  `audio.rs:1092-1105`). The settings detour can floor shadow-soft-shadow and
+  BVH quality at Low — a fidelity trade, kept opt-in (`LVINUX_RT_LOW_FLOORS`,
+  `taa_bypass.rs:58-71,293-297`). And the driver's mapped shader-cache views
+  can be trimmed out of the working set on an idle thread, five looks a minute
+  apart, `\nvidia\dxcache\` by default (`LVINUX_DRIVER_CACHE_TRIM`,
+  `drivercache.rs:1-11,135-163`).
+- **Ray tracing.** A lifted `RayQuery`'s negative tmin is clamped to zero
+  before the intrinsic (`rayquery.rs:67,7904-7923`; DXR defines a negative
+  tmin as undefined). The full-content rehydrate path re-points its TLAS views
+  at the serving buffer; a reuse key is installed at submission under an `Arc`
+  identity check and only on its own buffer; a top-level BLAS left in place
+  keeps naming its blases; and a failed plane upload returns its leased
+  readback buffer to the pool instead of leaking it (`hwrt.rs`).
+- **Memory and heaps.** A page mapped after a packed structure landed is
+  adopted by it, an abandoned claim gives its pages back, and a copy the
+  transport refuses gives its room bytes back (`memory.rs`
+  `a_page_mapped_after_a_structure_landed_is_adopted_by_it`,
+  `a_claim_given_up_gives_its_pages_back`; `heapfeed.rs`
+  `a_refused_copy_gives_its_room_bytes_back`).
+- **HDR and the picture (fidelity).** Paper white is now KWin's
+  `sdrBrightness` for the output (`LVINUX_HDR_PAPER_WHITE`, 80 to 500, overrides
+  it), else BT.2408's 203 nits, and the composer's scRGB mode-3 constant
+  carries it instead of a fixed 203 on every display (`hdr.rs:231-235`,
+  `compose.rs:685-689`). The F1 interface on a PQ present draws white at
+  PQ(paper) rather than code 1023 (10,000 nits), and on an scRGB present at the
+  paper white in 80-nit units rather than 1.0, which is only 80 nits
+  (`font.rs:67-88`, `LVINUX_COMPOSE_SCRGB` on unless `0`); its glyphs decode
+  with the composer's gamma 2.2 (`LVINUX_GLYPH_GAMMA22`). An unset root view
+  always binds the null view — inside the bounded table path and outside it —
+  never a previous recording's address (`draw.rs:3833-3852`); the menu hands
+  old buffers to its fence-delayed release instead of leaking them
+  (`host/menu.rs:969-977`); and a capture asked for one frame ahead is saved
+  after its flight has finished, not at request time
+  (`host.rs:18352-18639`, `capture.rs`).
+- **Cache, formats and tooling.** The static-sampler list is published under a
+  lock and renamed into place, so a reader sees the last complete list and a
+  crash leaves it intact (`pipeline/samplers.rs:51-57,309-321`). BCPack gains
+  SDK-free synthetic goldens for BC1 to BC7 (`bcpack_goldens/`, provenance in
+  `docs/bcpack.md`). Offline `translate` runs the same `pixel_form` step as the
+  runtime translator (`translate.rs:876-881`). The asset-policy dump detector
+  was rebuilt across two fresh-eyes review rounds (bare and quoted sub-32-byte
+  runs, label and prefix rules, adjusted maxima). And `docs/env-options.md` was
+  re-anchored: every `LVINUX_*` name in the tree — its default where the source
+  settles one — value semantics, liveness and reading site, checker-green.
+- **Loader and play.** The loader sends a DLL's TLS callbacks before its
+  `DllMain` on every process notice, as Wine does (`load_probe.rs:322-361`);
+  the denormal mode is set where each title thread starts
+  (`title_threads_flush_denormals_where_they_start`); `play` carries the
+  switches it starts the title with through its environment sweep
+  (`play.rs` `carried_switches`); and the loader's boundary test (a title
+  address past the image) is in `load_probe.rs`.
+
+The tuning record for every name above, with exact values, is
+[docs/env-options.md](docs/env-options.md).
+
 ### The base since 2026-11-26: foxhound
 
 On 2026-11-26 this fork moved onto
@@ -505,6 +666,11 @@ What this fork has on top of it is under
 [What this fork brings](#what-this-fork-brings) above.
 
 ## Where it stands
+
+The numbers below are from earlier builds of this fork on a Windows 11 PC. The
+current working tree (2026-12-11) targets Linux + an RTX 50-series card and is
+not tested — it is tuned without actual tuning done; do not read the table as a
+description of this tree.
 
 Tested on one PC: Windows 11, Ryzen 7 9800X3D, 64 GB RAM, **GeForce RTX 5070
 12 GB**; the title's Xbox Series build v1.0.2.1, Series X profile, 2560x1440
@@ -612,6 +778,29 @@ See [docs/rig-launcher.md](docs/rig-launcher.md).
 If the menu works but loading a scene closes the game, see the
 [Windows memory troubleshooting guide](docs/windows-memory.md). It shows how
 to check memory on systems with 32 GB of RAM or GPUs with 8 GB of VRAM.
+
+## Tuning: every option in one place
+
+The complete record is [docs/env-options.md](docs/env-options.md): every
+`LVINUX_*` name in the tree, its default where the source settles one, the exact strings it accepts, whether
+it is read once or can change mid-run, and the file:line that reads it.
+
+- Most switches are read once per run into a `OnceLock`; in a diagnostics build
+  `LVINUX_AB` can flip them between phases. `toggled!` names are on unless the
+  value is exactly `0`; `asked_for!` names are on only when it is exactly `1`.
+- The F1 menu writes the curated subset to `lvinux-settings.txt`; every other
+  switch is for A/B runs, the launcher's `-More`, or the environment.
+- Where to start: ray tracing `LVINUX_HW_RT`, `LVINUX_BVH_*`,
+  `LVINUX_HW_RT_*`; frame generation `LVINUX_FRAMEGEN_X`,
+  `LVINUX_DLSS_PRESET`, `LVINUX_DLSS_DYNAMIC_MFG(_RATE)`; HDR `LVINUX_HDR`;
+  memory `LVINUX_AS_POOL`, `LVINUX_HEAP_FEED`, `LVINUX_TEXTURE_DETAIL`,
+  `LVINUX_LARGE_TEXTURE_FIRST`; translation `LVINUX_TRANSLATOR`,
+  `LVINUX_DXIL`, `LVINUX_TRANSLATE_JOBS`; diagnostics `LVINUX_CARD_TIME`,
+  `LVINUX_DENOISE_CENSUS`, `LVINUX_FRAME_SAMPLES`, `LVINUX_MEMORY_TRACE`;
+  presentation `LVINUX_PRESENT_*`, `LVINUX_TEARING`, `LVINUX_PRESENT_PACE`.
+- A switch that changes emitted shaders or shader-cache contents must join the
+  cache key; the catalog's "Shader-cache key coverage" section lists the audited
+  ones.
 
 ## How it works, and the findings
 
@@ -756,6 +945,7 @@ post-processing.
 | `LVINUX_BVH_NO_HIT` | **fidelity.** With the builder off, every node test answers no hit, so rays leave without walking unrehydrated memory (they count as unshadowed) | fxceless/victory-fork, `emit/intersect.rs:106` | off; `=1`, never with `LVINUX_BVH_BUILDER=1` | HEAD |
 | Native 1440p frontend viewport | **fidelity.** Draws the frontend's last triangle with the 3840x2160 canvas viewport on a 2560x1440 target, so its projection lands at 1440p | DexNom's fork (`State::native_frontend_viewport`), `draw.rs:6682` | on with `LVINUX_NATIVE_1440P=1`, which the runner sets for the 1440p profile | HEAD |
 | `LVINUX_HDR_CLAMP` | **fidelity.** Holds a pixel's float colour output to the console's HDR range, -65024 to 65024 | aki-gta6/aki-runtime `01f6f31` via ProjectLeonida/mandy `1411b6c`, `emit/lower.rs:306` | on; `=0` off | HEAD |
+| `LVINUX_HDR` | **fidelity.** HDR10 presentation (PQ / BT.2020) when the output is in HDR: the title's HDR query answers the display's luminance, the HDR10 plane pairs with the swap chain's colour space, and the SDR interface is composed at the display's paper white. On Wayland the display's calibration is read from KWin's `kwinoutputconfig.json` (`sdrBrightness`, `maxPeakBrightnessOverride`), because upstream Wine reports SDR to Win32 there; DXGI fills what KDE does not name | Darner's `host/hdr.rs`; the KDE/Wayland merge this fork's; `host/hdr.rs`, `compose.rs`, `queue.rs` | off; `=1`; nits overrides `LVINUX_HDR_{MIN,MAX,FULL}_NITS`, `LVINUX_HDR_PAPER_WHITE`, output/file `LVINUX_HDR_OUTPUT`, `LVINUX_HDR_KDE_CONFIG` | wave tree |
 | NaN/Inf-safe saturate | **fidelity.** A bit-level saturate that gives 1.0 for NaN or infinity instead of black, in the composer (black specks, black sun) | aki-gta6/aki-runtime `33c21b9` via ProjectLeonida/mandy `a8d2f48`, `compose.rs:90` | on; `LVINUX_COMPOSE_NAN=0` off | HEAD |
 | Water height and flow maps | **fidelity.** Copies the ocean's two 256x256 maps and the 64x64 inland flow map back to title memory for the CPU, so boats float and steer | Darner `texback.rs` and ReVictory-RDNA3 `texback.rs:37`, `texback.rs` | on; `LVINUX_TEXTURE_BACK=0` none | HEAD |
 
@@ -806,9 +996,12 @@ Read and measured in another fork, left out here, with the reason:
 - **`NONCOHERENT_NO_BACK`** (ReVictory-RDNA3): the A/B under hardware RT has
   not been run. **GPU-written eviction guard** (`a131f17`) is a correctness fix
   still to port.
-- **`LVINUX_WAIT_RESIDENT=0` under Wine** (Slaktarn PR #40, unmerged): source
-  only; this tree's Windows device-loss history argues for an A/B under Proton
-  first.
+- **`LVINUX_WAIT_RESIDENT=0` under Wine** (Slaktarn PR #40, unmerged): the
+  switch itself is in this tree (`host.rs:263`: on unless `0`, and `textures`
+  narrows the waits to texture blocks); not taken is the PR's `=0` arm as a
+  Wine default — this tree's Windows device-loss history (the wait exists
+  because of the n08/n11 losses) argues for an A/B under Proton first, with
+  zero wait lines and no device loss in every OFF run.
 - **Wineserver view-tree patch** (CachyOS/Wine `3217449b1f`): not shipped by
   default; the Proton build here predates the patch base, so a rebase is
   against CachyOS source.

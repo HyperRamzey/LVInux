@@ -6,11 +6,11 @@
 //! and descriptors they read, and the states of the textures involved.
 //! State the host keeps across draws (viewports, scissors, blend factor,
 //! stencil reference, topology, targets) is set on the host list as the
-//! title sets it.
+//! title sets it, except that a fixed-function call the list is already
+//! known to hold is skipped (`LVINUX_FF_DEDUPE`, [`State::set_viewports`]).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-/// 人脸重定位计算 CS_DefragHeap_ComputeRelocations 的调度统计。
 /// Direct dispatches of CS_DefragHeap_ComputeRelocations, the groups they named,
 /// and indirect dispatches whose group count is not known here.
 static DEFRAG_DISPATCHES: AtomicU64 = AtomicU64::new(0);
@@ -50,7 +50,7 @@ use crate::descriptor::View;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R32_UINT};
 use windows::core::Interface;
 
 use crate::host::HostList;
@@ -759,6 +759,20 @@ pub(crate) struct State {
     blend: Option<[f32; 4]>,
     stencil: Option<u32>,
     depth_bounds: Option<[f32; 2]>,
+    /// Which of `viewports` … `depth_bounds` the host list [`State::ff_list`]
+    /// names is known to hold (`FF_*` bits): set by a call of ours on that
+    /// recording of it, none for another list or another recording of one,
+    /// and none after [`State::replay`] (which tells the list everything
+    /// again). `LVINUX_FF_DEDUPE=0` reads none of it, so every call is made.
+    ff_known: u8,
+    /// The host list (its address) and its epoch that [`State::ff_known`]
+    /// describes: another list, or the same one reset, holds none of it.
+    ff_list: (usize, u64),
+    /// Fixed-function calls the title made on this list since it was reset,
+    /// and how many of them the host list already held (`LVINUX_FF_DEDUPE`;
+    /// reported at `LVINUX_FF_DEDUPE_REPORT=1`).
+    ff_calls: u64,
+    ff_skipped: u64,
     /// The indirect records clamped last, if later draws may still read
     /// them ([`windows`]).
     window: Option<Window>,
@@ -1091,10 +1105,150 @@ impl<T> Default for HeapRanges<T> {
 #[derive(Default)]
 pub(crate) struct BufferSweep {
     passes: u64,
-    ranges: HeapRanges<std::sync::Arc<crate::shadow::Shadow>>,
+    ranges: SweepState<crate::shadow::Shadow>,
     // Last refresh frame and covered interval for throttled, unwatched copies.
     unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
     last_spans: usize,
+}
+
+mod heap_sweep;
+
+/// The parts a heap's slots are spread over ([`HEAP_ROUND`];
+/// `HostHeap::buffer_slots_of`). [`heap_sweep`]'s transposition derives from
+/// the same constant.
+const PARTS: usize = HEAP_ROUND as usize;
+
+/// A host copy and the span of it that ranges cover.
+type Span<T> = (std::sync::Arc<T>, u64, u64);
+
+/// A copy's address, as [`crate::host::ByCopy`] wants it.
+fn copy_key<T>(copy: &std::sync::Arc<T>) -> usize {
+    std::sync::Arc::as_ptr(copy) as usize
+}
+
+/// What a heap's pass keeps of its slots: each slot's range, with the span of
+/// each copy either joined anew from all of them at every pass or kept up to
+/// date as slots change ([`heap_sweep::IndexedSweep`],
+/// `LVINUX_INDEX_HEAP_SPANS`).
+enum SweepState<T> {
+    Legacy(HeapRanges<std::sync::Arc<T>>),
+    // Boxed: the inline indexed state is 648 bytes (Part is 32; [Part; 16] is
+    // 512). A run without the switch starts on Legacy; an AB run can turn it.
+    Indexed(Box<heap_sweep::IndexedSweep<T>>),
+}
+
+/// Whether the spans are kept up to date as slots change
+/// (`LVINUX_INDEX_HEAP_SPANS=1`; `LVINUX_AB` can name it in diagnostics
+/// builds). Off for the first landing: nothing on this tree has measured it
+/// yet. The fork shipped it on by default after 4 s turns over 41 cycles
+/// (RTX 5080, 5950X, 2026-12-02): the spans 2.9 -> 0.7 ms a frame, the slots
+/// 4.7 -> 4.0, the wait at the lists' close 2.0 -> 1.0, lower in every cycle;
+/// the frame the same, as the pass runs beside that thread; the picture the
+/// same. The default flips to `toggled!` once the RTX 5070 rig's A/B agrees.
+fn index_heap_spans() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::asked_for!("LVINUX_INDEX_HEAP_SPANS");
+        // The default run stays on the legacy path and must log exactly what
+        // it did before this switch existed: the line is for the indexed
+        // backend alone, and only once it is selected.
+        if on {
+            tracing::info!(backend = "indexed", "heap buffer spans (LVINUX_INDEX_HEAP_SPANS)");
+        }
+        on
+    })
+}
+
+impl<T> Default for SweepState<T> {
+    fn default() -> Self {
+        Self::new(index_heap_spans())
+    }
+}
+
+impl<T> SweepState<T> {
+    fn new(indexed: bool) -> Self {
+        if indexed {
+            Self::Indexed(Default::default())
+        } else {
+            Self::Legacy(HeapRanges::default())
+        }
+    }
+
+    fn clear(&mut self) {
+        match self {
+            Self::Legacy(ranges) => ranges.clear(),
+            Self::Indexed(sweep) => sweep.clear(),
+        }
+    }
+
+    /// The slots of one part are looked at again in this pass: those not set
+    /// in it show nothing any more.
+    fn forget_part(&mut self, part: u32) {
+        match self {
+            Self::Legacy(ranges) => ranges.forget_part(part, PARTS as u32),
+            Self::Indexed(sweep) => sweep.forget_part(part),
+        }
+    }
+
+    fn set(&mut self, slot: u32, range: Option<Span<T>>) {
+        match self {
+            Self::Legacy(ranges) => ranges.set(slot, range),
+            Self::Indexed(sweep) => sweep.set(slot, range),
+        }
+    }
+
+    /// The slots whose kept copy `f` picks (the growing-window path).
+    fn slots_where(&self, f: impl Fn(&std::sync::Arc<T>) -> bool) -> Vec<u32> {
+        match self {
+            Self::Legacy(ranges) => ranges.slots_where(f),
+            Self::Indexed(sweep) => sweep.slots_where(f),
+        }
+    }
+
+    /// Calls `visit` with each copy's span, once per copy (in no particular
+    /// order), and gives the copies and the views.
+    fn each_span(&mut self, capacity: usize, mut visit: impl FnMut(&Span<T>)) -> (usize, u32) {
+        match self {
+            Self::Legacy(ranges) => {
+                let mut spans: crate::host::ByCopy<Span<T>> =
+                    std::collections::HashMap::with_capacity_and_hasher(capacity, Default::default());
+                let mut views = 0u32;
+                for (copy, from, to) in ranges.ranges() {
+                    views += 1;
+                    let span = spans.entry(copy_key(copy)).or_insert_with(|| (copy.clone(), *from, *to));
+                    span.1 = span.1.min(*from);
+                    span.2 = span.2.max(*to);
+                }
+                let copies = spans.len();
+                spans.values().for_each(&mut visit);
+                (copies, views)
+            }
+            Self::Indexed(sweep) => {
+                sweep.finish();
+                sweep.values().for_each(&mut visit);
+                (sweep.len(), sweep.views())
+            }
+        }
+    }
+
+    /// For `LVINUX_AB`: the slots seen so far go over to the other way of
+    /// keeping them, at a pass's start (nothing is looked at again).
+    #[cfg(any(test, feature = "diagnostics", feature = "ab"))]
+    fn change_backend(&mut self, indexed: bool) {
+        if matches!(self, Self::Indexed(_)) == indexed {
+            return;
+        }
+        let mut next = Self::new(indexed);
+        match self {
+            Self::Legacy(ranges) => {
+                for (slot, range) in ranges.dense.drain(..) {
+                    next.set(slot, Some(range));
+                }
+            }
+            Self::Indexed(sweep) => sweep.take_slots(|slot, range| next.set(slot, Some(range))),
+        }
+        *self = next;
+    }
 }
 
 impl<T> HeapRanges<T> {
@@ -1210,6 +1364,183 @@ mod heap_range_tests {
         // Part 1 of 4 is 1, 5, 9: the pass looks at those anyway.
         ranges.forget_part(1, 4);
         assert!(ranges.slots_where(|&taken| taken).is_empty());
+    }
+
+    /// `LVINUX_INDEX_HEAP_SPANS`: pass after pass of slots changed, parts
+    /// looked at again (some of their slots gone) and whole rounds, the
+    /// spans kept up to date are those joined from every slot, and so after
+    /// turns from one way of keeping them to the other.
+    #[test]
+    fn indexed_spans_are_the_joined_spans_through_passes_and_turns() {
+        use super::{PARTS, Span, SweepState, copy_key};
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+        fn spans(sweep: &mut SweepState<u32>) -> (u32, Vec<(usize, u64, u64)>) {
+            let mut all = Vec::new();
+            let (copies, views) = sweep.each_span(0, |(copy, from, to)| all.push((copy_key(copy), *from, *to)));
+            assert_eq!(copies, all.len());
+            all.sort_unstable();
+            (views, all)
+        }
+        fn oracle(slots: &BTreeMap<u32, Span<u32>>) -> (u32, Vec<(usize, u64, u64)>) {
+            let mut joined: BTreeMap<usize, (u64, u64)> = BTreeMap::new();
+            for (copy, from, to) in slots.values() {
+                let span = joined.entry(copy_key(copy)).or_insert((*from, *to));
+                (span.0, span.1) = (span.0.min(*from), span.1.max(*to));
+            }
+            (slots.len() as u32, joined.into_iter().map(|(k, (a, b))| (k, a, b)).collect())
+        }
+        let copies: Vec<Arc<u32>> = (0..24).map(Arc::new).collect();
+        let mut state = 0x1234_5678_u64;
+        let mut random = |n: usize| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((state >> 33) as usize) % n
+        };
+        const SLOTS: u32 = 700;
+        let mut sweeps = [SweepState::new(false), SweepState::new(true)];
+        let mut slots: BTreeMap<u32, Span<u32>> = BTreeMap::new();
+        for pass in 0..300u32 {
+            // What each slot shows this pass, for those looked at.
+            let mut look: Vec<(u32, Option<Span<u32>>)> = Vec::new();
+            let pick = |random: &mut dyn FnMut(usize) -> usize| -> Option<Span<u32>> {
+                (random(5) != 0).then(|| {
+                    let from = random(1 << 16) as u64;
+                    (copies[random(copies.len())].clone(), from, from + 1 + random(4096) as u64)
+                })
+            };
+            if pass % 40 == 0 {
+                for sweep in &mut sweeps {
+                    sweep.clear();
+                }
+                slots.clear();
+                look.extend((0..SLOTS).map(|slot| (slot, pick(&mut random))));
+            } else {
+                let part = pass % PARTS as u32;
+                for sweep in &mut sweeps {
+                    sweep.forget_part(part);
+                }
+                slots.retain(|slot, _| slot % PARTS as u32 != part);
+                // The part's slots, some no longer there; then some written.
+                for s in (0..SLOTS).filter(|s| s % PARTS as u32 == part) {
+                    if random(6) != 0 {
+                        let range = pick(&mut random);
+                        look.push((s, range));
+                    }
+                }
+                for _ in 0..random(40) {
+                    let s = random(SLOTS as usize) as u32;
+                    let range = pick(&mut random);
+                    look.push((s, range));
+                }
+            }
+            for (slot, range) in look {
+                for sweep in &mut sweeps {
+                    sweep.set(slot, range.clone());
+                }
+                match range {
+                    Some(r) => slots.insert(slot, r),
+                    None => slots.remove(&slot),
+                };
+            }
+            let want = oracle(&slots);
+            for sweep in &mut sweeps {
+                assert_eq!(spans(sweep), want, "pass {pass}");
+            }
+            if pass % 7 == 3 {
+                let to = random(2) == 0;
+                sweeps[1].change_backend(to);
+                assert_eq!(spans(&mut sweeps[1]), want, "pass {pass}, turned");
+            }
+        }
+    }
+
+    /// The span of a copy is a minimum and a maximum over its slots, not
+    /// what the slot looked at last wrote: either order gives the same.
+    #[test]
+    fn spans_do_not_depend_on_slot_order() {
+        use super::{SweepState, copy_key};
+        use std::sync::Arc;
+        let copies: Vec<Arc<u32>> = (0..3).map(Arc::new).collect();
+        let writes = [
+            (0u32, 0usize, 0u64, 10u64),
+            (17, 1, 4, 20),
+            (34, 2, 30, 40),
+            (5, 0, 2, 3),
+            (100, 1, 8, 30),
+        ];
+        fn spans(sweep: &mut SweepState<u32>) -> Vec<(usize, u64, u64)> {
+            let mut all = Vec::new();
+            sweep.each_span(0, |(copy, from, to)| all.push((copy_key(copy), *from, *to)));
+            all.sort_unstable();
+            all
+        }
+        let mut ascending = SweepState::new(true);
+        for &(slot, copy, from, to) in &writes {
+            ascending.set(slot, Some((copies[copy].clone(), from, to)));
+        }
+        let mut descending = SweepState::new(true);
+        for &(slot, copy, from, to) in writes.iter().rev() {
+            descending.set(slot, Some((copies[copy].clone(), from, to)));
+        }
+        assert_eq!(spans(&mut ascending), spans(&mut descending));
+    }
+
+    /// The slots a growing-window pass extends its list with are the ones
+    /// the legacy table would give, forgotten slots included (`slots_where`
+    /// on the indexed backend).
+    #[test]
+    fn taken_over_slots_are_the_same_from_either_backend() {
+        use super::{PARTS, SweepState};
+        use std::sync::Arc;
+        let copies: Vec<Arc<u32>> = (0..3).map(Arc::new).collect();
+        let writes = [
+            (1u32, 0usize, 0u64, 4u64),
+            (2, 0, 0, 4),
+            (3, 0, 8, 12),
+            (17, 1, 16, 20),
+            (33, 1, 24, 28),
+            (34, 1, 32, 36),
+            (4, 2, 40, 44),
+            (20, 2, 48, 52),
+        ];
+        for slot in [1u32, 17, 33] {
+            assert_eq!(slot % PARTS as u32, 1, "slot {slot} not in the forgotten part");
+        }
+        let mut legacy = SweepState::new(false);
+        let mut indexed = SweepState::new(true);
+        for &(slot, copy, from, to) in &writes {
+            for sweep in [&mut legacy, &mut indexed] {
+                sweep.set(slot, Some((copies[copy].clone(), from, to)));
+            }
+        }
+        for sweep in [&mut legacy, &mut indexed] {
+            sweep.forget_part(1);
+        }
+        for want in 0..3 {
+            assert_eq!(
+                indexed.slots_where(|copy| **copy == want),
+                legacy.slots_where(|copy| **copy == want),
+                "copy {want} before it is set again"
+            );
+        }
+        for sweep in [&mut legacy, &mut indexed] {
+            sweep.set(17, Some((copies[1].clone(), 16, 20)));
+        }
+        for want in 0..3 {
+            assert_eq!(
+                indexed.slots_where(|copy| **copy == want),
+                legacy.slots_where(|copy| **copy == want),
+                "copy {want} after it is set again"
+            );
+        }
+        fn spans(sweep: &mut SweepState<u32>) -> Vec<(usize, u64, u64)> {
+            use super::copy_key;
+            let mut all = Vec::new();
+            sweep.each_span(0, |(copy, from, to)| all.push((copy_key(copy), *from, *to)));
+            all.sort_unstable();
+            all
+        }
+        assert_eq!(spans(&mut indexed), spans(&mut legacy));
     }
 
     /// The spans of 4,400 copies from the ranges of 72,000 slots, as a pass
@@ -1944,6 +2275,12 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // before its memory had a host copy is only made then.
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
     let BufferSweep { passes, ranges, unwatched, last_spans } = &mut *kept;
+    // A turn of `LVINUX_AB` happens at a pass's start, before anything is
+    // forgotten or looked at again.
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
+    if let Some(indexed) = crate::ab::pick("LVINUX_INDEX_HEAP_SPANS") {
+        ranges.change_backend(indexed);
+    }
     let changed = host.buffer_changes();
     let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread());
     let mut slots = if all {
@@ -1952,7 +2289,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     } else if heap_spread() {
         // The written ones, and this pass's part of the others.
         let (part, parts) = ((*passes % HEAP_ROUND) as u32, HEAP_ROUND as u32);
-        ranges.forget_part(part, parts);
+        ranges.forget_part(part);
         let mut slots = host.buffer_slots_of(part, parts);
         slots.extend(changed);
         slots
@@ -2078,20 +2415,6 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     }
     #[cfg(feature = "diagnostics")]
     let looked = std::time::Instant::now();
-    // Per host copy, the span its picked views cover.
-    let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> =
-        std::collections::HashMap::with_capacity_and_hasher(*last_spans, Default::default());
-    let mut views = 0u32;
-    for (shadow, from, to) in ranges.ranges() {
-        views += 1;
-        let key = std::sync::Arc::as_ptr(shadow) as usize;
-        let span = spans.entry(key).or_insert_with(|| (shadow.clone(), *from, *to));
-        span.1 = span.1.min(*from);
-        span.2 = span.2.max(*to);
-    }
-    let copies = spans.len();
-    *last_spans = copies;
-    let bytes: u64 = spans.values().map(|s| s.2 - s.1).sum();
     // Memory that is not write-watched is copied whole by every refresh.
     // It was once refreshed only every 120 frames (unmapped pages read
     // one by one cost 14 GB a frame in run 11, before they were
@@ -2103,33 +2426,29 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let every = *EVERY.get_or_init(|| {
         std::env::var("LVINUX_UNWATCHED_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(1)
     });
-    let mut found = Vec::with_capacity(spans.len());
-    if every > 1 {
-        let mut next_unwatched = std::collections::HashMap::with_capacity(unwatched.len());
-        for (_, (shadow, from, to)) in spans {
-            if shadow.unwatched() {
-                let id = shadow.id();
-                if let Some(&(last, low, high)) = unwatched.get(&id)
-                    && frame >= last && frame - last < every && low <= from && to <= high
-                {
-                    next_unwatched.insert(id, (last, low, high));
-                    continue;
-                }
-                next_unwatched.insert(id, (frame, from, to));
+    // Per host copy, the span its picked views cover: kept up to date as
+    // slots change by the indexed backend, joined here from every slot by
+    // the legacy one. The list takes the join's size hint (the pass before's
+    // copies), so a steady heap does not regrow it every pass.
+    let mut found = Vec::with_capacity(*last_spans);
+    let mut bytes = 0u64;
+    let mut next_unwatched = std::collections::HashMap::with_capacity(unwatched.len());
+    let (copies, views) = ranges.each_span(*last_spans, |(shadow, from, to)| {
+        bytes += to - from;
+        if every > 1 && shadow.unwatched() {
+            let id = shadow.id();
+            if let Some(&(last, low, high)) = unwatched.get(&id)
+                && frame >= last && frame - last < every && low <= *from && *to <= high
+            {
+                next_unwatched.insert(id, (last, low, high));
+                return;
             }
-            let end = to.min(from + shadow.left(from));
-            found.push((shadow, from, end));
+            next_unwatched.insert(id, (frame, *from, *to));
         }
-        *unwatched = next_unwatched;
-    } else {
-        if !unwatched.is_empty() {
-            unwatched.clear();
-        }
-        for (_, (shadow, from, to)) in spans {
-            let end = to.min(from + shadow.left(from));
-            found.push((shadow, from, end));
-        }
-    }
+        found.push((shadow.clone(), *from, (*to).min(*from + shadow.left(*from))));
+    });
+    *unwatched = next_unwatched;
+    *last_spans = copies;
     drop(kept);
     #[cfg(feature = "diagnostics")]
     let refreshed = std::time::Instant::now();
@@ -2176,13 +2495,17 @@ impl Into<'_> {
 
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
-        for (heap, id, first, n) in self.dynamic.drain(..) {
-            crate::descriptor::release_dynamic(heap, id, first, n, true);
-        }
+        // One `SHADER_HEAPS` read and one heap lock per (heap, id), not per range
+        // (issue 4591), as a landed list's slots are given back.
+        release_slots(&self.dynamic);
+        self.dynamic.clear();
         for (heap, id, first) in self.shared.drain(..) {
             SharedTables::let_go(heap, id, first, true);
         }
         self.pipeline = pipeline as usize;
+        // A reset list keeps no sample mask: the next draw binds the plain
+        // pipeline variant, as after `ClearState`.
+        self.sample_mask = None;
         self.heaps = [0; 2];
         self.graphics.clear();
         self.compute.clear();
@@ -2203,6 +2526,10 @@ impl State {
         self.blend = None;
         self.stencil = None;
         self.depth_bounds = None;
+        self.ff_known = 0;
+        self.ff_list = (0, 0);
+        self.ff_calls = 0;
+        self.ff_skipped = 0;
         self.window = None;
         self.batch = None;
         #[cfg(feature = "diagnostics")]
@@ -2248,6 +2575,10 @@ impl State {
         self.blend = None;
         self.stencil = None;
         self.depth_bounds = None;
+        self.ff_known = 0;
+        self.ff_list = (0, 0);
+        self.ff_calls = 0;
+        self.ff_skipped = 0;
         self.window = None;
         self.batch = None;
         #[cfg(feature = "diagnostics")]
@@ -2260,23 +2591,36 @@ impl State {
     }
 
     /// The title's topology; console-only ones become host lists (see
-    /// [`crate::primitive`]).
+    /// [`crate::primitive`]). The call is made only when the list is not
+    /// known to hold the same title topology (`LVINUX_FF_DEDUPE`), as
+    /// upstream Bodgy skips `IASetPrimitiveTopology` (`FF_TOPOLOGY`,
+    /// bogdy-gpu `draw.rs:2456`). A rest draw of ours that left `POINTLIST`
+    /// on the list since the last bind is noticed here too: a title copy
+    /// records one with no bind in between (`crate::mesh_rest`).
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
+        self.note_rests(list);
+        let told = self.cache_topology(ff_id(list), topology);
+        self.ff_note(told);
+        if told {
+            primitive_topology(list, topology);
+        }
+    }
+
+    /// Whether the host list `id` names must be told `topology`: not when
+    /// it is known to hold the host form of the same title topology. The
+    /// title value is compared, not the host's: a rectangle pipeline is
+    /// drawn differently from a triangle list although both become one
+    /// host topology, so the value kept here must change with the title's
+    /// (and a skip leaves it as the equal value it already is).
+    fn cache_topology(&mut self, id: (usize, u64), topology: u32) -> bool {
+        let known = self.ff_known_for(id, FF_TOPOLOGY);
+        if ff_skip(known, || same_topology(self.topology_set, self.topology, topology)) {
+            return false;
+        }
         self.topology = topology;
         self.topology_set = true;
-        let host = match topology {
-            RECTANGLES => 4,
-            TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => {
-                once!(topology, "console topology drawn as a triangle list");
-                4
-            }
-            t => t,
-        };
-        // SAFETY: an open list.
-        unsafe {
-            list.list
-                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
-        };
+        self.ff_known |= FF_TOPOLOGY;
+        true
     }
 
     /// `OMSetSampleMaskX(mask)`: the mask later draws are made under
@@ -2295,17 +2639,32 @@ impl State {
         (pixels != 0xf).then_some(pixels)
     }
 
-    /// The rest pipeline was bound on `list` since this state last bound
-    /// (`crate::mesh_rest`): what it replaced is set again by the next bind.
-    fn rested(&mut self, list: &HostList) {
+    /// The rest pipeline was recorded on `list` since this state last looked
+    /// ([`HostList::rests`]): it left its own root signature and pipeline
+    /// (and with a draw its `POINTLIST`) on the list, so what the title
+    /// bound is set again by the next bind. Returns whether the list had
+    /// changed.
+    fn note_rests(&mut self, list: &HostList) -> bool {
         let rests = list.rests();
         if self.host_rests == rests {
-            return;
+            return false;
         }
         self.host_rests = rests;
         self.host_pipeline = 0;
         self.host_roots[0] = 0;
-        if crate::mesh_rest::mode() == crate::mesh_rest::Mode::Draw && self.topology_set {
+        if crate::mesh_rest::mode() == crate::mesh_rest::Mode::Draw {
+            // `record` left `POINTLIST` on the list (`mesh_rest.rs:186`):
+            // the title topology is not held until it is sent again.
+            self.ff_known &= !FF_TOPOLOGY;
+        }
+        true
+    }
+
+    /// The rest pipeline was bound on `list` since this state last bound
+    /// (`crate::mesh_rest`): what it replaced is set again by the next bind.
+    fn rested(&mut self, list: &HostList) {
+        let changed = self.note_rests(list);
+        if changed && crate::mesh_rest::mode() == crate::mesh_rest::Mode::Draw && self.topology_set {
             self.set_topology(list, self.topology);
         }
     }
@@ -2428,6 +2787,22 @@ impl State {
                     handle = format_args!("{h:#x}"),
                     "render target without a recorded view"
                 );
+                // The slot stays, as for a target without a host copy
+                // below: left out, the next live target would move into it
+                // and the pixel shader's outputs reach the wrong targets.
+                // There is no record to take a description from, so a plain
+                // 2D R8G8B8A8 null view stands for it (the same placeholder
+                // `replay` uses). Its key names a slot no record has
+                // (`resource` is never `usize::MAX`).
+                views.push((
+                    None,
+                    Some(D3D12_RENDER_TARGET_VIEW_DESC {
+                        Format: DXGI_FORMAT(28),
+                        ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
+                        ..Default::default()
+                    }),
+                ));
+                keys.push((0, (usize::MAX, [0; 7])));
                 continue;
             };
             let Some(texture) = crate::resource::host_resource(record.resource) else {
@@ -2435,14 +2810,32 @@ impl State {
                 // takes its slot: left out, the next live target would move
                 // into it and the pixel shader's outputs reach the wrong
                 // targets.
-                // shortcut: a view without a description or a format has no
-                // null view to stand for it and is left out, as before.
                 let null = record
                     .desc()
                     .filter(|d| d.Format.0 != 0 && d.ViewDimension.0 != 0);
-                if let Some(desc) = null {
-                    views.push((None, Some(desc)));
-                    keys.push((0, record.key()));
+                match null {
+                    Some(desc) => {
+                        views.push((None, Some(desc)));
+                        keys.push((0, record.key()));
+                    }
+                    None => {
+                        // No description to synthesize a null view from
+                        // either: the view was made with `pDesc = NULL` (the
+                        // usual form) and there is no host copy to take its
+                        // format from. Bind the same typed placeholder the
+                        // recordless handle above binds, under the key that
+                        // names no record: the slot is kept and both bind
+                        // the identical null view.
+                        views.push((
+                            None,
+                            Some(D3D12_RENDER_TARGET_VIEW_DESC {
+                                Format: DXGI_FORMAT(28),
+                                ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
+                                ..Default::default()
+                            }),
+                        ));
+                        keys.push((0, (usize::MAX, [0; 7])));
+                    }
                 }
                 continue;
             };
@@ -2507,70 +2900,211 @@ impl State {
     }
 
     /// Viewports, scissors, the blend factor and the stencil reference: set
-    /// on the host list at once, and kept for [`State::replay`].
+    /// on the host list when it is not known to hold them, and kept for
+    /// [`State::replay`]. Each `cache_*` below decides and keeps the value;
+    /// the call itself is made only when it says so (`LVINUX_FF_DEDUPE`).
     pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
         #[cfg(feature = "diagnostics")]
         if let Some(v) = viewports.first() {
             crate::host::spans::viewport(v.Width as u32, v.Height as u32);
         }
+        let told = self.cache_viewports(ff_id(list), viewports);
+        self.ff_note(told);
+        if told {
+            crate::draw::viewports(list, viewports);
+        }
+    }
+
+    /// Whether the host list `id` names must be told `viewports`: not when
+    /// it is known to hold them (`LVINUX_FF_DEDUPE`). An empty update is
+    /// sent only while the list is not known to hold no viewport; once told
+    /// empty it is not told again. (CNF 54bf91a always sent the empty update
+    /// because its cache could not tell "empty" from "never set"; the list's
+    /// identity here can.)
+    fn cache_viewports(&mut self, id: (usize, u64), viewports: &[D3D12_VIEWPORT]) -> bool {
+        let known = self.ff_known_for(id, FF_VIEWPORTS);
+        if ff_skip(known, || same_viewports(&self.viewports, viewports)) {
+            return false;
+        }
         self.viewports.clear();
         self.viewports.extend_from_slice(viewports);
-        crate::draw::viewports(list, viewports);
+        self.ff_known |= FF_VIEWPORTS;
+        true
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
         self.scissors.clear();
         self.scissors.extend_from_slice(rects);
-        if rects.is_empty() {
-            self.host_scissors.clear();
-            crate::draw::scissors(list, rects);
-            return;
-        }
-        self.sync_scissors(list, true);
+        let told = self.sync_scissors(list, false);
+        self.ff_note(told);
     }
 
-    /// Sends `self.scissors` to `list`, clamped to `self.target_bounds` when a
-    /// render target or depth buffer is bound so viewport/scissor render area
-    /// never exceeds the bound target (`D3D12_MESSAGE_ID_DRAW_POTENTIALLY_OUTSIDE_OF_VALID_RENDER_AREA`).
-    fn sync_scissors(&mut self, list: &HostList, force: bool) {
-        if self.scissors.is_empty() {
-            return;
+    /// Whether the host list `id` names must be told the clamped form of
+    /// [`State::scissors`] (`force`: a list just told the title's state
+    /// again, or work of ours set its own). The clamped form is compared,
+    /// not the title's: two raw scissor sets that clamp to the same host
+    /// rectangles leave the list holding what it held.
+    fn cache_scissors(&mut self, id: (usize, u64), force: bool) -> bool {
+        let known = self.ff_known_for(id, FF_SCISSORS);
+        let clamped = self.clamped_scissors();
+        if !force && ff_skip(known, || rects_eq(&self.host_scissors, &clamped)) {
+            return false;
         }
+        self.host_scissors.clear();
+        self.host_scissors.extend_from_slice(&clamped);
+        self.ff_known |= FF_SCISSORS;
+        true
+    }
+
+    /// [`State::scissors`] clamped to [`State::target_bounds`] when a render
+    /// target or depth buffer is bound, so viewport/scissor render area never
+    /// exceeds the bound target
+    /// (`D3D12_MESSAGE_ID_DRAW_POTENTIALLY_OUTSIDE_OF_VALID_RENDER_AREA`).
+    fn clamped_scissors(&self) -> Few<RECT, 16> {
+        let mut clamped: Few<RECT, 16> = Few::default();
         let full = RECT {
             left: 0,
             top: 0,
             right: 16384,
             bottom: 16384,
         };
-        let mut clamped: Few<RECT, 16> = Few::default();
         for &r in &self.scissors {
             let base = if scissor_test() { full } else { r };
             clamped.push(clamp_scissor(base, self.target_bounds));
         }
-        if force || self.host_scissors.as_slice() != &*clamped {
-            self.host_scissors.clear();
-            self.host_scissors.extend_from_slice(&clamped);
-            crate::draw::scissors(list, &clamped);
+        clamped
+    }
+
+    /// Sends the clamped scissors to `list` when the cache says it must;
+    /// returns whether the list was told.
+    fn sync_scissors(&mut self, list: &HostList, force: bool) -> bool {
+        let told = self.cache_scissors(ff_id(list), force);
+        if told {
+            crate::draw::scissors(list, &self.host_scissors);
         }
+        told
     }
 
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
+        let told = self.cache_blend_factor(ff_id(list), factor);
+        self.ff_note(told);
+        if told {
+            crate::draw::blend_factor(list, factor);
+        }
+    }
+
+    /// Whether the host list `id` names must be told `factor`: not when it
+    /// is known to hold the same four floats, bit for bit. `None` is the
+    /// default factor; a list told `None` once is not told it again.
+    fn cache_blend_factor(&mut self, id: (usize, u64), factor: Option<&[f32; 4]>) -> bool {
+        let known = self.ff_known_for(id, FF_BLEND);
+        if ff_skip(known, || {
+            same_bits(self.blend.as_ref().map(|f| &f[..]), factor.map(|f| &f[..]))
+        }) {
+            return false;
+        }
         self.blend = factor.copied();
-        crate::draw::blend_factor(list, factor);
+        self.ff_known |= FF_BLEND;
+        true
     }
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
+        let told = self.cache_stencil_ref(ff_id(list), reference);
+        self.ff_note(told);
+        if told {
+            crate::draw::stencil_ref(list, reference);
+        }
+    }
+
+    fn cache_stencil_ref(&mut self, id: (usize, u64), reference: u32) -> bool {
+        let known = self.ff_known_for(id, FF_STENCIL);
+        if ff_skip(known, || self.stencil == Some(reference)) {
+            return false;
+        }
         self.stencil = Some(reference);
-        crate::draw::stencil_ref(list, reference);
+        self.ff_known |= FF_STENCIL;
+        true
     }
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
+        let told = self.cache_depth_bounds(ff_id(list), min, max);
+        self.ff_note(told);
+        if told {
+            crate::draw::depth_bounds(list, min, max);
+        }
+    }
+
+    fn cache_depth_bounds(&mut self, id: (usize, u64), min: f32, max: f32) -> bool {
+        let known = self.ff_known_for(id, FF_BOUNDS);
+        if ff_skip(known, || {
+            same_bits(self.depth_bounds.as_ref().map(|b| &b[..]), Some(&[min, max][..]))
+        }) {
+            return false;
+        }
         self.depth_bounds = Some([min, max]);
-        crate::draw::depth_bounds(list, min, max);
+        self.ff_known |= FF_BOUNDS;
+        true
+    }
+
+    /// Whether the host list `id` names is known to hold the value kept for
+    /// `bit` of [`State::ff_known`]. A new list, or the same one whose epoch
+    /// moved (a reset, or work of ours that changed the list behind this
+    /// state's back: [`ff_id`]), holds none of it, so its first call is
+    /// always made; with `LVINUX_FF_DEDUPE=0` none is ever skipped, as
+    /// before.
+    fn ff_known_for(&mut self, id: (usize, u64), bit: u8) -> bool {
+        if self.ff_list != id {
+            self.ff_list = id;
+            self.ff_known = 0;
+        }
+        if !ff_dedupe() {
+            return false;
+        }
+        self.ff_known & bit != 0
+    }
+
+    /// Counts a fixed-function call the title made on this list: whether the
+    /// host list was told, and at `LVINUX_FF_DEDUPE_REPORT=1` a line every
+    /// [`FF_REPORT_EVERY`] calls ("fixed-function calls skipped N of M"; no
+    /// line otherwise).
+    fn ff_note(&mut self, told: bool) {
+        self.ff_calls += 1;
+        if !told {
+            self.ff_skipped += 1;
+        }
+        if self.ff_calls.is_multiple_of(FF_REPORT_EVERY)
+            && crate::asked_for!("LVINUX_FF_DEDUPE_REPORT")
+        {
+            tracing::info!(
+                "fixed-function calls skipped {} of {} on this list",
+                self.ff_skipped,
+                self.ff_calls
+            );
+        }
     }
 
     /// Restore guest bindings after a list cut or an internal depth pass.
     /// The next draw or dispatch sets its pipeline, heaps and root arguments.
+    ///
+    /// The list being told (a new host list after a cut, or this one after
+    /// work of ours set its own state) holds none of the fixed-function
+    /// state kept here, so every state the title has set -- a topology, a
+    /// non-empty viewport or scissor set, a blend factor, a stencil
+    /// reference, depth bounds -- is sent again and known to be held from
+    /// here on (`LVINUX_FF_DEDUPE`). That is upstream CNF 54bf91a's
+    /// `set_again`, which re-sends the cache after a pipeline switch so no
+    /// title state is lost; unlike it, the cache here also knows which
+    /// recording of which list it describes (`State::ff_known_for`), so a
+    /// `State` moved to a list that was never told still sends on its first
+    /// call even if this replay was somehow missed.
+    ///
+    /// A state the title has not set -- or set empty -- is skipped: an empty
+    /// viewport or scissor set has no send here, and a `None` blend factor,
+    /// stencil reference or bounds has nothing to send. On a list the title
+    /// already told (one an internal pass gave its own rectangles before
+    /// replay), the pass's set therefore survives until the title sets its
+    /// own again; HEAD's replay skipped the same empty case, so this is the
+    /// pre-existing behaviour, not a regression.
     pub(crate) fn replay(&mut self, list: &HostList) {
         self.targets_synced = false;
         self.last_depth_state = 0;
@@ -2578,27 +3112,42 @@ impl State {
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
+        self.ff_known = 0;
+        // The rest count is the host list's own: the list continuing this
+        // title list after a cut counts from its zero, not this state's
+        // count of another (`State::note_rests`).
+        self.host_rests = list.rests();
         if self.topology_set {
-            self.set_topology(list, self.topology);
+            primitive_topology(list, self.topology);
+            self.ff_known |= FF_TOPOLOGY;
         }
         self.host_scissors.clear();
         if let (Some(targets), Some(host)) = (&self.host_targets, crate::host::host()) {
             targets.restore(list, host);
         }
+        // Taken after the sends above: the bits marked below describe the
+        // list as it is now, and anything told to it there that moved its
+        // epoch (`changed_something`) is part of the identity they are
+        // marked under.
+        self.ff_list = ff_id(list);
         if !self.viewports.is_empty() {
             crate::draw::viewports(list, &self.viewports);
+            self.ff_known |= FF_VIEWPORTS;
         }
-        if !self.scissors.is_empty() && self.host_scissors.is_empty() {
+        if !self.scissors.is_empty() {
             self.sync_scissors(list, true);
         }
         if let Some(factor) = self.blend {
             crate::draw::blend_factor(list, Some(&factor));
+            self.ff_known |= FF_BLEND;
         }
         if let Some(reference) = self.stencil {
             crate::draw::stencil_ref(list, reference);
+            self.ff_known |= FF_STENCIL;
         }
         if let Some([min, max]) = self.depth_bounds {
             crate::draw::depth_bounds(list, min, max);
+            self.ff_known |= FF_BOUNDS;
         }
     }
 
@@ -3200,7 +3749,13 @@ impl State {
                                     l.SetGraphicsRootShaderResourceView(param, gpu);
                                 }
                             },
-                            None => once!("a shader picks buffers from a view heap that is not set"),
+                            None => {
+                                once!("a shader picks buffers from a view heap that is not set");
+                                // A parameter left unset keeps the previous
+                                // recording's address, which may since have
+                                // been freed: bind the null view.
+                                bind_null_root_view(list, param, compute, true);
+                            }
                         }
                         continue;
                     }
@@ -3226,6 +3781,10 @@ impl State {
                                 if slot == lvinux_shader::emit::SLOT_VIEW_ADDRESSES {
                                     return false;
                                 }
+                                // As above: no view heap, so no table of
+                                // strides; the null view, not the previous
+                                // recording's address.
+                                bind_null_root_view(list, param, compute, true);
                             }
                         }
                         continue;
@@ -3271,6 +3830,12 @@ impl State {
                         if tabled && !self.root_srv_table(list, None, param, compute, false) {
                             return false;
                         }
+                        if !tabled {
+                            // A root descriptor left unset keeps the previous
+                            // recording's address, which may since have been
+                            // moved or freed: the null view, as below.
+                            bind_null_root_view(list, param, compute, srv);
+                        }
                         continue;
                     };
                     if tabled {
@@ -3280,6 +3845,11 @@ impl State {
                         continue;
                     }
                     let Some(mut gpu) = self.root_view(list, address, srv) else {
+                        // No host copy: bind the null view rather than
+                        // nothing. Left alone, the parameter keeps the
+                        // previous address, which may since have been
+                        // moved or freed.
+                        bind_null_root_view(list, param, compute, srv);
                         continue;
                     };
                     if biased {
@@ -5267,6 +5837,40 @@ impl State {
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
         // It may write the arguments a window holds clamped.
         self.window = None;
+        // The denoise census (`LVINUX_DENOISE_CENSUS=1`, report-only): name
+        // the compute pipeline and its roots before any skip or drop below
+        // can hide a pass the operator may want to name in
+        // `LVINUX_LEAVE_OUT`. With the switch off this returns at once and
+        // touches nothing.
+        crate::host::census::note(
+            self.pipeline as This,
+            [x, y, z],
+            if flags & THREAD_DIMENSIONS != 0 && thread_dimensions() {
+                crate::host::census::Counts::Threads
+            } else {
+                crate::host::census::Counts::Groups
+            },
+            || {
+                self.compute
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(slot, root)| match root {
+                        Root::None => None,
+                        Root::Table(_) => {
+                            Some(crate::host::census::Binding::Table { slot: slot as u32 })
+                        }
+                        Root::Constants(values) => Some(crate::host::census::Binding::Constants {
+                            slot: slot as u32,
+                            dwords: values.len() as u32,
+                        }),
+                        Root::View(address) => Some(crate::host::census::Binding::View {
+                            slot: slot as u32,
+                            len: crate::shadow::extent(*address).map(|(_, len)| len),
+                        }),
+                    })
+                    .collect()
+            },
+        );
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -6015,6 +6619,9 @@ impl State {
         if on {
             let one = clamp_scissor(RECT { left: 0, top: 0, right: 1, bottom: 1 }, self.target_bounds);
             self.host_scissors.clear();
+            // The list holds the one-pixel scissor until the restore below,
+            // so no title call may be skipped meanwhile (`LVINUX_FF_DEDUPE`).
+            self.ff_known &= !FF_SCISSORS;
             crate::draw::scissors(list, &vec![one; self.scissors.len().max(1)]);
         } else {
             self.sync_scissors(list, true);
@@ -6724,9 +7331,18 @@ impl State {
         } else {
             Some(vertices)
         };
+        // The console's fan, loop and quad topologies have no host list:
+        // their vertices are drawn through an expanded index list bound in
+        // scratch memory.
+        let console_len = if ready && console_expanded(self.topology) {
+            self.console_vertices(list, vertices, first)
+        } else {
+            None
+        };
         let ran = ready
             && expanded.is_some()
-            && (!rects || self.rectangles(list, vertices, first));
+            && (!rects || self.rectangles(list, vertices, first))
+            && (!console_expanded(self.topology) || console_len.is_some());
         if ran {
             // Rectangles were expanded into their own vertex buffers.
             let (count, from) = if rects {
@@ -6734,22 +7350,26 @@ impl State {
             } else {
                 (vertices, first)
             };
+            let drawn = console_len.unwrap_or(count);
             list.card_stamp_for(crate::card_time::DRAW, self.pipeline);
             #[cfg(feature = "diagnostics")]
-            list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
-            let frontend = if count == 3 && instances == 1 { self.native_frontend_viewport() } else { None };
+            list.note_op(|| self.op_text(format!("draw {drawn}x{instances}"), false));
+            let frontend = if drawn == 3 && instances == 1 { self.native_frontend_viewport() } else { None };
             if let Some(viewport) = frontend {
                 viewports(list, &[viewport]);
             }
-            // SAFETY: an open list with everything set.
+            // SAFETY: an open list with everything set; the console
+            // topologies' index list is bound.
             unsafe {
-                list.list
-                    .DrawInstanced(count, instances, from, first_instance)
+                match console_len {
+                    Some(indices) => list.list.DrawIndexedInstanced(indices, instances, 0, 0, first_instance),
+                    None => list.list.DrawInstanced(count, instances, from, first_instance),
+                }
             };
             if frontend.is_some() {
                 viewports(list, &self.viewports);
             }
-            if count == 3 && instances == 1 {
+            if drawn == 3 && instances == 1 {
                 self.record_framegen_camera(list);
             }
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
@@ -6902,6 +7522,122 @@ impl State {
         true
     }
 
+    /// Binds the index list a console topology's direct draw is drawn with
+    /// ([`console_indices`]): vertices `first..first + count` of the bound
+    /// vertex buffers become the host's triangles or lines. The values are
+    /// vertex numbers, so the list is made here and copied into scratch
+    /// memory at submission (a later record may take the same range until
+    /// then). Returns the index count to draw, `None` if it cannot run.
+    fn console_vertices(&self, list: &HostList, vertices: u32, first: u32) -> Option<u32> {
+        if first.checked_add(vertices).is_none() {
+            once!("console topology vertices past the index range");
+            return None;
+        }
+        let count = console_count(self.topology, vertices)?;
+        if count == 0 {
+            return Some(0);
+        }
+        let bytes = u32::try_from(u64::from(count).checked_mul(4)?).ok()?;
+        let (gpu, to) = list.scratch(u64::from(bytes))?;
+        let view = D3D12_INDEX_BUFFER_VIEW {
+            BufferLocation: gpu,
+            SizeInBytes: bytes,
+            Format: DXGI_FORMAT_R32_UINT,
+        };
+        // SAFETY: an open list; the view names live scratch memory.
+        unsafe { list.list.IASetIndexBuffer(Some(&view)) };
+        let (topology, to) = (self.topology, to as usize);
+        list.defer_host(move || {
+            let Some(indices) = console_indices(topology, vertices, |i| first + i) else {
+                return;
+            };
+            debug_assert_eq!(indices.len(), count as usize);
+            // SAFETY: the scratch memory this call asked for, `count` words,
+            // written at submission before anything reads it.
+            let dst = unsafe { std::slice::from_raw_parts_mut(to as *mut u32, count as usize) };
+            for (slot, value) in dst.iter_mut().zip(indices) {
+                *slot = value;
+            }
+        });
+        Some(count)
+    }
+
+    /// [`State::console_vertices`] for an indexed draw: the title's indices
+    /// `first..first + count` are read at submission (the title may still
+    /// write them) and expanded into scratch memory; `base` stays the
+    /// draw's base vertex. Returns the index count to draw.
+    fn console_indexed(&self, list: &HostList, indices: u32, first: u32) -> Option<u32> {
+        let v = self.index;
+        let per: u32 = match v.format {
+            // DXGI_FORMAT_R16_UINT / R32_UINT.
+            57 => 2,
+            42 => 4,
+            format => {
+                once!(format, "a console topology over an index buffer the host cannot read");
+                return None;
+            }
+        };
+        let count = console_count(self.topology, indices)?;
+        let from_off = u64::from(first).checked_mul(u64::from(per))?;
+        let len = u64::from(indices).checked_mul(u64::from(per))?;
+        let from = v.address.checked_add(from_off)?;
+        if v.address == 0
+            || from_off.checked_add(len)? > u64::from(v.size)
+            || crate::shadow::find_any(from, len).is_none()
+        {
+            once!("console topology indices outside title buffers");
+            return None;
+        }
+        if count == 0 {
+            return Some(0);
+        }
+        let bytes = u32::try_from(u64::from(count).checked_mul(4)?).ok()?;
+        let (gpu, to) = list.scratch(u64::from(bytes))?;
+        let view = D3D12_INDEX_BUFFER_VIEW {
+            BufferLocation: gpu,
+            SizeInBytes: bytes,
+            Format: DXGI_FORMAT_R32_UINT,
+        };
+        // SAFETY: an open list; the view names live scratch memory.
+        unsafe { list.list.IASetIndexBuffer(Some(&view)) };
+        let (topology, to) = (self.topology, to as usize);
+        list.defer_host_read(from as usize, len as usize, move || {
+            // As the rectangle expansion: read through the kernel at
+            // submission, in place only if that fails.
+            let mut read = vec![0u8; len as usize];
+            let held = (!crate::host::read_into(from as *const u8, &mut read))
+                .then(crate::watch::title_memory_reading);
+            // SAFETY: the indices lie in a title buffer (checked when
+            // recorded).
+            let bytes = unsafe {
+                if held.is_some() {
+                    std::slice::from_raw_parts(from as *const u8, len as usize)
+                } else {
+                    &read[..]
+                }
+            };
+            let values: Vec<u32> = match per {
+                2 => bytes
+                    .chunks_exact(2)
+                    .map(|b| u32::from(u16::from_le_bytes([b[0], b[1]])))
+                    .collect(),
+                _ => bytes
+                    .chunks_exact(4)
+                    .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                    .collect(),
+            };
+            let Some(expanded) = console_indices(topology, indices, |i| values[i as usize]) else {
+                return;
+            };
+            // SAFETY: the scratch memory this call asked for, `count` words.
+            let dst = unsafe { std::slice::from_raw_parts_mut(to as *mut u32, count as usize) };
+            for (slot, value) in dst.iter_mut().zip(expanded) {
+                *slot = value;
+            }
+        });
+        Some(count)
+    }
+
     pub(crate) fn draw_indexed(
         &mut self,
         list: &HostList,
@@ -6923,15 +7659,26 @@ impl State {
         if lost {
             once!("indexed rectangles not drawn");
         }
-        let ran = !lost && self.prepare(list, true);
+        let prepared = !lost && self.prepare(list, true);
+        // The console topologies' index list is expanded from the title's,
+        // read at submission.
+        let console_len = if prepared && console_expanded(self.topology) {
+            self.console_indexed(list, indices, first)
+        } else {
+            None
+        };
+        let ran = prepared && (!console_expanded(self.topology) || console_len.is_some());
         if ran {
             list.card_stamp_for(crate::card_time::INDEXED, self.pipeline);
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
-            // SAFETY: an open list with everything set.
+            // SAFETY: an open list with everything set; the console
+            // topologies' index list is bound.
             unsafe {
-                list.list
-                    .DrawIndexedInstanced(indices, instances, first, base, first_instance)
+                match console_len {
+                    Some(count) => list.list.DrawIndexedInstanced(count, instances, 0, base, first_instance),
+                    None => list.list.DrawIndexedInstanced(indices, instances, first, base, first_instance),
+                }
             };
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             self.finish_depth_writes(list);
@@ -7301,7 +8048,17 @@ impl State {
         }
         let matches_kind = match kind {
             DRAW | INDEXED => {
-                (self.topology != RECTANGLES || made_rects || p.rects) && !p.compute && !p.mesh
+                // A console topology is expanded on the CPU from a count
+                // this cannot see: an indirect draw's lives in a buffer.
+                // (Rectangles keep their shortcut above.)
+                let console = console_expanded(self.topology);
+                if console {
+                    once!("an indirect draw of a console topology is not drawn");
+                }
+                !console
+                    && (self.topology != RECTANGLES || made_rects || p.rects)
+                    && !p.compute
+                    && !p.mesh
             }
             MESH => !p.compute && p.mesh,
             DISPATCH => p.compute,
@@ -7346,8 +8103,15 @@ impl State {
             why("mesh draws are switched off (LVINUX_MESH_TEST=skip)");
             return false;
         }
+        let direct = crate::indirect::direct_alternative(
+            list,
+            &args,
+            arguments,
+            counter.as_ref().map(|(s, at)| (&**s, *at)),
+            (kind, stride, max),
+        );
         // One record without a count: clamped in a batch (`batches`).
-        let batch = if batches() > 0 && max == 1 && count.is_none() {
+        let batch = if direct.is_none() && batches() > 0 && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
             self.batched(list, &args, (arguments, len), kind)
         } else {
@@ -7362,7 +8126,8 @@ impl State {
         // or may write the arguments.
         const WINDOW_USE: usize = usize::MAX - 0x77;
         let offset = args.offset(arguments);
-        let windowed = windows()
+        let windowed = direct.is_none()
+            && windows()
             && kind != DISPATCH
             && max == 1
             && count.is_none()
@@ -7381,7 +8146,15 @@ impl State {
             .map(|w| (w.scratch.clone(), offset - w.base, w.step, false));
         // The scratch buffer, the record's offset there, the step to the
         // next record there, and whether a clamp pass was recorded for it.
-        let (bounded, at, step, clamped) = match batch.or(hit) {
+        let direct_hit = direct.as_ref().map(|direct| {
+            args.refresh(list, arguments, len);
+            if let Some((s, at)) = &counter {
+                s.refresh(list, *at, 4);
+            }
+            unsettle_indirect(list);
+            (direct.buffer.clone(), direct.offset, stride, false)
+        });
+        let (bounded, at, step, clamped) = match direct_hit.or(batch).or(hit) {
             Some(hit) => hit,
             None => {
                 // A record a short step after the last window's last one
@@ -7451,7 +8224,7 @@ impl State {
             kind,
             pipeline: p.pso.as_raw() as usize,
             single: max == 1 && count.is_none(),
-            alone: crate::pipeline::is_builder(self.pipeline as This) || kind == MESH && mesh_test() == 2,
+            alone: crate::pipeline::is_builder(self.pipeline as This) || kind == MESH && mesh_test() == 2 || direct.is_some(),
             clamped,
             epoch: list.epoch(),
             buffer: bounded.as_raw() as usize,
@@ -7533,6 +8306,10 @@ impl State {
                 if kind == MESH {
                     self.mesh_scissor(list, true);
                 }
+                if let Some(direct) = &direct {
+                    let wait = self.wait_needed(list);
+                    crate::indirect::direct_begin(&list.list, direct, wait);
+                }
                 // SAFETY: an open list with everything set; the scratch buffer and
                 // host copies are kept alive by the list, and the signature is cached.
                 unsafe {
@@ -7545,6 +8322,9 @@ impl State {
                         counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
                     )
                 };
+                if let Some(direct) = &direct {
+                    crate::indirect::direct_end(&list.list, direct);
+                }
                 if kind == MESH {
                     self.mesh_scissor(list, false);
                 }
@@ -8412,6 +9192,89 @@ const LINE_LOOP: u32 = 18;
 const QUADS: u32 = 19;
 const QUAD_STRIP: u32 = 20;
 
+/// Whether the host has no list for this console topology: its vertices are
+/// drawn through an index list expanded by [`console_indices`].
+#[cfg(any(windows, test))]
+const fn console_expanded(topology: u32) -> bool {
+    matches!(topology, TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP)
+}
+
+/// The number of host indices a console topology's `vertices` values expand
+/// to: a fan of n draws n-2 triangles, a loop n closing lines, a quad list
+/// n/4 quads (two triangles each) and a quad strip n/2-1 quads. A trailing
+/// partial primitive is left out. `None` for a topology the host has.
+#[cfg(any(windows, test))]
+fn console_count(topology: u32, vertices: u32) -> Option<u32> {
+    let count = match topology {
+        TRIANGLE_FAN => u64::from(vertices.saturating_sub(2)).checked_mul(3)?,
+        LINE_LOOP => {
+            if vertices >= 2 {
+                u64::from(vertices).checked_mul(2)?
+            } else {
+                0
+            }
+        }
+        QUADS => u64::from(vertices / 4).checked_mul(6)?,
+        QUAD_STRIP => u64::from((vertices / 2).saturating_sub(1)).checked_mul(6)?,
+        _ => return None,
+    };
+    u32::try_from(count).ok()
+}
+
+/// The host index list for a console topology's `vertices` values, value `i`
+/// given by `value`: a fan's `(v0, vi, vi+1)` triangles, a loop's lines and
+/// the one closing it, a quad's `(q0, q1, q2)` and `(q0, q2, q3)`, and a
+/// quad strip's quads as the two triangles of the strip they are. `None`
+/// for a topology the host has. (A strip-cut index is not recognised: it is
+/// taken for a vertex number, as on the console it would not reach here.)
+#[cfg(any(windows, test))]
+fn console_indices(topology: u32, vertices: u32, mut value: impl FnMut(u32) -> u32) -> Option<Vec<u32>> {
+    let count = console_count(topology, vertices)? as usize;
+    let mut out = Vec::with_capacity(count);
+    match topology {
+        TRIANGLE_FAN => {
+            if vertices >= 3 {
+                let first = value(0);
+                for i in 1..vertices - 1 {
+                    out.extend_from_slice(&[first, value(i), value(i + 1)]);
+                }
+            }
+        }
+        LINE_LOOP => {
+            if vertices >= 2 {
+                for i in 0..vertices {
+                    out.extend_from_slice(&[value(i), value((i + 1) % vertices)]);
+                }
+            }
+        }
+        QUADS => {
+            for quad in 0..vertices / 4 {
+                let at = 4 * quad;
+                out.extend_from_slice(&[
+                    value(at),
+                    value(at + 1),
+                    value(at + 2),
+                    value(at),
+                    value(at + 2),
+                    value(at + 3),
+                ]);
+            }
+        }
+        QUAD_STRIP => {
+            for quad in 0..(vertices / 2).saturating_sub(1) {
+                let at = 2 * quad;
+                let (a, b, c, d) = (value(at), value(at + 1), value(at + 2), value(at + 3));
+                // The strip's two triangles for the quad, wound as the
+                // console's alternating strip winds them.
+                out.extend_from_slice(&[a, b, c, c, b, d]);
+            }
+        }
+        _ => return None,
+    }
+    debug_assert_eq!(out.len(), count, "the expansion's size is the one asked for");
+    Some(out)
+}
+
 /// Effective `(width, height)` of a bound render target view at its mip slice.
 fn rtv_bounds(texture: &ID3D12Resource, desc: Option<&D3D12_RENDER_TARGET_VIEW_DESC>) -> Option<(i32, i32)> {
     // SAFETY: a live resource.
@@ -8486,7 +9349,185 @@ fn clamp_scissor(rect: RECT, bounds: Option<(i32, i32)>) -> RECT {
     }
 }
 
-/// Fixed-function state, straight onto the host list.
+/// Where each fixed-function state stands in [`State::ff_known`].
+const FF_VIEWPORTS: u8 = 1 << 0;
+const FF_SCISSORS: u8 = 1 << 1;
+const FF_BLEND: u8 = 1 << 2;
+const FF_STENCIL: u8 = 1 << 3;
+const FF_BOUNDS: u8 = 1 << 4;
+const FF_TOPOLOGY: u8 = 1 << 5;
+
+/// How many fixed-function calls one list may make before the report line
+/// (`LVINUX_FF_DEDUPE_REPORT=1`) says how many of them the host list held
+/// already.
+const FF_REPORT_EVERY: u64 = 1 << 20;
+
+/// Whether a fixed-function call the host list already holds is skipped:
+/// `LVINUX_FF_DEDUPE=0` makes every call, as before. 21.8% of the
+/// fixed-function calls in larp #1557 repeated what the list held, so Bodgy
+/// keeps this on by default (`BOGDY_FF_DEDUPE`, `crates/bogdy-gpu/src/draw.rs`
+/// and `docs/V12_SWITCHES.md:35` there), and CNF 54bf91a took the same
+/// cache without a switch. The switch here is the A/B handle: off makes
+/// every fixed-function call that reaches the cache, so it is the pre-cache
+/// calls plus the re-sends the pre-cache comparison in `sync_scissors`
+/// skipped (from `set_targets`, with the clamped rectangles unchanged) --
+/// extra calls that leave the list holding what it held, so no rendering
+/// effect.
+fn ff_dedupe() -> bool {
+    #[cfg(test)]
+    if let Some(on) = FF_FORCE.with(std::cell::Cell::get) {
+        return on;
+    }
+    crate::toggled!("LVINUX_FF_DEDUPE")
+}
+
+// The switch's value for this test thread, over the environment's: the
+// random-state test runs the same calls with the cache on and off.
+#[cfg(test)]
+thread_local! {
+    static FF_FORCE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// With the switch on, whether a call is skipped: only when the list is
+/// known to hold the state (`known`) and it is the same (`same`). With the
+/// switch off `known` is false, so every call is made.
+fn ff_skip(known: bool, same: impl FnOnce() -> bool) -> bool {
+    known && same()
+}
+
+/// The identity of a host list's current recording: its address and epoch
+/// ([`HostList::epoch`]). The epoch moves on [`HostList::reset`] **and** on
+/// [`HostList::changed_something`] — a texture transition, a twin or place
+/// copy, and `crate::mirror`'s pass, which sets its own fixed-function
+/// state. Keyed this way a call is skipped only for the recording that was
+/// told the value: a new list, or a recording whose epoch moved, holds none
+/// of it. The key over-invalidates (a texture transition forgets state the
+/// list still holds, and the skip counter sees the re-sends) but cannot
+/// under-invalidate: a stale "known" bit cannot outlive work that changed
+/// the list behind the cache's back, even where that work's own
+/// [`State::replay`] is missed. A reset-only generation would be finer, but
+/// it would have to trust every such writer to replay, and `HostList` has no
+/// such field; the epoch is the safe proxy until the writers can mark the
+/// cache directly.
+fn ff_id(list: &HostList) -> (usize, u64) {
+    (std::ptr::from_ref(list) as usize, list.epoch())
+}
+
+/// Whether two float sets are the same bit for bit: `-0.0` and `0.0` differ
+/// (the list would be left holding other bits), and a NaN equals the same
+/// NaN. `None` is either state never set or the default a `None` blend
+/// factor sets; the caller has the list known to hold one before comparing.
+const fn same_bits(a: Option<&[f32]>, b: Option<&[f32]>) -> bool {
+    let (Some(a), Some(b)) = (a, b) else {
+        return matches!((a, b), (None, None));
+    };
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i].to_bits() != b[i].to_bits() {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether two viewport sets are the same: count and every field, bit for
+/// bit.
+const fn same_viewports(a: &[D3D12_VIEWPORT], b: &[D3D12_VIEWPORT]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        let (x, y) = (&a[i], &b[i]);
+        if x.TopLeftX.to_bits() != y.TopLeftX.to_bits()
+            || x.TopLeftY.to_bits() != y.TopLeftY.to_bits()
+            || x.Width.to_bits() != y.Width.to_bits()
+            || x.Height.to_bits() != y.Height.to_bits()
+            || x.MinDepth.to_bits() != y.MinDepth.to_bits()
+            || x.MaxDepth.to_bits() != y.MaxDepth.to_bits()
+        {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether two scissor sets are the same: count and every edge.
+const fn rects_eq(a: &[RECT], b: &[RECT]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        let (x, y) = (&a[i], &b[i]);
+        if x.left != y.left || x.top != y.top || x.right != y.right || x.bottom != y.bottom {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// The host primitive topology a title topology is drawn as: the console's
+/// rectangle and triangle-fan/quad topologies become a triangle list, a line
+/// loop a line list (the four other console topologies are drawn through an
+/// index list [`console_indices`] makes), the rest keep their value.
+const fn host_topology(topology: u32) -> u32 {
+    match topology {
+        RECTANGLES | TRIANGLE_FAN | QUADS | QUAD_STRIP => 4,
+        LINE_LOOP => 2,
+        t => t,
+    }
+}
+
+/// Whether the title's topology was set and is `topology`: the cache's
+/// comparison for `FF_TOPOLOGY`. Equal title values mean the same host
+/// call, so a repeat is skipped.
+const fn same_topology(set: bool, kept: u32, topology: u32) -> bool {
+    set && kept == topology
+}
+
+/// Binds the null view of a root CBV/SRV whose title address has no host
+/// copy: the host signature makes these root descriptors (never tables), so
+/// the value set is the address itself, and 0 is its null view. Not binding
+/// anything would keep the previous address, which may since have been moved
+/// or freed.
+fn bind_null_root_view(list: &HostList, param: u32, compute: bool, srv: bool) {
+    #[cfg(test)]
+    NULL_ROOT_BINDS.with(|n| n.set(n.get() + 1));
+    // SAFETY: an open list; 0 is the null view of a root descriptor.
+    unsafe {
+        match (compute, srv) {
+            (false, false) => list.list.SetGraphicsRootConstantBufferView(param, 0),
+            (false, true) => list.list.SetGraphicsRootShaderResourceView(param, 0),
+            (true, false) => list.list.SetComputeRootConstantBufferView(param, 0),
+            (true, true) => list.list.SetComputeRootShaderResourceView(param, 0),
+        }
+    }
+}
+
+// Null root views bound, for the test below: the previous address must not
+// stay bound when the title's has no host copy.
+#[cfg(test)]
+thread_local! {
+    static NULL_ROOT_BINDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Fixed-function state onto the host list: [`State`] decides whether a
+/// call is needed (`LVINUX_FF_DEDUPE`) and these make it.
+pub(crate) fn primitive_topology(list: &HostList, topology: u32) {
+    // SAFETY: an open list.
+    unsafe {
+        list.list
+            .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host_topology(topology) as i32))
+    };
+}
+
 pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
     // SAFETY: an open list.
     unsafe { list.list.RSSetViewports(viewports) };
@@ -8514,11 +9555,21 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
         format!("DEPTH BOUNDS {min}..{max}")
     });
-    if crate::host::host().is_some_and(|h| h.depth_bounds())
-        && let Ok(l1) = list.list.cast::<ID3D12GraphicsCommandList1>()
-    {
+    if !crate::host::host().is_some_and(|h| h.depth_bounds()) {
+        return;
+    }
+    // The list was asked for this interface once, when it was made
+    // (`HostList::list7`), and `ID3D12GraphicsCommandList7` inherits
+    // `ID3D12GraphicsCommandList1`'s vtable, so `OMSetDepthBounds` costs no
+    // `QueryInterface` here (CNF 54bf91a keeps its `list7` the same way). A
+    // runtime old enough to support depth bounds but not the list7
+    // interface asks for the older one at each call, as before.
+    if let Some(list7) = list.list7() {
         // SAFETY: an open list on a device that supports depth bounds.
-        unsafe { l1.OMSetDepthBounds(min, max) };
+        unsafe { list7.OMSetDepthBounds(min, max) };
+    } else if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
+        // SAFETY: an open list on a device that supports depth bounds.
+        unsafe { list1.OMSetDepthBounds(min, max) };
     }
 }
 
@@ -8666,6 +9717,385 @@ mod tests {
         state.release_landed_slots();
         assert!(state.dynamic.is_empty(), "the list holds no slots after landing");
         assert_eq!(SLOT_RELEASE_CALLS.with(std::cell::Cell::get), 1, "one batched release, not one per range");
+    }
+
+    /// A reset list keeps no sample mask: the next draw binds the plain
+    /// pipeline variant, as after `ClearState`. Sabotage: without the reset's
+    /// `sample_mask = None` the mask outlives the reset and this stays
+    /// `Some(1)`.
+    #[test]
+    fn reset_forgets_the_sample_mask_with_the_rest_of_the_state() {
+        let mut state = State::default();
+        state.set_sample_mask(0x3);
+        assert_eq!(state.pixel_mask(), Some(1), "the mask leaves the other three samples out");
+        state.reset(std::ptr::null());
+        assert_eq!(state.sample_mask, None, "a reset list keeps no sample mask");
+        assert_eq!(state.pixel_mask(), None, "the next draw binds the unmasked variant");
+    }
+
+    /// A reset gives its dynamic slots back in one batched call, not one per
+    /// range (issue 4591). Sabotage: the per-range loop issues no call
+    /// through `release_slots` and the count below stays 0.
+    #[test]
+    fn reset_gives_its_dynamic_slots_back_in_one_release_call() {
+        let mut state = State::default();
+        state.dynamic = vec![(0x1000, 7, 16, 4), (0x1000, 7, 24, 1), (0x2000, 9, 32, 2)];
+        SLOT_RELEASE_CALLS.with(|n| n.set(0));
+        state.reset(std::ptr::null());
+        assert!(state.dynamic.is_empty(), "the list holds no slots after a reset");
+        assert_eq!(SLOT_RELEASE_CALLS.with(std::cell::Cell::get), 1, "one batched release, not one per range");
+    }
+
+    /// A render-target handle with no record still takes its slot: the live
+    /// targets after it must not move up into it. It is bound as the typed
+    /// null view. Sabotage: skipping the slot (the old `continue`) leaves
+    /// the key list empty, one slot short.
+    #[cfg(windows)]
+    #[test]
+    fn a_render_target_without_a_record_keeps_its_slot() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_RTV_DIMENSION_TEXTURE2D;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        let null = std::ptr::null();
+        let (list, allocator) = test_title_list(0, null);
+        // A handle into readable memory whose record tag is not an RTV's:
+        // `rtv_record` reads the slot the title passes back.
+        let slot = Box::new([0u8; 112]);
+        let handle = slot.as_ptr() as u64;
+        crate::list::with_state(list, |host_list, state| {
+            state.set_targets(host_list, &[handle], 0);
+            let bound = state.host_targets.as_ref().expect("the targets were restored");
+            assert_eq!(bound.keys.0.len(), 1, "the recordless handle keeps its slot");
+            assert_eq!(bound.colour.len(), 1, "one slot, not none");
+            assert!(bound.colour[0].0.is_none(), "a typed null view");
+            let desc = bound.colour[0].1.expect("a typed description");
+            assert_eq!(desc.Format, DXGI_FORMAT(28));
+            assert_eq!(desc.ViewDimension, D3D12_RTV_DIMENSION_TEXTURE2D);
+        });
+        assert_eq!(host.log_messages(), None, "the host accepted the null view");
+        test_release(list);
+        test_release(allocator);
+    }
+
+    /// A render target whose record exists but has neither a host copy nor a
+    /// description (the title made the view with `pDesc = NULL`) still takes
+    /// its slot, bound as the typed null placeholder. Sabotage: dropping it
+    /// (the old `if let Some(desc)`, which also lost the slot) leaves the
+    /// key list empty, one slot short.
+    #[cfg(windows)]
+    #[test]
+    fn a_render_target_without_a_host_copy_or_a_description_keeps_its_slot() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_RTV_DIMENSION_TEXTURE2D;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        let null = std::ptr::null();
+        let (list, allocator) = test_title_list(0, null);
+        // An RTV record as `create_rtv` writes one: the tag, `pDesc = NULL`
+        // (described 0), no resource (a null view) and no description words.
+        // `host_resource(0)` is None and `desc()` synthesizes nothing from
+        // it, so this is the "record, no copy, no description" corner.
+        let record: [u32; 10] = [u32::from_le_bytes(*b"vRTV"), 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let slot = Box::new(record);
+        let handle = slot.as_ptr() as u64;
+        crate::list::with_state(list, |host_list, state| {
+            state.set_targets(host_list, &[handle], 0);
+            let bound = state.host_targets.as_ref().expect("the targets were restored");
+            assert_eq!(bound.keys.0.len(), 1, "the description-less record keeps its slot");
+            assert_eq!(bound.colour.len(), 1, "one slot, not none");
+            assert!(bound.colour[0].0.is_none(), "a typed null view");
+            let desc = bound.colour[0].1.expect("a typed description");
+            assert_eq!(desc.Format, DXGI_FORMAT(28));
+            assert_eq!(desc.ViewDimension, D3D12_RTV_DIMENSION_TEXTURE2D);
+            assert_eq!(bound.keys.0[0], (0, (usize::MAX, [0; 7])), "the key names no record");
+        });
+        assert_eq!(host.log_messages(), None, "the host accepted the null view");
+        test_release(list);
+        test_release(allocator);
+    }
+
+    /// A root view whose title address has no host copy binds the null view:
+    /// the parameter must not keep the address it held before. Sabotage:
+    /// leaving the parameter alone (the old `continue`) makes no call and
+    /// the count stays 0.
+    #[cfg(windows)]
+    #[test]
+    fn a_root_view_without_a_host_copy_binds_the_null_view() {
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        let _ = host.log_messages();
+        let pipeline = test_root_cbv_pipeline();
+        let p = crate::pipeline::host_pipeline(pipeline).expect("the host made the root-CBV pipeline");
+        assert!(p.compute, "a compute pipeline");
+        assert_eq!(p.stages.len(), 1, "one stage");
+        assert_eq!(p.stages[0].root_cbvs.len(), 1, "the host signature holds the root CBV");
+        assert_eq!(p.stages[0].root_cbvs[0].slot, 0, "at slot 0");
+        let (list, allocator) = test_title_list(2, pipeline);
+        let _host_list = crate::list::host_list(list).expect("host list");
+        // A 64 KiB buffer whose mapped bytes stand in for title memory,
+        // registered as a title buffer: its address has a host copy, so the
+        // first bind puts a real address in the parameter.
+        let backing = crate::resource::test_buffer(0x10000);
+        let (bytes, size) = crate::resource::buffer_bytes(backing).expect("test buffer bytes");
+        let readable = bytes as u64;
+        let resource = 0x7e57;
+        crate::shadow::register(resource, readable, size);
+        // An address no host copy can exist for: adding the one byte looked
+        // up overflows (`shadow::lookup_buffer` answers no copy), so
+        // `root_view` returns None without depending on an allocation
+        // failing. 0, the null view, is what must be bound instead.
+        const UNBACKED: u64 = u64::MAX;
+        crate::list::with_state(list, |host_list, state| {
+            state.pipeline = pipeline as usize;
+            state.compute.resize(1, super::Root::None);
+            state.compute[0] = super::Root::View(readable);
+            assert!(state.bind(host_list, p, true), "the first bind");
+            super::NULL_ROOT_BINDS.with(|n| n.set(0));
+            state.compute[0] = super::Root::View(UNBACKED);
+            assert!(state.bind(host_list, p, true), "the second bind");
+            assert_eq!(
+                super::NULL_ROOT_BINDS.with(std::cell::Cell::get),
+                1,
+                "the root view without a host copy was given the null view, \
+                 not left carrying the address the first bind set"
+            );
+        });
+        crate::shadow::unregister(resource, readable);
+        assert_eq!(host.log_messages(), None, "the host accepted the null root view");
+        test_release(backing);
+        test_release(pipeline);
+        test_release(list);
+        test_release(allocator);
+    }
+
+    /// A root view the title never set binds the null view: the parameter
+    /// must not keep the address the previous recording left in it. A root
+    /// CBV is never a table (`crate::pipeline::host::bounded_root_srvs`
+    /// bounds root SRVs only), so it is the branch that used to `continue`
+    /// with nothing bound. Sabotage: the old bare `continue` makes no call
+    /// and the null-bind count stays 0.
+    ///
+    /// Needs a hardware adapter: it makes a translated root-CBV pipeline and
+    /// a host command list. Run it by name with `--ignored`.
+    ///
+    /// The siblings' `log_messages()` assertion is left out on purpose: the
+    /// debug layer's queue exists only in a `diagnostics` build with
+    /// `LVINUX_D3D12_DEBUG=1`, and without it `log_messages` has nothing to
+    /// read, so the assertion would pass vacuously. The null-bind count below
+    /// is this test's evidence.
+    #[cfg(windows)]
+    #[ignore = "requires a hardware D3D12 adapter; run it by name with --ignored"]
+    #[test]
+    fn a_root_view_the_title_never_set_binds_the_null_view() {
+        // As `indirect`'s ignored adapter tests: run it with an adapter or
+        // fail, never pass silently.
+        crate::host::host().expect("a hardware D3D12 adapter");
+        let pipeline = test_root_cbv_pipeline();
+        let p = crate::pipeline::host_pipeline(pipeline).expect("the host made the root-CBV pipeline");
+        assert!(p.compute, "a compute pipeline");
+        assert_eq!(p.stages.len(), 1, "one stage");
+        assert_eq!(p.stages[0].root_cbvs.len(), 1, "the host signature holds the root CBV");
+        assert_eq!(p.stages[0].root_cbvs[0].slot, 0, "at slot 0");
+        let (list, allocator) = test_title_list(2, pipeline);
+        let _host_list = crate::list::host_list(list).expect("host list");
+        crate::list::with_state(list, |host_list, state| {
+            state.pipeline = pipeline as usize;
+            // No root argument at slot 0: the title never set the view.
+            assert!(state.compute.is_empty(), "the state holds no root arguments");
+            super::NULL_ROOT_BINDS.with(|n| n.set(0));
+            assert!(state.bind(host_list, p, true), "the bind");
+            assert_eq!(
+                super::NULL_ROOT_BINDS.with(std::cell::Cell::get),
+                1,
+                "the unset root CBV was given the null view, not left carrying \
+                 the previous recording's address"
+            );
+        });
+        test_release(pipeline);
+        test_release(list);
+        test_release(allocator);
+    }
+
+    /// The unset-root-view branch of `bind` binds the null view for every
+    /// root descriptor that is not a bounded root SRV table: a root CBV and a
+    /// direct root SRV would otherwise keep the previous recording's address,
+    /// which may since have named freed or moved memory. The bind itself
+    /// needs a host command list, so this pins the branch's shape from the
+    /// source; `a_root_view_the_title_never_set_binds_the_null_view` drives
+    /// it on a rig. Sabotage: the old bare `continue` fails the call's
+    /// presence, and moving the call below the `if !tabled` block fails the
+    /// brace-matched containment below — the parameter would keep the
+    /// address the guard exists to replace.
+    #[test]
+    fn an_unset_root_view_always_binds_the_null_view() {
+        let source = include_str!("draw.rs");
+        // Split so this test's own source does not contain the message: the
+        // count can then require exactly one occurrence, the branch's.
+        let marker = ["a shader reads a root", " view the title did not set"].concat();
+        assert_eq!(
+            source.matches(&marker).count(),
+            1,
+            "the unset-root-view message is unique in the source"
+        );
+        let said = source.find(&marker).expect("the unset-root-view branch names itself");
+        let branch = &source[said..];
+        let end = branch.find("continue;").expect("the branch ends in a continue");
+        let branch = &branch[..end];
+        assert!(
+            branch.contains("if tabled && !self.root_srv_table(list, None, param, compute, false)"),
+            "the bounded-root-SRV table path, null on a table, stays in the branch: {branch}"
+        );
+        // The null bind must be inside the non-tabled guard's block, not
+        // merely after it: below the block the parameter keeps the previous
+        // recording's address the guard exists to replace. Braces matched
+        // from the guard's opening one, so a nested or later block cannot
+        // satisfy this.
+        let guard = branch
+            .find("if !tabled {")
+            .expect("the non-tabled path is guarded so the table path binds once");
+        let open = guard + branch[guard..].find('{').expect("the guard opens a block");
+        let mut depth = 0u32;
+        let mut close = None;
+        for (i, b) in branch.bytes().enumerate().skip(open) {
+            match b {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(i + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let close = close.expect("the guard closes its block");
+        let body = &branch[open + 1..close - 1];
+        assert!(
+            body.contains("bind_null_root_view"),
+            "the null bind is inside the `if !tabled` block, not below it: {branch}"
+        );
+    }
+
+    /// A synthesized table-of-strides root SRV whose view heap can never have
+    /// a host binds the null view: the parameter must not keep the address
+    /// the previous recording left in it. Sabotage: the old `once!` +
+    /// `continue` leaves the parameter alone and the null-bind count stays 0.
+    ///
+    /// The state holds a view heap of its own that lacks the shader-visible
+    /// flag, so `bind`'s lent-heap fallback (`descriptor::lent_heap`) stays
+    /// out and `heap_strides` stops at `Heap::host` (`None`): the null view
+    /// is what the slot gets. A shader-visible heap made and hosted here
+    /// stands in for the heap a test running in parallel materialises, the
+    /// state a filtered run does not have: without the state's own heap that
+    /// heap is lent to it and the slot gets its table of strides, which is
+    /// the old test's failure (`left: 0, right: 1`).
+    #[cfg(windows)]
+    #[test]
+    fn a_table_strides_slot_without_a_view_heap_binds_the_null_view() {
+        use crate::object::{IUNKNOWN, S_OK};
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        let _ = host.log_messages();
+        let pipeline = test_compute_container(&test_table_strides_bytes());
+        let p = crate::pipeline::host_pipeline(pipeline).expect("the host made the table-strides pipeline");
+        assert!(p.compute, "a compute pipeline");
+        assert!(
+            p.stages[0]
+                .root_srvs
+                .iter()
+                .any(|b| b.slot == lvinux_shader::emit::SLOT_TABLE_STRIDES),
+            "the host signature holds the table of strides"
+        );
+        // A view heap that can never have a host: the description has no
+        // shader-visible flag (`descriptor.rs`), so `Heap::host` answers
+        // `None` at the flag check and the heap is not in `SHADER_HEAPS`.
+        let plain_desc: [u32; 8] = [0, 1, 0, 0, 0, 0, 0, 0]; // views, 1 slot
+        let mut plain = std::ptr::null();
+        assert_eq!(
+            crate::descriptor::create_heap(std::ptr::null(), plain_desc.as_ptr().cast(), &IUNKNOWN, &mut plain),
+            S_OK
+        );
+        assert!(!crate::descriptor::heap(plain).samplers(), "a view heap");
+        assert!(
+            crate::descriptor::heap(plain).host().is_none(),
+            "a view heap that can never have a host"
+        );
+        // Shader-visible, its host made: what a parallel test's heap looks
+        // like to `lent_heap`. When a host can make one, the lent-heap
+        // hazard this test guards against is live.
+        let lent_desc: [u32; 8] = [0, 4, 1, 0, 0, 0, 0, 0]; // views, 4 slots
+        let mut lent = std::ptr::null();
+        assert_eq!(
+            crate::descriptor::create_heap(std::ptr::null(), lent_desc.as_ptr().cast(), &IUNKNOWN, &mut lent),
+            S_OK
+        );
+        if crate::descriptor::heap(lent).host().is_some() {
+            assert!(
+                crate::descriptor::lent_heap().is_some(),
+                "the hazard the state's own view heap neutralises"
+            );
+        }
+        let (list, allocator) = test_title_list(2, pipeline);
+        let _host_list = crate::list::host_list(list).expect("host list");
+        crate::list::with_state(list, |host_list, state| {
+            state.pipeline = pipeline as usize;
+            state.heaps[0] = plain as usize;
+            super::NULL_ROOT_BINDS.with(|n| n.set(0));
+            assert!(state.bind(host_list, p, true), "the bind");
+            assert_eq!(
+                super::NULL_ROOT_BINDS.with(std::cell::Cell::get),
+                1,
+                "the strides slot with no hostable view heap was given the null view, \
+                 not left carrying the address the previous recording set"
+            );
+        });
+        assert_eq!(host.log_messages(), None, "the host accepted the null root view");
+        crate::descriptor::test_release_heap(lent);
+        crate::descriptor::test_release_heap(plain);
+        test_release(pipeline);
+        test_release(list);
+        test_release(allocator);
+    }
+
+    /// The console topologies the host lacks expand to the lists it has: a
+    /// fan of n draws n-2 triangles, a loop n closing lines, a quad list
+    /// n/4 quads and a quad strip n/2-1. Pinned against the console's
+    /// primitive counts.
+    #[test]
+    fn console_topologies_expand_to_the_hosts_lists() {
+        use super::{
+            LINE_LOOP, QUAD_STRIP, QUADS, RECTANGLES, TRIANGLE_FAN, console_count, console_indices,
+        };
+        let fan = console_indices(TRIANGLE_FAN, 5, |i| i).expect("a fan is expanded");
+        assert_eq!(fan, [0, 1, 2, 0, 2, 3, 0, 3, 4], "three triangles from five vertices");
+        assert_eq!(console_count(TRIANGLE_FAN, 5), Some(9));
+        let lp = console_indices(LINE_LOOP, 4, |i| i).expect("a loop is expanded");
+        assert_eq!(lp, [0, 1, 1, 2, 2, 3, 3, 0], "four lines, the last closing");
+        assert_eq!(console_count(LINE_LOOP, 4), Some(8));
+        let quads = console_indices(QUADS, 4, |i| i).expect("a quad list is expanded");
+        assert_eq!(quads, [0, 1, 2, 0, 2, 3], "a quad is two triangles");
+        assert_eq!(console_count(QUADS, 8), Some(12));
+        let strip = console_indices(QUAD_STRIP, 6, |i| i).expect("a quad strip is expanded");
+        assert_eq!(strip, [0, 1, 2, 2, 1, 3, 2, 3, 4, 4, 3, 5], "two quads, four triangles");
+        assert_eq!(console_count(QUAD_STRIP, 6), Some(12));
+        // A direct draw's values start at its first vertex.
+        assert_eq!(console_indices(TRIANGLE_FAN, 3, |i| 100 + i).unwrap(), [100, 101, 102]);
+        // Fewer vertices than a primitive: an empty list, not a panic.
+        assert_eq!(console_indices(TRIANGLE_FAN, 2, |i| i).unwrap(), Vec::<u32>::new());
+        assert_eq!(console_indices(LINE_LOOP, 1, |i| i).unwrap(), Vec::<u32>::new());
+        assert_eq!(console_count(QUADS, 3), Some(0));
+        assert_eq!(console_indices(QUAD_STRIP, 3, |i| i).unwrap(), Vec::<u32>::new());
+        // A topology the host has is not expanded.
+        assert_eq!(console_indices(4, 6, |i| i), None);
+        assert_eq!(console_count(RECTANGLES, 6), None);
     }
 
     /// The transparent layer's miss program runs (glass reflections); only the opaque one is
@@ -9137,44 +10567,39 @@ mod tests {
     }
 
     /// A Wave32 compute shader that stores a literal to the buffer UAV at table slot 0.
+    /// A hand-built `ACCC` compute container of `code` (GFX10 dwords) and
+    /// `meta` ([`lvinux_shader::native::fspx_program`]'s kind 7 records).
     #[cfg(windows)]
-    fn test_store_pipeline(value: u32) -> crate::object::This {
-        use crate::object::{IUNKNOWN, S_OK, This};
-        let code = [
-            0xBE85_0380, // s_mov_b32 s5, 0
-            0xF408_0202, 0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
-            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
-            0x7E00_02FF, value, // v_mov_b32 v0, literal
-            0xE070_0000, 0x8002_0000, // buffer_store_dword v0, off, s[8:11], 0
-            0xBF81_0000, // s_endpgm
-        ];
-        let packet = [0u32, 0, 0, 0x0001_0001, 0x0010_0001, 0, 5 << 1];
-        let meta = [
-            0x403, 36, code.len() as u32, 0, 0, 0x0001_0440,
-            // Resource record: a 4-dword UAV in the table passed in s4.
-            0x41, 0x0303, 0, 0, 1, 0x0404, u32::MAX, 0,
-        ];
+    fn test_container_bytes(code: &[u32], meta: &[u32], rsrc2: u32) -> Vec<u8> {
+        let packet = [0u32, 0, 0, 0x0001_0001, 0x0010_0001, 0, rsrc2];
         let code_offset = 64 + size_of_val(&packet) as u32;
-        let meta_offset = code_offset + size_of_val(&code) as u32;
+        let meta_offset = code_offset + size_of_val(code) as u32;
         let directory = [
-            u32::from_le_bytes(*b"FSPX"), 1, 3, meta_offset + size_of_val(&meta) as u32,
+            u32::from_le_bytes(*b"FSPX"), 1, 3, meta_offset + size_of_val(meta) as u32,
             0, 64, size_of_val(&packet) as u32, 0,
-            6, code_offset, size_of_val(&code) as u32, 0,
-            7, meta_offset, size_of_val(&meta) as u32, 0,
+            6, code_offset, size_of_val(code) as u32, 0,
+            7, meta_offset, size_of_val(meta) as u32, 0,
         ];
         let part_size = directory[3];
         let header = [
             u32::from_le_bytes(*b"DXBC"), 0, 0, 0, 0, 1, 44 + part_size, 1, 36,
             u32::from_le_bytes(*b"ACCC"), part_size,
         ];
-        let bytes: Vec<_> = header
+        header
             .into_iter()
             .chain(directory)
             .chain(packet)
-            .chain(code)
-            .chain(meta)
+            .chain(code.iter().copied())
+            .chain(meta.iter().copied())
             .flat_map(u32::to_le_bytes)
-            .collect();
+            .collect()
+    }
+
+    /// A container, made into a compute pipeline through the crate's own
+    /// translator.
+    #[cfg(windows)]
+    fn test_compute_container(bytes: &[u8]) -> crate::object::This {
+        use crate::object::{IUNKNOWN, S_OK, This};
         #[repr(C)]
         struct ComputeDesc {
             root: This,
@@ -9206,6 +10631,116 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         pipeline
+    }
+
+    #[cfg(windows)]
+    fn test_store_pipeline(value: u32) -> crate::object::This {
+        let code = [
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202, 0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x7E00_02FF, value, // v_mov_b32 v0, literal
+            0xE070_0000, 0x8002_0000, // buffer_store_dword v0, off, s[8:11], 0
+            0xBF81_0000, // s_endpgm
+        ];
+        let meta = [
+            0x403, 36, code.len() as u32, 0, 0, 0x0001_0440,
+            // Resource record: a 4-dword UAV in the table passed in s4.
+            0x41, 0x0303, 0, 0, 1, 0x0404, u32::MAX, 0,
+        ];
+        test_compute_container(&test_container_bytes(&code, &meta, 5 << 1))
+    }
+
+    /// The same container with one 4-dword root CBV at slot 0 instead: the
+    /// `0x41` record's root type is `Descriptor` (1, a 64-bit address in
+    /// user dwords 4-5) and its kind `Cbv` (2), so the translator makes it
+    /// a host root parameter the title binds with a root view.
+    #[cfg(windows)]
+    fn test_root_cbv_bytes() -> Vec<u8> {
+        let code = [
+            // (Both halves of the address stay as user data gives them; the
+            // last two descriptor dwords are the constants the console
+            // builds around a root view.)
+            0xBE86_0380, // s_mov_b32 s6, 0
+            0xBE87_0380, // s_mov_b32 s7, 0
+            0xF420_0002, 0xFA00_0000, // s_buffer_load_dword s0, s[4:7], 0
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x7E00_0200, // v_mov_b32 v0, s0
+            0xD834_0000, 0x0000_0000, // ds_write_b32 v0, v0
+            0xBF81_0000, // s_endpgm
+        ];
+        let meta = [
+            0x403, 36, code.len() as u32, 0, 0, 0x0001_0440,
+            // Resource record: a 4-dword CBV whose 64-bit address is in s[4:5].
+            0x41, 0x0102, 0, 0, 1, 0x0404, u32::MAX, 0,
+        ];
+        // One 512-byte LDS granule (COMPUTE_PGM_RSRC2 bits 15-23) for the
+        // write that keeps the CBV read alive.
+        test_container_bytes(&code, &meta, (1 << 15) | (5 << 1))
+    }
+
+    #[cfg(windows)]
+    fn test_root_cbv_pipeline() -> crate::object::This {
+        test_compute_container(&test_root_cbv_bytes())
+    }
+
+    /// A compute shader that loads a 4-dword descriptor from the table at
+    /// root slot 0 (a `Table` root) and reads the typed buffer it names with
+    /// a d16 load: the translator asks for our `SLOT_TABLE_STRIDES` root SRV,
+    /// which the host binds from the view heap's table of strides and format
+    /// kinds. (A dword typed load reads the heap descriptor's own format and
+    /// asks for nothing; only the d16 path needs the view-kind bits.)
+    #[cfg(windows)]
+    fn test_table_strides_bytes() -> Vec<u8> {
+        let code = [
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202, 0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            // buffer_load_format_d16_xyzw v[2:3], v0, s[8:11], 0 idxen
+            0xE20C_2000, 0x8002_0200,
+            0xD834_0000, 0x0000_0200, // ds_write_b32 v0, v2
+            0xBF81_0000, // s_endpgm
+        ];
+        let meta = [
+            0x403, 36, code.len() as u32, 0, 0, 0x0001_0440,
+            // Resource record: an SRV in the table at root slot 0 (`t0`), a
+            // 4-dword buffer descriptor, user-data dword 4.
+            0x41, 0x0300, 0, 0, 1, 0x0404, u32::MAX, 0,
+        ];
+        // One 512-byte LDS granule (COMPUTE_PGM_RSRC2 bits 15-23) for the
+        // write that keeps the typed load alive.
+        test_container_bytes(&code, &meta, (1 << 15) | (5 << 1))
+    }
+
+    /// The hand-built root-CBV container reaches the translator as one root
+    /// CBV parameter at slot 0 (no table, no SRV, no UAV), the shape the
+    /// `bind` test drives.
+    #[cfg(windows)]
+    #[test]
+    fn a_hand_built_root_cbv_shader_translates_to_a_root_parameter() {
+        let bytes = test_root_cbv_bytes();
+        let host = lvinux_shader::emit::translate(&bytes).expect("the root-CBV shader translates");
+        assert_eq!(host.root_cbvs, [0], "one root CBV at slot 0");
+        assert!(host.root_srvs.is_empty(), "no root SRV");
+        assert!(host.root_uavs.is_empty(), "no root UAV");
+    }
+
+    /// The table-typed load asks for `SLOT_TABLE_STRIDES` (the metadata-only
+    /// table the host binds without uploading the buffers), not the bindless
+    /// `SLOT_STRIDES` sweep.
+    #[cfg(windows)]
+    #[test]
+    fn a_hand_built_table_typed_load_translates_with_the_table_strides_slot() {
+        let bytes = test_table_strides_bytes();
+        let host = lvinux_shader::emit::translate(&bytes).expect("the table-typed shader translates");
+        assert!(
+            host.root_srvs.contains(&lvinux_shader::emit::SLOT_TABLE_STRIDES),
+            "the table of strides is bound"
+        );
+        assert!(
+            !host.root_srvs.contains(&lvinux_shader::emit::SLOT_STRIDES),
+            "not the bindless table of strides"
+        );
     }
 
     #[cfg(windows)]
@@ -10378,5 +11913,783 @@ void cs(uint3 tid : SV_DispatchThreadID) {
         unsafe {
             VirtualFree(base as *mut _, 0, MEM_RELEASE);
         }
+    }
+}
+
+/// Fixed-function state dedupe (`LVINUX_FF_DEDUPE`) and the trap it must not
+/// fall into: a skipped call leaves the host list holding what the call would
+/// have set. The comparators are `const fn`, so [`COMPARES`] is evaluated by
+/// `cargo check` itself: with `same_viewports` forced to `true` the check
+/// fails, which is the sabotage run for this module. The random-sequence
+/// test runs the cache with the switch on and off and compares what the
+/// list would hold at every step; it needs a Windows test host (draw.rs is
+/// `#[cfg(windows)]`), where it needs no D3D12 device: no call is made.
+/// Its model must not compare with the production comparators: that made
+/// the test self-consistent with any too-coarse one (a field a comparator
+/// dropped was dropped on both sides and the test stayed green), so
+/// [`Held::same`] is an independent bit-for-bit fingerprint instead.
+/// `a_change_of_any_compared_field_is_made` pins every field of every
+/// compared value through the cache at run time — a const case would stop
+/// the build (E0080) instead and could not name the field that was lost.
+/// Under the documented experiment `LVINUX_SCISSOR_TEST=full` (draw.rs:943)
+/// every raw rect is widened to the full target before the cache compares,
+/// so two raw rects that differ in one edge clamp to the same host rect and
+/// a skip is correct. That test cannot pin the rect fields under the switch:
+/// it says so loudly and asserts the clamped behaviour instead, and the
+/// random test's scissor-edge coverage collapses to target-bounds changes;
+/// in the default environment both pin every rect edge. Same-length sets
+/// are pinned too: a pair of viewports (and of rects) that agrees at index 0
+/// and differs only at index 1 is stepped through the cache, and both pairs
+/// are in the random sequences, so a comparator that returns equal after the
+/// first element is red instead of passing on single-element sets. Under the
+/// switch the rect pair clamps to the same full-target elements (asserted
+/// loudly in that branch); the viewport pair is not clamped and discriminates
+/// in both modes. [`same_bits`]'s length term is unreachable at today's
+/// fixed-size call sites (`[f32; 4]`, `[f32; 2]`), so a direct test of
+/// unequal-length slices pins it rather than the cache.
+#[cfg(test)]
+mod ff_dedupe_tests {
+    use super::*;
+
+    const VP_A: D3D12_VIEWPORT = D3D12_VIEWPORT {
+        TopLeftX: 0.0,
+        TopLeftY: 0.0,
+        Width: 1920.0,
+        Height: 1080.0,
+        MinDepth: 0.0,
+        MaxDepth: 1.0,
+    };
+    const VP_B: D3D12_VIEWPORT = D3D12_VIEWPORT {
+        TopLeftX: 0.0,
+        TopLeftY: 0.0,
+        Width: 1280.0,
+        Height: 720.0,
+        MinDepth: 0.0,
+        MaxDepth: 1.0,
+    };
+    /// [`VP_A`] with exactly one field changed, so a comparator that drops
+    /// that field is caught: `a_change_of_any_compared_field_is_made` steps
+    /// each of these from [`VP_A`], and the random sequences draw from them.
+    const VP_LEFT: D3D12_VIEWPORT = D3D12_VIEWPORT {
+        TopLeftX: 64.0,
+        TopLeftY: 0.0,
+        Width: 1920.0,
+        Height: 1080.0,
+        MinDepth: 0.0,
+        MaxDepth: 1.0,
+    };
+    const VP_TOP: D3D12_VIEWPORT = D3D12_VIEWPORT {
+        TopLeftX: 0.0,
+        TopLeftY: 32.0,
+        Width: 1920.0,
+        Height: 1080.0,
+        MinDepth: 0.0,
+        MaxDepth: 1.0,
+    };
+    const VP_WIDTH: D3D12_VIEWPORT = D3D12_VIEWPORT {
+        TopLeftX: 0.0,
+        TopLeftY: 0.0,
+        Width: 1280.0,
+        Height: 1080.0,
+        MinDepth: 0.0,
+        MaxDepth: 1.0,
+    };
+    const VP_HEIGHT: D3D12_VIEWPORT = D3D12_VIEWPORT {
+        TopLeftX: 0.0,
+        TopLeftY: 0.0,
+        Width: 1920.0,
+        Height: 720.0,
+        MinDepth: 0.0,
+        MaxDepth: 1.0,
+    };
+    const VP_MIN_DEPTH: D3D12_VIEWPORT = D3D12_VIEWPORT {
+        TopLeftX: 0.0,
+        TopLeftY: 0.0,
+        Width: 1920.0,
+        Height: 1080.0,
+        MinDepth: 0.25,
+        MaxDepth: 1.0,
+    };
+    const VP_MAX_DEPTH: D3D12_VIEWPORT = D3D12_VIEWPORT {
+        TopLeftX: 0.0,
+        TopLeftY: 0.0,
+        Width: 1920.0,
+        Height: 1080.0,
+        MinDepth: 0.0,
+        MaxDepth: 0.75,
+    };
+    const RECT_A: RECT = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+    const RECT_B: RECT = RECT { left: 0, top: 0, right: 1280, bottom: 720 };
+    /// [`RECT_A`] with exactly one edge changed, likewise. ([`RECT_B`]
+    /// changes right and bottom together, so neither alone is pinned by it.)
+    const RECT_LEFT: RECT = RECT { left: 4, top: 0, right: 1920, bottom: 1080 };
+    const RECT_TOP: RECT = RECT { left: 0, top: 4, right: 1920, bottom: 1080 };
+    const RECT_RIGHT: RECT = RECT { left: 0, top: 0, right: 1280, bottom: 1080 };
+    const RECT_BOTTOM: RECT = RECT { left: 0, top: 0, right: 1920, bottom: 720 };
+    /// The rect `LVINUX_SCISSOR_TEST=full` widens every raw one to
+    /// (`State::clamped_scissors`'s `full`), before the target clamp.
+    const RECT_FULL: RECT = RECT { left: 0, top: 0, right: 16384, bottom: 16384 };
+
+    /// The comparisons, evaluated at check time: a comparator that says
+    /// "equal" for different values (or the reverse) fails here.
+    const COMPARES: () = {
+        assert!(same_viewports(&[VP_A], &[VP_A]));
+        assert!(!same_viewports(&[VP_A], &[VP_B]));
+        assert!(!same_viewports(&[VP_A], &[]));
+        assert!(rects_eq(&[RECT_A], &[RECT_A]));
+        assert!(!rects_eq(&[RECT_A], &[RECT_B]));
+        assert!(!rects_eq(&[RECT_A], &[]));
+        assert!(same_topology(true, 4, 4));
+        assert!(!same_topology(true, RECTANGLES, 4));
+        assert!(!same_topology(false, 4, 4));
+        assert!(host_topology(RECTANGLES) == 4);
+        assert!(host_topology(TRIANGLE_FAN) == 4);
+        assert!(host_topology(LINE_LOOP) == 2);
+        assert!(host_topology(QUADS) == 4);
+        assert!(host_topology(QUAD_STRIP) == 4);
+        assert!(host_topology(5) == 5);
+        assert!(same_bits(Some(&[0.0, 1.0]), Some(&[0.0, 1.0])));
+        assert!(!same_bits(Some(&[0.0]), Some(&[-0.0])));
+        assert!(same_bits(Some(&[f32::NAN]), Some(&[f32::NAN])));
+        assert!(!same_bits(None, Some(&[0.0])));
+        assert!(same_bits(None, None));
+    };
+
+    #[test]
+    fn comparisons_are_bitwise_and_counted() {
+        let () = COMPARES;
+        assert!(ff_skip(true, || true));
+        assert!(!ff_skip(false, || true));
+        assert!(!ff_skip(true, || false));
+    }
+
+    /// `same_bits` counts its elements: sets of different length are not the
+    /// same even when the shorter one matches the longer one's prefix. The
+    /// production call sites pass fixed-size arrays today (`[f32; 4]` for the
+    /// blend factor, `[f32; 2]` for depth bounds), so this term is
+    /// unreachable there; this pins it directly so it cannot be dropped
+    /// silently. A dropped term makes the first assertion fail (the prefix
+    /// compares equal); the second would index past the shorter slice.
+    #[test]
+    fn same_bits_does_not_ignore_a_length_difference() {
+        assert!(!same_bits(Some(&[0.0]), Some(&[0.0, 1.0])));
+        assert!(!same_bits(Some(&[0.0, 1.0]), Some(&[0.0])));
+    }
+
+    /// Every field of every compared value is pinned through the cache the
+    /// production comparators gate: a comparator that drops a field lets the
+    /// "changed value" call be skipped, and this panics with the field named.
+    /// (A const case like [`COMPARES`] would stop the build with E0080 and
+    /// name nothing; this runs under the harness, so it is the runtime pin.)
+    #[test]
+    fn a_change_of_any_compared_field_is_made() {
+        FF_FORCE.with(|f| f.set(Some(true)));
+        let id = (0x1000usize, 1u64);
+        for (field, want) in [
+            ("TopLeftX", VP_LEFT),
+            ("TopLeftY", VP_TOP),
+            ("Width", VP_WIDTH),
+            ("Height", VP_HEIGHT),
+            ("MinDepth", VP_MIN_DEPTH),
+            ("MaxDepth", VP_MAX_DEPTH),
+        ] {
+            let mut state = Box::<State>::default();
+            assert!(state.cache_viewports(id, &[VP_A]), "{field}: the first value is told");
+            assert!(!state.cache_viewports(id, &[VP_A]), "{field}: an equal value is skipped");
+            assert!(
+                state.cache_viewports(id, &[want]),
+                "{field}: a viewport that differs in {field} alone must be told"
+            );
+            assert!(!state.cache_viewports(id, &[want]), "{field}: the changed value is held after it");
+        }
+        // Same length, equal at index 0 and different at index 1 alone: a
+        // comparator that returns equal after the first element (or keeps
+        // the length guard and compares only element 0) skips this call and
+        // the model in the random test parts at that step. Viewports are not
+        // clamped by the scissor experiment, so this pair discriminates in
+        // both modes.
+        let mut state = Box::<State>::default();
+        assert!(state.cache_viewports(id, &[VP_A, VP_A]), "the equal two-viewport set is told");
+        assert!(!state.cache_viewports(id, &[VP_A, VP_A]), "the equal two-viewport set is skipped");
+        assert!(
+            state.cache_viewports(id, &[VP_A, VP_LEFT]),
+            "a two-viewport set equal at index 0 and different at index 1 must be told"
+        );
+        assert!(!state.cache_viewports(id, &[VP_A, VP_LEFT]));
+        // `LVINUX_SCISSOR_TEST=full` (the documented experiment above) widens
+        // every raw rect to the full target before `cache_scissors` compares,
+        // so two raw rects that differ in one edge clamp equal there and the
+        // skip is correct. The field pin can only discriminate with the
+        // switch off; with it on the run says so loudly and asserts the
+        // clamped behaviour instead, so the switch is never a silent skip.
+        if scissor_test() {
+            eprintln!(
+                "LVINUX_SCISSOR_TEST=full: the rect field pin is gated (every raw rect clamps \
+                 to the full target, so a one-edge change is correctly skipped); \
+                 ff_dedupe_tests' rect-edge coverage is reduced under this switch"
+            );
+            let mut state = Box::<State>::default();
+            state.scissors = vec![RECT_A];
+            assert!(state.cache_scissors(id, false), "under the switch, the first value is told");
+            assert_eq!(
+                state.host_scissors,
+                vec![RECT_FULL],
+                "under the switch, every raw rect is widened to the full target"
+            );
+            state.scissors = vec![RECT_LEFT];
+            assert!(
+                !state.cache_scissors(id, false),
+                "under the switch, a rect that differs in left alone clamps to the same rect and is skipped"
+            );
+            // A bound target changes the clamped rect, so the cache must be
+            // told even under the switch: the run still exercises the clamp.
+            state.target_bounds = Some((1280, 720));
+            assert!(
+                state.cache_scissors(id, false),
+                "under the switch, a bound target changes the clamped rect and is told"
+            );
+            assert_eq!(state.host_scissors, vec![RECT { left: 0, top: 0, right: 1280, bottom: 720 }]);
+            assert!(!state.cache_scissors(id, false), "the clamped value is held after it");
+            // The same-length pair whose second element differs alone: under
+            // the switch every raw rect widens to the full target, so both
+            // sets clamp to [full, full] and the skip is correct. This
+            // asserts the collapse instead of silently dropping the pair;
+            // the default branch below pins it with the switch off, where
+            // the later edge survives the clamp.
+            state.target_bounds = None;
+            state.scissors = vec![RECT_A, RECT_A];
+            assert!(state.cache_scissors(id, false), "under the switch, the two-rect set is told");
+            assert_eq!(
+                state.host_scissors,
+                vec![RECT_FULL, RECT_FULL],
+                "under the switch, both rects widen to the full target"
+            );
+            state.scissors = vec![RECT_A, RECT_LEFT];
+            assert!(
+                !state.cache_scissors(id, false),
+                "under the switch, a two-rect set equal at index 0 and different at index 1 clamps to the same pair and is skipped"
+            );
+        } else {
+            for (field, want) in [
+                ("left", RECT_LEFT),
+                ("top", RECT_TOP),
+                ("right", RECT_RIGHT),
+                ("bottom", RECT_BOTTOM),
+            ] {
+                let mut state = Box::<State>::default();
+                state.scissors = vec![RECT_A];
+                assert!(state.cache_scissors(id, false), "{field}: the first value is told");
+                assert!(!state.cache_scissors(id, false), "{field}: an equal value is skipped");
+                state.scissors = vec![want];
+                assert!(
+                    state.cache_scissors(id, false),
+                    "{field}: a rect that differs in {field} alone must be told"
+                );
+                assert!(
+                    !state.cache_scissors(id, false),
+                    "{field}: the changed value is held after it"
+                );
+            }
+            // Same length, equal at index 0 and different at index 1 alone:
+            // with the switch off the later edge survives the clamp, so the
+            // cache must tell the list; a comparator that compares only the
+            // first element skips this call.
+            let mut state = Box::<State>::default();
+            state.scissors = vec![RECT_A, RECT_A];
+            assert!(state.cache_scissors(id, false), "the equal two-rect set is told");
+            assert!(!state.cache_scissors(id, false), "the equal two-rect set is skipped");
+            state.scissors = vec![RECT_A, RECT_LEFT];
+            assert!(
+                state.cache_scissors(id, false),
+                "a two-rect set equal at index 0 and different at index 1 must be told"
+            );
+            assert!(!state.cache_scissors(id, false));
+        }
+        // `same_bits` compares every element, not just the first: a blend
+        // equal at index 0 and different later must be told. Indices 1 and 2
+        // are stepped alone as well: with only the index-3 case a comparator
+        // that read indices 0 and 3 (or a stride-3 loop) still passed.
+        for (field, want) in [
+            ("index 1", [0.0, 1.0, 0.0, 0.0]),
+            ("index 2", [0.0, 0.0, 1.0, 0.0]),
+            ("index 3", [0.0, 0.0, 0.0, 1.0]),
+        ] {
+            let mut state = Box::<State>::default();
+            assert!(
+                state.cache_blend_factor(id, Some(&[0.0, 0.0, 0.0, 0.0])),
+                "{field}: the first blend is told"
+            );
+            assert!(!state.cache_blend_factor(id, Some(&[0.0, 0.0, 0.0, 0.0])));
+            assert!(
+                state.cache_blend_factor(id, Some(&want)),
+                "a blend equal at every index but {field} must be told"
+            );
+            assert!(
+                !state.cache_blend_factor(id, Some(&want)),
+                "{field}: the changed blend is held after it"
+            );
+        }
+        let mut state = Box::<State>::default();
+        assert!(state.cache_depth_bounds(id, 0.0, 1.0));
+        assert!(!state.cache_depth_bounds(id, 0.0, 1.0));
+        assert!(
+            state.cache_depth_bounds(id, 0.0, 0.75),
+            "depth bounds equal at index 0 and different at index 1 must be told"
+        );
+        assert!(!state.cache_depth_bounds(id, 0.0, 0.75));
+        FF_FORCE.with(|f| f.set(None));
+    }
+
+    /// What the host list would hold: the value of a set whose cache said
+    /// the call must be made. A skipped call leaves it as it was.
+    #[derive(Clone, Default)]
+    struct Held {
+        viewports: Vec<D3D12_VIEWPORT>,
+        scissors: Vec<RECT>,
+        blend: Option<[f32; 4]>,
+        stencil: Option<u32>,
+        depth_bounds: Option<[f32; 2]>,
+        /// The host primitive topology the list holds (`None`: never set).
+        topology: Option<u32>,
+    }
+
+    impl Held {
+        /// The exact bits held, every field of every value: the oracle the
+        /// random test compares with, deliberately independent of the
+        /// production comparators ([`same_viewports`], [`rects_eq`],
+        /// [`same_bits`]). Reusing those made the test self-consistent with
+        /// any too-coarse comparator: a field one dropped was dropped on
+        /// both sides of the comparison and the test stayed green, so a
+        /// blend `[0.0, 0.0, 0.0, 0.0]` skipped against `[0.0, 0.0, 0.0,
+        /// 1.0]` would not have been seen.
+        fn bits(&self) -> Vec<u64> {
+            let mut out = Vec::new();
+            out.push(self.viewports.len() as u64);
+            for v in &self.viewports {
+                out.extend([
+                    u64::from(v.TopLeftX.to_bits()),
+                    u64::from(v.TopLeftY.to_bits()),
+                    u64::from(v.Width.to_bits()),
+                    u64::from(v.Height.to_bits()),
+                    u64::from(v.MinDepth.to_bits()),
+                    u64::from(v.MaxDepth.to_bits()),
+                ]);
+            }
+            out.push(self.scissors.len() as u64);
+            for r in &self.scissors {
+                out.extend([
+                    u64::from(r.left as u32),
+                    u64::from(r.top as u32),
+                    u64::from(r.right as u32),
+                    u64::from(r.bottom as u32),
+                ]);
+            }
+            match self.blend {
+                Some(b) => {
+                    out.push(1);
+                    out.extend(b.iter().map(|f| u64::from(f.to_bits())));
+                }
+                None => out.push(0),
+            }
+            match self.stencil {
+                Some(reference) => {
+                    out.push(1);
+                    out.push(u64::from(reference));
+                }
+                None => out.push(0),
+            }
+            match self.depth_bounds {
+                Some(b) => {
+                    out.push(1);
+                    out.extend(b.iter().map(|f| u64::from(f.to_bits())));
+                }
+                None => out.push(0),
+            }
+            match self.topology {
+                Some(topology) => {
+                    out.push(1);
+                    out.push(u64::from(topology));
+                }
+                None => out.push(0),
+            }
+            out
+        }
+
+        fn same(&self, other: &Held) -> bool {
+            self.bits() == other.bits()
+        }
+    }
+
+    fn viewport(width: f32) -> D3D12_VIEWPORT {
+        D3D12_VIEWPORT { Width: width, Height: width / 2.0, ..VP_A }
+    }
+
+    fn rect(right: i32) -> RECT {
+        RECT { left: 0, top: 0, right, bottom: right / 2 }
+    }
+
+    /// One random sequence of title fixed-function calls and list events,
+    /// with the cache on or off: the state the list would hold after every
+    /// step, and the number of calls the cache said to make.
+    fn sequence(seed: u64, dedupe: bool, steps: usize) -> (Vec<Held>, usize) {
+        FF_FORCE.with(|f| f.set(Some(dedupe)));
+        let mut state = Box::<State>::default();
+        let viewports = [
+            vec![],
+            vec![viewport(1920.0)],
+            vec![viewport(1920.0), viewport(640.0)],
+            vec![viewport(1280.0)],
+            vec![viewport(-0.0)],
+            vec![viewport(0.0)],
+            // [`VP_A`] and its one-field variants: a step between the two
+            // needs the call made even though every other field is equal.
+            // `VP_A` itself is needed here: `viewport()` takes the height
+            // from its width argument, so no `viewport(w)` is one field from
+            // the variants.
+            vec![VP_A],
+            vec![VP_LEFT],
+            vec![VP_TOP],
+            vec![VP_WIDTH],
+            vec![VP_HEIGHT],
+            vec![VP_MIN_DEPTH],
+            vec![VP_MAX_DEPTH],
+            // Same length, equal at index 0, different at index 1 alone: a
+            // comparator that returns after the first element skips the
+            // step between these two and the model parts there. Not clamped
+            // by `LVINUX_SCISSOR_TEST=full`, so the pair discriminates in
+            // both modes.
+            vec![VP_A, VP_A],
+            vec![VP_A, VP_LEFT],
+        ];
+        let scissors = [
+            vec![],
+            vec![rect(1920)],
+            vec![rect(640), rect(320)],
+            vec![rect(1280)],
+            vec![rect(1)],
+            vec![rect(1920), rect(1280)],
+            // [`RECT_A`] and its one-edge variants (`rect()` derives the
+            // bottom from the right, so `rect(1920)` is not `RECT_A`).
+            vec![RECT_A],
+            vec![RECT_LEFT],
+            vec![RECT_TOP],
+            vec![RECT_RIGHT],
+            vec![RECT_BOTTOM],
+            // Same shape for the scissor comparator: equal at index 0 and
+            // different at index 1 alone. Under `LVINUX_SCISSOR_TEST=full`
+            // every raw rect widens to the full target, so this pair clamps
+            // to identical elements there (the field test's switch branch
+            // asserts the collapse); with the switch off it is the
+            // later-edge discrimination `rects_eq` needs.
+            vec![RECT_A, RECT_A],
+            vec![RECT_A, RECT_LEFT],
+        ];
+        let blends = [
+            None,
+            Some([0.5, 0.5, 0.5, 0.5]),
+            Some([1.0, 1.0, 1.0, 1.0]),
+            Some([0.0, 0.0, 0.0, 1.0]),
+            Some([-0.0, 0.0, 0.0, 1.0]),
+            // Equal to `[0.0, 0.0, 0.0, 1.0]` at index 0 and different at
+            // index 3: a comparator that stops after the first element skips
+            // that step. The next two differ from it at index 1 and index 2
+            // alone, so a comparator that reads only indices 0 and 3 (or a
+            // stride-3 loop) skips one of those steps too.
+            Some([0.0, 0.0, 0.0, 0.0]),
+            Some([0.0, 1.0, 0.0, 1.0]),
+            Some([0.0, 0.0, 1.0, 1.0]),
+        ];
+        let stencils = [0u32, 1, 0x80];
+        let bounds = [
+            (0.0f32, 1.0f32),
+            (0.25, 0.75),
+            (-0.0, 1.0),
+            // Equal to the first at index 0, different at index 1.
+            (0.0, 0.75),
+        ];
+        // Host topologies that repeat, and console ones that share one.
+        let topologies = [1u32, 2, 3, 4, 5, RECTANGLES, TRIANGLE_FAN];
+        // The identity of the recording the state is recording into: a list
+        // cut moves to another list, a reset bumps the epoch in place.
+        let (mut list, mut epoch) = (0x1000usize, 1u64);
+        let mut rng = seed | 1;
+        let mut next = move || {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (rng >> 33) as usize
+        };
+        let mut held = Held::default();
+        let mut at_every_step = Vec::with_capacity(steps);
+        let mut made = 0usize;
+        for _ in 0..steps {
+            match next() % 27 {
+                0..=3 => {
+                    let want = viewports[next() % viewports.len()].clone();
+                    if state.cache_viewports((list, epoch), &want) {
+                        held.viewports = want;
+                        made += 1;
+                    }
+                }
+                4..=7 => {
+                    state.scissors = scissors[next() % scissors.len()].clone();
+                    if state.cache_scissors((list, epoch), false) {
+                        held.scissors = state.host_scissors.clone();
+                        made += 1;
+                    }
+                }
+                8..=9 => {
+                    let want = blends[next() % blends.len()];
+                    if state.cache_blend_factor((list, epoch), want.as_ref()) {
+                        held.blend = want;
+                        made += 1;
+                    }
+                }
+                10..=11 => {
+                    let want = stencils[next() % stencils.len()];
+                    if state.cache_stencil_ref((list, epoch), want) {
+                        held.stencil = Some(want);
+                        made += 1;
+                    }
+                }
+                12..=13 => {
+                    let (min, max) = bounds[next() % bounds.len()];
+                    if state.cache_depth_bounds((list, epoch), min, max) {
+                        held.depth_bounds = Some([min, max]);
+                        made += 1;
+                    }
+                }
+                // The title's list is cut at a wait: the new host list holds
+                // none of the title's state (and `State::replay` tells it
+                // again; the cache must not confuse the two recordings). A
+                // host list is made with a fresh globally unique epoch
+                // (`host.rs`'s `next_epoch` and `HostList`'s initializer), so
+                // the epoch moves here too: the address alone would let two
+                // cuts with no call between them come back to the
+                // `(address, epoch)` the cache still describes while this
+                // model emptied its list (seed 1, steps 3501-3503).
+                14 => {
+                    list = if list == 0x1000 { 0x2000 } else { 0x1000 };
+                    epoch += 1;
+                    held = Held::default();
+                }
+                // The same list is reopened: a new epoch, nothing held.
+                15 => {
+                    epoch += 1;
+                    held = Held::default();
+                }
+                // Work of ours left its own state on the list: `State::replay`
+                // re-sends the title's, and no call may be skipped until then.
+                16 => state.ff_known = 0,
+                17..=18 => {
+                    let want = topologies[next() % topologies.len()];
+                    if state.cache_topology((list, epoch), want) {
+                        held.topology = Some(host_topology(want));
+                        made += 1;
+                    }
+                }
+                // A rest draw of ours left `POINTLIST` (1) on the list
+                // (`mesh_rest::record`); `State::note_rests` clears the bit,
+                // so the next title topology is sent even when it repeats.
+                19 => {
+                    state.ff_known &= !FF_TOPOLOGY;
+                    held.topology = Some(1);
+                }
+                // A bound target changes the scissor clamp, as `targets_viewed`
+                // resends it (`State::sync_scissors`).
+                _ => {
+                    state.target_bounds = match next() % 4 {
+                        0 => None,
+                        n => Some(((n as i32) * 700, (n as i32) * 500)),
+                    };
+                    if state.cache_scissors((list, epoch), false) {
+                        held.scissors = state.host_scissors.clone();
+                        made += 1;
+                    }
+                }
+            }
+            at_every_step.push(held.clone());
+        }
+        FF_FORCE.with(|f| f.set(None));
+        (at_every_step, made)
+    }
+
+    /// The invariant the switch promises: a skipped call leaves the list
+    /// holding what the call would have set, so what the list holds at every
+    /// step is the same with the cache on and off. Under a compare that says
+    /// "equal" when it is not, the on-run skips a needed call and the two
+    /// states part at that step.
+    #[test]
+    fn random_sequences_leave_the_host_list_holding_the_same_state_with_the_cache_on_or_off() {
+        if scissor_test() {
+            eprintln!(
+                "LVINUX_SCISSOR_TEST=full: scissor-edge distinctions clamp away, including the \
+                 same-length two-rect pair that differs only at index 1 (both elements widen to \
+                 the full target); this run's scissor coverage is target-bounds changes only \
+                 (the rect edges are pinned in the default environment)"
+            );
+        }
+        for seed in 1..=8 {
+            let (off, made_off) = sequence(seed, false, 5000);
+            let (on, made_on) = sequence(seed, true, 5000);
+            assert_eq!(off.len(), on.len());
+            for (i, (a, b)) in off.iter().zip(&on).enumerate() {
+                assert!(a.same(b), "seed {seed}, step {i}: cache on and off differ");
+            }
+            assert!(made_on < made_off, "seed {seed}: {made_on} calls on, {made_off} off");
+        }
+    }
+
+    #[test]
+    fn first_call_on_a_recording_is_made_and_the_same_value_after_it_is_skipped() {
+        FF_FORCE.with(|f| f.set(Some(true)));
+        let mut state = Box::<State>::default();
+        let (a, b) = ((0x1000usize, 1u64), (0x2000usize, 1u64));
+        assert!(state.cache_viewports(a, &[VP_A]), "a new list is told");
+        assert!(!state.cache_viewports(a, &[VP_A]), "the same value is skipped");
+        assert!(state.cache_viewports(b, &[VP_A]), "another list is told, though the value repeats");
+        assert!(state.cache_viewports((0x1000, 2), &[VP_A]), "a reset recording is told");
+        assert!(state.cache_viewports((0x1000, 2), &[VP_B]), "a different value is made");
+        assert!(!state.cache_viewports((0x1000, 2), &[VP_B]));
+        FF_FORCE.with(|f| f.set(None));
+    }
+
+    #[test]
+    fn topology_is_sent_again_when_a_rest_draw_left_point_list() {
+        FF_FORCE.with(|f| f.set(Some(true)));
+        let mut state = Box::<State>::default();
+        let id = (0x1000usize, 1u64);
+        assert!(state.cache_topology(id, 4), "a new list is told");
+        assert!(!state.cache_topology(id, 4), "the same title topology is skipped");
+        assert!(state.cache_topology(id, RECTANGLES), "another title topology is made");
+        assert!(!state.cache_topology(id, RECTANGLES));
+        // `State::note_rests` after a `Mode::Draw` rest: the list holds
+        // `POINTLIST` (1), whatever the title set before.
+        state.ff_known &= !FF_TOPOLOGY;
+        assert!(state.cache_topology(id, RECTANGLES), "the rest draw's POINTLIST is replaced");
+        assert!(!state.cache_topology(id, RECTANGLES));
+        FF_FORCE.with(|f| f.set(None));
+    }
+
+    #[test]
+    fn topology_is_skipped_only_for_the_recording_that_was_told() {
+        FF_FORCE.with(|f| f.set(Some(true)));
+        let mut state = Box::<State>::default();
+        let (a, b) = ((0x1000usize, 1u64), (0x2000usize, 1u64));
+        assert!(state.cache_topology(a, 4), "a new list is told");
+        assert!(!state.cache_topology(a, 4), "the same title topology is skipped");
+        assert!(state.cache_topology(b, 4), "another list is told, though the value repeats");
+        assert!(state.cache_topology((0x1000, 2), 4), "a reset recording is told");
+        assert!(!state.cache_topology((0x1000, 2), 4));
+        assert!(state.cache_topology((0x1000, 2), 5), "a changed topology is sent");
+        assert!(!state.cache_topology((0x1000, 2), 5));
+        FF_FORCE.with(|f| f.set(None));
+    }
+
+    #[test]
+    fn console_topologies_that_share_a_host_value_are_still_told_apart() {
+        FF_FORCE.with(|f| f.set(Some(true)));
+        let mut state = Box::<State>::default();
+        let id = (0x1000usize, 1u64);
+        assert!(state.cache_topology(id, RECTANGLES), "a new list is told");
+        assert!(!state.cache_topology(id, RECTANGLES), "the same title topology is skipped");
+        // `host_topology` draws both as a triangle list, but `State::topology`
+        // must keep the title's value: a rectangle pipeline's geometry stage
+        // is drawn differently from a fan's, so the title value is the one
+        // compared and a change of it is sent.
+        assert!(state.cache_topology(id, TRIANGLE_FAN), "the title value changed");
+        assert_eq!(state.topology, TRIANGLE_FAN);
+        assert!(!state.cache_topology(id, TRIANGLE_FAN));
+        FF_FORCE.with(|f| f.set(None));
+    }
+
+    /// `State::replay` after a list cut: the new host list is told every
+    /// state kept here and the cache knows it holds them, so the title's
+    /// next repeated call is skipped. No target is bound, so this exercises
+    /// the identity and the marks rather than `targets.restore`'s sends
+    /// (one bound is in `scissor_clamp_tests`'s replay). On a machine with
+    /// no D3D12 host (`crate::host::host()` is `None`: a bare wine runner)
+    /// it prints `no D3D12 host; skipped` and returns, the loud skip
+    /// `descriptor/host.rs`'s device tests make, so the bare run's green
+    /// cannot hide a vacuous test.
+    #[test]
+    fn replay_marks_every_state_it_sends_as_held_on_the_new_list() {
+        let Some(host) = crate::host::host() else {
+            // The bare-runner contract (`cargo test` on a machine with no
+            // device): return early, but say so, as `descriptor/host.rs`'s
+            // device tests do.
+            eprintln!("no D3D12 host; skipped");
+            return;
+        };
+        FF_FORCE.with(|f| f.set(Some(true)));
+        let mut state = Box::<State>::default();
+        let first = host.new_list().expect("host list");
+        state.set_topology(&first, 4);
+        state.set_viewports(&first, &[VP_A]);
+        state.set_scissors(&first, &[RECT_A]);
+        state.set_blend_factor(&first, Some(&[0.5; 4]));
+        state.set_stencil_ref(&first, 1);
+        state.set_depth_bounds(&first, 0.25, 0.75);
+        first.close();
+
+        let second = host.new_list().expect("second host list");
+        state.replay(&second);
+        assert_eq!(state.ff_list, ff_id(&second), "the identity of the replayed-into list");
+        let all = FF_TOPOLOGY | FF_VIEWPORTS | FF_SCISSORS | FF_BLEND | FF_STENCIL | FF_BOUNDS;
+        assert_eq!(state.ff_known & all, all, "replay sends and marks every state");
+        let (calls, skipped) = (state.ff_calls, state.ff_skipped);
+        state.set_topology(&second, 4);
+        state.set_viewports(&second, &[VP_A]);
+        assert_eq!(state.ff_calls, calls + 2);
+        assert_eq!(state.ff_skipped, skipped + 2, "what replay sent is held");
+        state.set_topology(&second, 5);
+        assert_eq!(state.ff_calls, calls + 3);
+        assert_eq!(state.ff_skipped, skipped + 2, "a changed topology is sent");
+        second.close();
+        FF_FORCE.with(|f| f.set(None));
+    }
+
+    #[test]
+    fn empty_updates_are_sent_only_while_the_list_is_not_known_to_hold_none() {
+        FF_FORCE.with(|f| f.set(Some(true)));
+        let mut state = Box::<State>::default();
+        let id = (0x1000usize, 1u64);
+        // The first empty update is made (`CNF 54bf91a`: always), the next
+        // is redundant: the list already holds no viewport.
+        assert!(state.cache_viewports(id, &[]));
+        assert!(!state.cache_viewports(id, &[]));
+        assert!(state.cache_scissors(id, false));
+        assert!(!state.cache_scissors(id, false));
+        // A non-empty value followed by empty: empty must be told.
+        assert!(state.cache_viewports(id, &[VP_A]));
+        assert!(state.cache_viewports(id, &[]));
+        assert!(!state.cache_viewports(id, &[]));
+        state.scissors = vec![RECT_A];
+        assert!(state.cache_scissors(id, false));
+        state.scissors.clear();
+        assert!(state.cache_scissors(id, false), "the list must be told empty");
+        assert!(!state.cache_scissors(id, false));
+        FF_FORCE.with(|f| f.set(None));
+    }
+
+    #[test]
+    fn a_replay_send_forces_the_call_even_when_the_value_is_equal() {
+        FF_FORCE.with(|f| f.set(Some(true)));
+        let mut state = Box::<State>::default();
+        let id = (0x1000usize, 1u64);
+        state.scissors = vec![RECT_A];
+        assert!(state.cache_scissors(id, false));
+        assert!(!state.cache_scissors(id, false), "equal and held: skipped");
+        // `State::replay` sends every cached state to the list afresh.
+        assert!(state.cache_scissors(id, true), "forced: sent though equal");
+        assert!(!state.cache_scissors(id, false));
+        FF_FORCE.with(|f| f.set(None));
+    }
+
+    #[test]
+    fn every_call_counts_as_sent_or_skipped() {
+        let mut state = Box::<State>::default();
+        state.ff_note(true);
+        state.ff_note(false);
+        state.ff_note(false);
+        assert_eq!((state.ff_calls, state.ff_skipped), (3, 2));
     }
 }

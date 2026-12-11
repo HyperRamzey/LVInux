@@ -54,6 +54,7 @@ use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
 mod gpu_only;
+mod place_move;
 mod sparse;
 
 /// Number of page-stripes for [`Shadow::merging`]. Must be a power of two <= 64.
@@ -402,7 +403,18 @@ enum Arena {
 /// range holds its piece (before: never).
 pub(crate) fn cards() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LVINUX_CARD_BUFFERS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LVINUX_CARD_BUFFERS").is_none_or(|v| v != "0");
+        // The buffers made ahead (`crate::ahead`) are only started from the
+        // first title buffer that gets a card copy (`card_room_for`), so with
+        // the copies off that switch has nothing to start: say it once.
+        if !on && std::env::var_os("LVINUX_BUFFERS_AHEAD").is_some() {
+            tracing::warn!(
+                "LVINUX_BUFFERS_AHEAD is set but LVINUX_CARD_BUFFERS=0: no buffers are made ahead; each is made when it is asked for"
+            );
+        }
+        on
+    })
 }
 
 /// Default `(min_mb, max_mb)` for [`card_limits`] chosen from the adapter's
@@ -546,17 +558,52 @@ static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// went on being kept (616 MB to the end of the run). So now: the texture
 /// queue also keeps room for the targets (`resource::targets_room_kept`),
 /// a copy is made up to 97 hundredths of the budget (its room was kept),
-/// and the room of a copy turned down is given up ([`CARD_REFUSED`]).
+/// and the room of a copy turned down is given up ([`CARD_GIVEN_UP`]).
+///
+/// A copy turned down is not always asked for once: the placeline mover
+/// ([`place_move`], `LVINUX_PLACE_MOVE`) asks again every frame a copy is
+/// hot, and a copy it turns down for want of room is still wanted — its
+/// room has to stay kept, or the mover's own refusals would take the room
+/// it is about to use. So only the ask that creates a copy gives room up,
+/// and only until something places the copy after all
+/// ([`reclaim_given_up`]). Counting every refusal instead made an
+/// oscillation around the line permanent: bytes × frames fell out of the
+/// room kept while the card's use never moved.
 fn card_room_kept_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LVINUX_CARD_ROOM_FOR_BUFFERS").is_none_or(|v| v != "0"))
 }
 
 /// Title buffers big enough for a copy in the card's memory that were
-/// turned down for want of room, since the start, and their bytes: their
-/// copies stay in the PC's memory for as long as the title keeps the
-/// buffers, so no room is kept for them any more.
+/// turned down for want of room, since the start, and their bytes: counted
+/// and reported, never deducted — what the room kept subtracts is
+/// [`CARD_GIVEN_UP`].
 static CARD_REFUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The refusals counted in [`CARD_REFUSED`] since [`card_stats`] last took
+/// them: the gauge a refusal line reports, so what it says about lately is
+/// not a number that only grows.
+static CARD_REFUSED_LATELY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Room given up for copies that the ask creating them refused a side on
+/// the card (`lookup` asks once) and that so will not come unless
+/// [`place_move`] places them: by title address, the copy's bytes. A live
+/// set, not a running total — a copy placed after all takes its bytes back
+/// ([`reclaim_given_up`]), and a new copy registered at an address clears
+/// what an old one left ([`clear_given_up`]). The sum is
+/// [`CARD_GIVEN_UP`].
+static GIVEN_UP: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+/// [`GIVEN_UP`]'s sum, which [`card_room_kept`] reads without its lock.
+static CARD_GIVEN_UP: AtomicU64 = AtomicU64::new(0);
+
+/// The room kept for copies not made yet, from the limit, the bytes of the
+/// copies on the card and the room given up: the two subtracted never
+/// overlap, so a copy is counted once whether it is on the card, was
+/// refused for good, or may still be asked for.
+fn room_kept_from(limit: u64, held: u64, given_up: u64) -> u64 {
+    limit.saturating_sub(held.saturating_add(given_up))
+}
 
 /// The bytes of the card's memory the texture queue leaves free for card
 /// copies of title buffers not made yet ([`card_room_kept_on`]): 0 with
@@ -571,7 +618,83 @@ pub(crate) fn card_room_kept() -> u64 {
     // no texture was made any more with 5 GB of the card free (session
     // play-1125-0127: 1,453 passes refused, the ground and people black).
     const SEEN: u64 = 1 << 30;
-    card_limits().1.min(SEEN).saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed))
+    room_kept_from(
+        card_limits().1.min(SEEN),
+        CARD_BYTES[0].load(Ordering::Relaxed),
+        CARD_GIVEN_UP.load(Ordering::Relaxed),
+    )
+}
+
+/// One refusal for want of room: the lifetime counts the log line names
+/// when the ask is the one that creates a copy (`retry` false), and always
+/// the gauge since the last frame line ([`CARD_REFUSED_LATELY`]) — the
+/// placeline mover's retry comes every frame a copy is hot, and a line for
+/// it every thirty-two frames would be noise. Neither count is room: a copy
+/// the mover turns down is still wanted and keeps its room, and the ask
+/// that creates one gives it up by address ([`note_side`]). Returns the
+/// lifetime count and bytes (0 and 0 for a retry).
+fn note_refused(bytes: u64, retry: bool) -> (u64, u64) {
+    let (mut n, mut total) = (0, 0);
+    if !retry {
+        n = CARD_REFUSED[0].fetch_add(1, Ordering::Relaxed) + 1;
+        total = CARD_REFUSED[1].fetch_add(bytes, Ordering::Relaxed) + bytes;
+    }
+    CARD_REFUSED_LATELY[0].fetch_add(1, Ordering::Relaxed);
+    CARD_REFUSED_LATELY[1].fetch_add(bytes, Ordering::Relaxed);
+    (n, total)
+}
+
+/// The room account of a copy the ask that creates it left without a side
+/// on the card (`lookup` asks once): the room the texture queue kept for it
+/// is given up ([`note_given_up_in`]) until [`place_move`] places it. The
+/// mover never comes here — a copy it turns down for want of room is still
+/// wanted, and asking again next frame must not give its room up.
+fn note_side(start: u64, size: u64) {
+    note_given_up_in(&GIVEN_UP, &CARD_GIVEN_UP, start, size)
+}
+
+/// Gives up `bytes` of room for the copy at `start`: it has no side on the
+/// card, and the ask that creates copies does not come again. A second
+/// refusal at the same address (a new copy registered there) replaces the
+/// first's bytes rather than adding to them ([`note_side`] is the only
+/// caller for the live statics; the tests call it with their own).
+fn note_given_up_in(given: &Mutex<Vec<(u64, u64)>>, given_bytes: &AtomicU64, start: u64, bytes: u64) {
+    let mut map = given.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, was)) = map.iter_mut().find(|(s, _)| *s == start) {
+        let was = std::mem::replace(was, bytes);
+        // (The sum follows the entry, down as well as up.)
+        if bytes >= was {
+            given_bytes.fetch_add(bytes - was, Ordering::Relaxed);
+        } else {
+            given_bytes.fetch_sub(was - bytes, Ordering::Relaxed);
+        }
+        return;
+    }
+    map.push((start, bytes));
+    given_bytes.fetch_add(bytes, Ordering::Relaxed);
+}
+
+/// Takes back what [`note_side`] gave up for `start`: the copy it was
+/// refused for is on the card after all, or a new copy is being made at
+/// that address. Its bytes now count in [`CARD_BYTES`] (or not at all), and
+/// counting them twice would keep room for a copy that was made.
+fn clear_given_up(start: u64) {
+    clear_given_up_in(&GIVEN_UP, &CARD_GIVEN_UP, start)
+}
+
+fn clear_given_up_in(given: &Mutex<Vec<(u64, u64)>>, given_bytes: &AtomicU64, start: u64) {
+    let mut map = given.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(at) = map.iter().position(|(s, _)| *s == start) else {
+        return;
+    };
+    let (_, bytes) = map.swap_remove(at);
+    given_bytes.fetch_sub(bytes, Ordering::Relaxed);
+}
+
+/// [`clear_given_up`] for a copy the placeline mover has placed: the room
+/// it was refused at creation is room it now holds ([`place_move`]).
+pub(super) fn reclaim_given_up(start: u64) {
+    clear_given_up(start)
 }
 
 /// The copies in the card's memory.
@@ -638,6 +761,11 @@ pub(crate) fn card_stats() -> [u64; 10] {
         + ARENA_CARD_BYTES.load(Ordering::Relaxed)
         + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
     out[9] = CARD_BYTES[1].load(Ordering::Relaxed);
+    // The refusals since the last frame line, taken by the line that reports
+    // them ([`CARD_REFUSED_LATELY`]); the room kept subtracts the live set
+    // ([`CARD_GIVEN_UP`]), never this.
+    CARD_REFUSED_LATELY[0].store(0, Ordering::Relaxed);
+    CARD_REFUSED_LATELY[1].store(0, Ordering::Relaxed);
     // (Nothing while no window is made tile by tile; at most one line in
     // five seconds, though the frame line asks every frame.)
     sparse::line();
@@ -654,9 +782,11 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// A buffer of `size` bytes in the card's memory for a title buffer's
 /// copy, if the copy is to be there: [`cards`] is on, the size is within
 /// [`card_limits`] and below 1 GiB (the compare counts in 32 bits), and the
-/// host has what it takes (`Host::card_ready`).
+/// host has what it takes (`Host::card_ready`). A copy this turns down has
+/// no side on the card, and the ask that creates it gives its room up
+/// ([`note_side`]): that ask does not come again.
 fn card_for(size: u64) -> Option<ID3D12Resource> {
-    let there = card_room_for(size);
+    let there = card_room_for(size, false);
     if there.is_some() || !card_all() || size >= 1 << 30 {
         return there;
     }
@@ -697,7 +827,8 @@ fn reserve_card_copy_bytes(bytes: &AtomicU64, size: u64, most: u64) -> bool {
 }
 
 /// Whether a title buffer's copy of `size` bytes is to have a device-local side, before one is
-/// allocated ([`card_room_for`]): exactly the checks `card_for` makes, without allocating. `Err`
+/// allocated ([`card_room_for`]): exactly the checks `card_for` makes, without
+/// allocating or giving room up. `Err`
 /// is why not: the copy then stays in system memory (or gets `LVINUX_CARD_ALL`'s second side),
 /// counted in [`crate::residency`].
 fn card_admission(size: u64) -> Result<(), crate::residency::Fallback> {
@@ -717,7 +848,7 @@ fn card_admission(size: u64) -> Result<(), crate::residency::Fallback> {
     }
     let hundredths = if card_room_kept_on() { 97 } else { 80 };
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 100 * hundredths
+        && used + size > crate::card_guard::copy_ceiling(budget, hundredths)
     {
         return Err(Fallback::Budget);
     }
@@ -727,8 +858,10 @@ fn card_admission(size: u64) -> Result<(), crate::residency::Fallback> {
     Ok(())
 }
 
-/// [`card_for`] in the card's own memory.
-fn card_room_for(size: u64) -> Option<ID3D12Resource> {
+/// [`card_for`] in the card's own memory: `retry` is the placeline mover
+/// asking for a copy it means to place again, counted apart in the log
+/// ([`note_refused`]); the ask that creates the copy passes false.
+fn card_room_for(size: u64, retry: bool) -> Option<ID3D12Resource> {
     if !cards() {
         return None;
     }
@@ -751,25 +884,28 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     // free, and the copy may go up to the queue's own line.)
     let hundredths = if card_room_kept_on() { 97 } else { 80 };
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 100 * hundredths
+        && used + size > crate::card_guard::copy_ceiling(budget, hundredths)
     {
         // Said, with the numbers it was decided by: run 193 made 31 copies
         // of 95 and no line named the others. The first 64, then every
         // 32nd.
-        let n = CARD_REFUSED[0].fetch_add(1, Ordering::Relaxed) + 1;
-        let bytes = CARD_REFUSED[1].fetch_add(size, Ordering::Relaxed) + size;
-        if n <= 64 || n.is_multiple_of(32) {
+        let (n, bytes) = note_refused(size, retry);
+        if !retry && (n <= 64 || n.is_multiple_of(32)) {
             tracing::info!(
                 "no card copy for a title buffer of {} KiB: the card has {} MB in use of a budget of {} MB and a copy is made up to \
-                 {} MB; the copies made hold {} MB of at most {} MB; {} buffers turned down so far ({} MB), frame {}",
+                 {} MB; the copies made hold {} MB of at most {} MB; {} buffers turned down so far ({} MB), {} since the last frame \
+                 line ({} MB), {} MB given up, frame {}",
                 size >> 10,
                 used >> 20,
                 budget >> 20,
-                (budget / 100 * hundredths) >> 20,
+                crate::card_guard::copy_ceiling(budget, hundredths) >> 20,
                 CARD_BYTES[0].load(Ordering::Relaxed) >> 20,
                 most >> 20,
                 n,
                 bytes >> 20,
+                CARD_REFUSED_LATELY[0].load(Ordering::Relaxed),
+                CARD_REFUSED_LATELY[1].load(Ordering::Relaxed) >> 20,
+                CARD_GIVEN_UP.load(Ordering::Relaxed) >> 20,
                 crate::frame::current()
             );
         }
@@ -1895,9 +2031,12 @@ pub(crate) fn relay() -> bool {
 static PREPARED: AtomicU64 = AtomicU64::new(0);
 
 /// A submission's preparing begins (`crate::host`, under the submission
-/// lock).
+/// lock). The placeline mover runs here too: under the submission lock and
+/// before this flight is planned, as the fork's `mover` does (skuza-oss/vodka
+/// `crates/larp-gpu/src/cardmem/placeline.rs:79-80`).
 pub(crate) fn preparing(number: u64) {
     PREPARED.store(number, Ordering::Relaxed);
+    place_move::mover();
 }
 
 /// With [`relay`]: the number of the last send of changed ranges to the
@@ -9510,7 +9649,13 @@ fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
     // Whoever takes the map to let a copy go that nobody holds finds it held
     // now, or had counted before: then it is not handed out.
     std::sync::atomic::fence(Ordering::SeqCst);
-    (BUFFERS_CHANGED.load(Ordering::SeqCst) == changed).then_some(shadow)
+    if BUFFERS_CHANGED.load(Ordering::SeqCst) != changed {
+        return None;
+    }
+    // A bind asked for it: the frame goes to the placeline mover, which may
+    // give a copy that fell back to the PC's memory a side on the card.
+    place_move::note_recent(&shadow);
+    Some(shadow)
 }
 
 /// Remembers an answer given while `changed` was the count.
@@ -9891,6 +10036,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
         match find_buffer(&state.map, state.max_size(), address, end).and_then(|k| state.map.get(&k)) {
             // The copy is made already (nearly always).
             Some(Entry { shadow: Some(shadow), .. }) => {
+                place_move::note_recent(shadow);
                 if quick {
                     // (Nobody changes the map while this lock is held.)
                     remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
@@ -9912,6 +10058,9 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
     };
     if entry.shadow.is_none() {
         let len = entry.end - key.0;
+        // A new copy at this address: whatever an earlier one there gave
+        // room up for is not this copy's ([`clear_given_up`]).
+        clear_given_up(key.0);
         // The heap's feed (`crate::host::heapfeed`, `LVINUX_HEAP_FEED=1`):
         // the title's graphics heap is one buffer in the card's memory,
         // fed from title memory as the title announces each range. Its copy
@@ -9983,9 +10132,21 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
             entry.shadow = Some(shadow);
             return BufferHit::Found(entry.shadow.clone());
         }
+        let budget_refused = matches!(admission, Err(crate::residency::Fallback::Budget));
         let Some((buffer, data, cpu)) = buffer_sides(size, card_for, &CARD_BYTES[0]) else {
             return BufferHit::Found(None);
         };
+        if cpu.is_some() {
+            // On the card at an address an older copy was given up at: its
+            // bytes count in [`CARD_BYTES`] now, not in the give-up.
+            clear_given_up(key.0);
+        } else if budget_refused {
+            // The card's budget turned it down, and `lookup` asks once: the
+            // room the texture queue kept for this copy is given up until
+            // the placeline mover places it ([`place_move`]), which takes
+            // the give-up back ([`reclaim_given_up`]).
+            note_side(key.0, size);
+        }
         let card = cpu.map(|staging| {
             crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
             if let Some(cpu) = staging.shared() {
@@ -12544,5 +12705,79 @@ mod revision_tests {
         assert_eq!(shadow.revision(start, 0), None);
         assert_eq!(shadow.revision(start - 1, 1), None);
         assert_eq!(shadow.revision(start, 4097), None);
+    }
+}
+
+#[cfg(test)]
+mod card_room_tests {
+    use super::*;
+
+    /// The room kept is the limit less what the card's copies hold and what
+    /// the title's own copies gave up for good — never a running total of
+    /// refusals. The placeline mover turns the same copy down every frame it
+    /// is hot, against a card whose use does not move; if each refusal took
+    /// the copy's bytes out of the room, bytes × frames would fall out of it
+    /// while the card's use never moved, and an oscillation around the
+    /// ceiling would be permanent.
+    ///
+    /// Sabotage (the fix reverted): count every refusal in [`CARD_REFUSED`],
+    /// retry or not, and let [`card_room_kept`] subtract that lifetime total
+    /// instead of [`CARD_GIVEN_UP`]; the room then falls by the copy's bytes
+    /// every frame from the first, and the message names the frame.
+    #[test]
+    fn refusals_the_mover_asks_again_do_not_erode_the_room_kept() {
+        let bytes = 4 << 20;
+        let refused_before = CARD_REFUSED[1].load(Ordering::Relaxed);
+        let kept_before = card_room_kept();
+        assert!(kept_before > 0, "no room is kept at all: this test would say nothing");
+        for frame in 0..40 {
+            let (n, total) = note_refused(bytes, true);
+            assert_eq!(card_room_kept(), kept_before, "frame {frame}: a retried refusal shrank the room kept");
+            assert_eq!((n, total), (0, 0), "frame {frame}: a retry counted as a copy turned down for good");
+        }
+        assert_eq!(CARD_REFUSED[1].load(Ordering::Relaxed), refused_before, "the retries entered the lifetime total");
+    }
+
+    /// The ask that creates a copy gives its room up; when the mover places
+    /// the copy after all, the bytes it now holds are taken back, so the
+    /// copy is counted once and not twice.
+    ///
+    /// Sabotage: make [`clear_given_up_in`] a no-op and the room after the
+    /// placement is short by the copy's bytes.
+    #[test]
+    fn a_copy_given_up_at_creation_and_placed_later_is_counted_once() {
+        const LIMIT: u64 = 512 << 20;
+        let bytes = 4 << 20;
+        let start = 0x1400_0000;
+        let given = Mutex::new(Vec::new());
+        let given_bytes = AtomicU64::new(0);
+        // The creation's one ask ([`note_side`] for the live statics).
+        note_given_up_in(&given, &given_bytes, start, bytes);
+        assert_eq!(given_bytes.load(Ordering::Relaxed), bytes);
+        assert_eq!(room_kept_from(LIMIT, 0, bytes), LIMIT - bytes);
+        // Placed later: `card_room_for` reserved its bytes (they are held
+        // now) and the mover takes the give-up back.
+        clear_given_up_in(&given, &given_bytes, start);
+        assert_eq!(given_bytes.load(Ordering::Relaxed), 0);
+        let held = bytes;
+        assert_eq!(room_kept_from(LIMIT, held, 0), LIMIT - bytes, "the same bytes, once");
+    }
+
+    /// The give-up is a live set keyed by title address: a new copy
+    /// registered where an old one was refused replaces its bytes instead of
+    /// adding to them.
+    ///
+    /// Sabotage: push without looking for the address and the sum is both
+    /// copies' bytes.
+    #[test]
+    fn a_new_copy_at_an_address_replaces_what_an_old_one_gave_up() {
+        let given = Mutex::new(Vec::new());
+        let given_bytes = AtomicU64::new(0);
+        note_given_up_in(&given, &given_bytes, 0x1400_0000, 4 << 20);
+        note_given_up_in(&given, &given_bytes, 0x1400_0000, 6 << 20);
+        assert_eq!(given_bytes.load(Ordering::Relaxed), 6 << 20);
+        assert_eq!(given.lock().unwrap().len(), 1);
+        // And the room it gives up is the current copy's.
+        assert_eq!(room_kept_from(64 << 20, 0, given_bytes.load(Ordering::Relaxed)), 58 << 20);
     }
 }

@@ -209,6 +209,20 @@ fn far_jump<'a>(
     Ok(None)
 }
 
+/// Byte length of a VOP1 instruction: one word, or two when SRC0 asks for a
+/// literal, SDWA or DPP dword. `v_nop` (0x00), `v_pipeflush` (0x1b) and
+/// `v_clrexcp` (0x41) ignore SRC0: those low bits cannot ask for a dword, or
+/// the next instruction is decoded from inside this one (larp-amd 4385d73,
+/// whose 2,677-program differential found the pre-fix `1 + extra` wrong
+/// there and every other program byte-identical).
+const fn vop1_length(opcode: u32, extra: usize) -> usize {
+    if matches!(opcode, 0x00 | 0x1b | 0x41) {
+        1
+    } else {
+        1 + extra
+    }
+}
+
 fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
     let word = |i: usize| {
         code.get(offset + 4 * i..offset + 4 * i + 4)
@@ -221,7 +235,10 @@ fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
         // Literal constant, SDWA, DPP16, DPP8, DPP8 with fetch-inactive.
         let extra = usize::from(matches!(src0, 0xFF | 0xF9 | 0xFA | 0xE9 | 0xEA));
         match w >> 25 {
-            0x3F => (Encoding::Vop1, (w >> 9) & 0xFF, 1 + extra),
+            0x3F => {
+                let opcode = (w >> 9) & 0xFF;
+                (Encoding::Vop1, opcode, vop1_length(opcode, extra))
+            }
             0x3E => (Encoding::Vopc, (w >> 17) & 0xFF, 1 + extra),
             op => {
                 let mk_ak = name(Encoding::Vop2, op as u16).is_some_and(|n| {
@@ -469,6 +486,54 @@ mod tests {
                 (44, 1, "s_endpgm"),
             ]
         );
+    }
+
+    // Compile-time mirror of `operandless_vop1_takes_no_literal`: the pre-fix
+    // `1 + extra` fails this at build time under
+    // `cargo xwin check --all-targets --target x86_64-pc-windows-msvc`.
+    const _: () = {
+        assert!(vop1_length(0x00, 1) == 1, "v_nop ignores SRC0: one word");
+        assert!(vop1_length(0x1b, 1) == 1, "v_pipeflush ignores SRC0: one word");
+        assert!(vop1_length(0x41, 1) == 1, "v_clrexcp ignores SRC0: one word");
+        assert!(vop1_length(0x01, 1) == 2, "v_mov_b32 keeps its literal dword");
+        assert!(vop1_length(0x01, 0) == 1, "v_mov_b32 without a literal: one word");
+    };
+
+    #[test]
+    fn operandless_vop1_takes_no_literal() {
+        // v_nop, v_pipeflush and v_clrexcp have no SRC0: the low bits cannot
+        // ask for a literal, SDWA or DPP dword, or the next instruction is
+        // decoded from inside this one.
+        for opcode in [0x00u32, 0x1b, 0x41] {
+            for src in 0..512u32 {
+                let code = bytes(&[0x7E00_0000 | opcode << 9 | src, S_ENDPGM]);
+                let decoded = decode(&code).expect("two instructions");
+                assert_eq!(decoded.len(), 2);
+                assert_eq!(
+                    (decoded[1].offset, decoded[1].name()),
+                    (4, Some("s_endpgm"))
+                );
+            }
+        }
+        // A VOP1 that does read SRC0 keeps its literal dword: v_mov_b32.
+        let code = bytes(&[0x7E00_02FF, 123, S_ENDPGM]);
+        let decoded = decode(&code).expect("two instructions and a literal");
+        assert_eq!(decoded[1].offset, 8);
+    }
+
+    #[test]
+    fn vop3_cmpx_writes_exec() {
+        let code = bytes(&[0xD411_0005, 0x0001_E501, S_ENDPGM]);
+        let decoded = decode(&code).expect("two instructions");
+        assert_eq!(decoded[0].name(), Some("v_cmpx_lt_f32"));
+        // The VDST field (5) is ignored: the mask goes to EXEC, and EXEC is
+        // one dword per 32 lanes.
+        for (wave64, dwords) in [(false, 1), (true, 2)] {
+            let Fields::Valu(v) = decoded[0].fields(wave64) else {
+                panic!("expected a VALU instruction");
+            };
+            assert_eq!(v.dst, Some(Operand::Scalar { code: 126, dwords }));
+        }
     }
 
     #[test]

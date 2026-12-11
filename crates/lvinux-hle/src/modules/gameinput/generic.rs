@@ -641,6 +641,15 @@ mod host {
         },
     }
 
+    /// Whether a pad belongs to another reader: Sony's pads are the
+    /// PlayStation reader's, and a Stadia controller is the Stadia reader's,
+    /// even though it also presents a generic-desktop gamepad collection
+    /// that this scan would otherwise take.
+    pub(super) fn reserved(handle: HANDLE, attributes: &HIDD_ATTRIBUTES) -> bool {
+        Sony::of(attributes.VendorID, attributes.ProductID).is_some()
+            || super::super::stadia::is_stadia(handle, attributes)
+    }
+
     fn look(path: &[u16]) -> Found {
         // Asked about itself first, without read access, which keyboards and
         // mice (that Windows keeps to itself) refuse.
@@ -656,8 +665,9 @@ mod host {
             return Found::Unknown;
         }
         let (vendor, product) = (attributes.VendorID, attributes.ProductID);
-        // Sony's pads are the PlayStation reader's.
-        if Sony::of(vendor, product).is_some() {
+        // A pad another reader owns is left to it: reading it here too would
+        // split its reports between two readers.
+        if reserved(query.0, &attributes) {
             return Found::Other;
         }
         let Some(parser) = Parser::of(&query) else {
@@ -1137,6 +1147,34 @@ mod tests {
         assert_eq!(Layout::for_pad(0x0079), Layout::PLAYSTATION);
         assert_eq!(Layout::for_pad(0x046D), Layout::DIRECTINPUT);
         assert_eq!(Layout::for_pad(0x057E), Layout::NINTENDO);
+    }
+
+    /// A Stadia controller is the Stadia reader's; the generic scan must not
+    /// open it as well (its generic-desktop collection looks like any pad's).
+    #[test]
+    fn stadia_pads_are_left_to_the_stadia_reader() {
+        use windows_sys::Win32::Devices::HumanInterfaceDevice::HIDD_ATTRIBUTES;
+        use crate::modules::gameinput::stadia::{GOOGLE, STADIA};
+        let attributes = HIDD_ATTRIBUTES {
+            Size: size_of::<HIDD_ATTRIBUTES>() as u32,
+            VendorID: GOOGLE,
+            ProductID: STADIA,
+            ..Default::default()
+        };
+        // The ids decide before the handle is touched.
+        assert!(super::host::reserved(std::ptr::null_mut(), &attributes));
+        let sony = HIDD_ATTRIBUTES {
+            VendorID: 0x054c,
+            ProductID: 0x09cc,
+            ..attributes
+        };
+        assert!(super::host::reserved(std::ptr::null_mut(), &sony));
+        let ordinary = HIDD_ATTRIBUTES {
+            VendorID: 0x0079,
+            ProductID: 0x0006,
+            ..attributes
+        };
+        assert!(!super::host::reserved(std::ptr::null_mut(), &ordinary));
     }
 
     #[test]

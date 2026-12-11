@@ -247,10 +247,11 @@ pub fn input_state(ffx_state: u32) -> u32 {
     host_state(ffx_state).filter(|&s| s != 0x800 && s != 0x400 && s != 0).unwrap_or(0xc0)
 }
 
-/// The host state DLSS is told the output is in: the one the title gave if
-/// that is unordered access, else unordered access.
-pub fn output_state(ffx_state: u32) -> u32 {
-    host_state(ffx_state).filter(|&s| s == 0x8).unwrap_or(0x8)
+/// The host state DLSS is told the output is in: unordered access. DLSS
+/// writes the upscaled output through a UAV whatever state the title gave its
+/// own FidelityFX upscaler, so there is nothing to map from the input state.
+pub fn output_state() -> u32 {
+    0x8
 }
 
 /// What an upscaling says of the camera, and of how to read its inputs.
@@ -546,8 +547,7 @@ mod tests {
         assert_eq!(input_state(0x10), 0xc0);
         assert_eq!(input_state(0x4), 0x40);
         assert_eq!(input_state(0x200), 0x10);
-        assert_eq!(output_state(0x2), 0x8);
-        assert_eq!(output_state(0x100), 0x8);
+        assert_eq!(output_state(), 0x8);
     }
 
     fn camera(flags: u32) -> Camera {

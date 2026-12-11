@@ -17,6 +17,9 @@ use std::fmt;
 #[path = "bcpack_bc2_tables.rs"]
 mod bc2_tables;
 
+#[cfg(target_arch = "x86_64")]
+mod avx2;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Error(pub &'static str);
 
@@ -257,7 +260,8 @@ impl Reader<'_> {
     fn bytes<const N: usize>(&mut self) -> [u8; N] {
         let (head, rest) = self.0.split_at(N);
         self.0 = rest;
-        head.try_into().unwrap_or([0; N])
+        // `split_at` has already panicked unless `head` is `N` bytes.
+        head.try_into().unwrap()
     }
     fn u8(&mut self) -> u8 {
         self.bytes::<1>()[0]
@@ -362,6 +366,36 @@ fn build_ctrl7_meta(ctrl: u16) -> Ctrl7Meta {
     }
 }
 
+/// Bits [`bc7_pack`] writes for a control word: 128 for a valid one.
+/// `Bits::put_unmasked` drops anything past 128, so [`Tables::parse`] refuses
+/// a table whose control word would write more than a block holds.
+fn ctrl7_writes(meta: &Ctrl7Meta) -> u32 {
+    if meta.ctrl == 0 {
+        return 0;
+    }
+    let subsets = u32::from(meta.subsets);
+    let mut bits = u32::from(meta.header_len);
+    for ch in 0..4usize {
+        let p = u32::from(meta.prec[ch]);
+        if p == 0 {
+            continue;
+        }
+        let drop = u32::from(ch == 0 && meta.has_pbits);
+        bits += 2 * (p - drop) * subsets;
+    }
+    if meta.mode == 1 {
+        bits += subsets;
+    } else if meta.has_pbits {
+        bits += 2 * subsets;
+    }
+    let anchors = meta.anchor_mask.count_ones();
+    let sets = 1 + usize::from(matches!(meta.mode, 4 | 5));
+    for set in 0..sets {
+        bits += 16 * u32::from(meta.idx_bits[set]) - anchors;
+    }
+    bits
+}
+
 impl Tables {
     /// The tables LVInux ships with.
     pub fn builtin() -> Result<Tables, Error> {
@@ -443,6 +477,9 @@ impl Tables {
         let mut ctrl7_meta = alloc_boxed_array::<Ctrl7Meta, 512>();
         for meta in ctrl7_meta.iter_mut() {
             *meta = build_ctrl7_meta(r.u16());
+            if ctrl7_writes(meta) > 128 {
+                return Err(Error("a BC7 control word overfills a block"));
+            }
         }
 
         let mut bc1 = Vec::with_capacity(DICTIONARY);
@@ -553,6 +590,32 @@ impl Tables {
 /// terminal lane states. Truncation, invalid states and nonzero tails are errors.
 /// On error, earlier strips may already have been written to `dst`.
 pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
+    decode_with(bc, src, dst, tables, lanes_avx2())
+}
+
+/// Whether the lane schedule's fused rounds run on AVX2: only on an x86-64
+/// CPU that reports AVX2, and not with `LVINUX_BCPACK_SCALAR=1` (read once
+/// per process, like the crate's other switches).
+fn lanes_avx2() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        avx2::on()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// [`decode`] with the lane implementation chosen by the caller, so the
+/// differential tests can run both on one input.
+fn decode_with(
+    bc: u8,
+    src: &[u8],
+    dst: &mut [u8],
+    tables: &Tables,
+    use_avx2: bool,
+) -> Result<(), Error> {
     let block = match bc {
         1 | 4 => 8,
         2 | 3 | 5 | 6 | 7 => 16,
@@ -562,13 +625,13 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         return Err(Error("destination is not a whole number of blocks"));
     }
     match bc {
-        1 => decode_bc1(src, dst, tables),
-        2 => decode_bc2(src, dst, tables),
-        3 => decode_bc3(src, dst, tables),
-        4 => decode_bc4(src, dst, tables),
-        5 => decode_bc5(src, dst, tables),
-        6 => decode_bc6(src, dst, tables),
-        _ => decode_bc7(src, dst, tables),
+        1 => decode_bc1(src, dst, tables, use_avx2),
+        2 => decode_bc2(src, dst, tables, use_avx2),
+        3 => decode_bc3(src, dst, tables, use_avx2),
+        4 => decode_bc4(src, dst, tables, use_avx2),
+        5 => decode_bc5(src, dst, tables, use_avx2),
+        6 => decode_bc6(src, dst, tables, use_avx2),
+        _ => decode_bc7(src, dst, tables, use_avx2),
     }
 }
 
@@ -736,6 +799,12 @@ impl Lane {
 /// pending symbols, then step the lanes. A full output slot stalls that lane;
 /// a finished lane must stop taking bytes while its neighbours drain.
 ///
+/// Interior payload rounds, where no lane can reach a fragment end, are fused
+/// into one pass; on an AVX2 CPU (`use_avx2`) the fused rounds run through
+/// [`avx2::fused_rounds`], which keeps this loop's schedule byte for byte.
+/// Headers, fragment ends, drains and terminal checks always step through
+/// [`Lane::step_slow`].
+///
 /// Only one 256-block strip is staged. The caller reconstructs directly into
 /// its destination and keeps the 256-entry history across strips.
 fn lanes_strip<const LANES: usize, const PER: usize, const STRIDE: usize>(
@@ -745,6 +814,7 @@ fn lanes_strip<const LANES: usize, const PER: usize, const STRIDE: usize>(
     src: &[u8],
     src_pos: &mut usize,
     records: &mut [[u8; STRIDE]],
+    use_avx2: bool,
 ) -> Result<(), Error> {
     debug_assert!(PER == 1 || PER == 2);
     debug_assert_eq!(STRIDE, LANES * PER);
@@ -770,57 +840,89 @@ fn lanes_strip<const LANES: usize, const PER: usize, const STRIDE: usize>(
             rounds = rounds.min(lane.left as usize).min(lane.remaining);
         }
         rounds = rounds.saturating_sub(1);
-        while rounds > 0 && src.len() - *src_pos >= ROUND_BYTES {
-            let mut taken = 0;
-            let mut progress = false;
-            for (j, lane) in lanes.iter_mut().enumerate() {
-                let bit = 1u32 << j;
-                let need = lane.latch < 0;
-                if lane.out >= 0 && slots & bit != 0 || need && taken == ROUND_BYTES {
-                    continue;
-                }
-                if need {
-                    lane.latch = i16::from(src[*src_pos + taken]);
-                    taken += 1;
-                    progress = true;
-                }
-                if lane.out >= 0 {
-                    records[pos / PER][j * PER + pos % PER] = lane.out as u8;
-                    lane.out = NONE;
-                    slots |= bit;
-                    progress = true;
-                }
-                let mut x = lane.x;
-                if x < LOW && lane.latch >= 0 {
-                    x = (x << 8) | lane.latch as u32;
-                    lane.latch = NONE;
-                    lane.left -= 1;
-                }
-                if x > LOW {
-                    if x as u16 == 0 {
-                        return Err(Error("unused rANS slot"));
+        #[cfg(target_arch = "x86_64")]
+        let vectorized = if use_avx2 {
+            // SAFETY: `use_avx2` is only true when `lanes_avx2` saw the CPU
+            // (or a test checked `is_x86_feature_detected!("avx2")` first).
+            if unsafe {
+                avx2::fused_rounds::<LANES, PER, STRIDE>(
+                    t,
+                    lanes,
+                    src,
+                    src_pos,
+                    records,
+                    &mut pos,
+                    &mut slots,
+                    &mut rounds,
+                    &mut idle,
+                    final_strip,
+                    symbols,
+                )
+            }? {
+                return Ok(());
+            }
+            true
+        } else {
+            false
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let vectorized = {
+            let _ = use_avx2;
+            false
+        };
+        if !vectorized {
+            while rounds > 0 && src.len() - *src_pos >= ROUND_BYTES {
+                let mut taken = 0;
+                let mut progress = false;
+                for (j, lane) in lanes.iter_mut().enumerate() {
+                    let bit = 1u32 << j;
+                    let need = lane.latch < 0;
+                    if lane.out >= 0 && slots & bit != 0 || need && taken == ROUND_BYTES {
+                        continue;
                     }
-                    let (sym, next) = Lane::decode_symbol(&t.models[usize::from(lane.model)], x);
-                    lane.x = next;
-                    lane.out = i16::from(sym);
-                    lane.remaining -= 1;
-                } else {
-                    lane.x = x;
+                    if need {
+                        lane.latch = i16::from(src[*src_pos + taken]);
+                        taken += 1;
+                        progress = true;
+                    }
+                    if lane.out >= 0 {
+                        records[pos / PER][j * PER + pos % PER] = lane.out as u8;
+                        lane.out = NONE;
+                        slots |= bit;
+                        progress = true;
+                    }
+                    let mut x = lane.x;
+                    if x < LOW && lane.latch >= 0 {
+                        x = (x << 8) | lane.latch as u32;
+                        lane.latch = NONE;
+                        lane.left -= 1;
+                    }
+                    if x > LOW {
+                        if x as u16 == 0 {
+                            return Err(Error("unused rANS slot"));
+                        }
+                        let (sym, next) = Lane::decode_symbol(&t.models[usize::from(lane.model)], x);
+                        lane.x = next;
+                        lane.out = i16::from(sym);
+                        lane.remaining -= 1;
+                    } else {
+                        lane.x = x;
+                    }
                 }
-            }
-            *src_pos += taken;
-            if slots == (1 << LANES) - 1 {
-                slots = 0;
-                pos += 1;
-                if !final_strip && pos == symbols {
-                    return Ok(());
+                *src_pos += taken;
+                if slots == (1 << LANES) - 1 {
+                    slots = 0;
+                    pos += 1;
+                    if !final_strip && pos == symbols {
+                        return Ok(());
+                    }
                 }
+                idle = if progress { 0 } else { idle + 1 };
+                if idle > 64 {
+                    return Err(Error("the stream ends early or is corrupt"));
+                }
+                rounds -= 1;
             }
-            idle = if progress { 0 } else { idle + 1 };
-            if idle > 64 {
-                return Err(Error("the stream ends early or is corrupt"));
-            }
-            rounds -= 1;
         }
         let mut taken = 0;
         let mut stalled = 0u32;
@@ -1010,7 +1112,7 @@ fn write_bc4_alpha(e0: u8, e1: u8, ix: u64, out: &mut [u8]) {
 // Specialized strip-streaming decoders for BC1, BC3, BC4, BC5.
 
 #[inline(never)]
-fn decode_bc1(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
+fn decode_bc1(src: &[u8], dst: &mut [u8], t: &Tables, use_avx2: bool) -> Result<(), Error> {
     let mut lanes = [Lane::new(dst.len() / 8); 12];
     let mut src_pos = 0usize;
     let mut strip_buf = [[0u8; 12]; STRIP];
@@ -1023,7 +1125,7 @@ fn decode_bc1(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
     for out_strip in dst.chunks_mut(STRIP * 8) {
         let n = out_strip.len() / 8;
         let recs = &mut strip_buf[..n];
-        lanes_strip::<12, 1, 12>(t, &BC1_WIDTHS, &mut lanes, src, &mut src_pos, recs)?;
+        lanes_strip::<12, 1, 12>(t, &BC1_WIDTHS, &mut lanes, src, &mut src_pos, recs, use_avx2)?;
         for (k, (s, out)) in recs.iter().zip(out_strip.chunks_exact_mut(8)).enumerate() {
             let i = block_base + k;
             let (ep_ref, ix_ref) = references_unpaired(s);
@@ -1049,7 +1151,7 @@ fn decode_bc1(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
 /// BC2 has explicit 4-bit alpha, predicted with the endpoints, and an
 /// independent colour-index reference. Unlike BC3 it uses fifteen lanes.
 #[inline(never)]
-fn decode_bc2(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
+fn decode_bc2(src: &[u8], dst: &mut [u8], t: &Tables, use_avx2: bool) -> Result<(), Error> {
     let mut lanes = [Lane::new(dst.len() / 16 * 2); 15];
     let mut src_pos = 0;
     let mut strip_buf = [[0u8; 30]; STRIP];
@@ -1059,7 +1161,7 @@ fn decode_bc2(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
     for out_strip in dst.chunks_mut(STRIP * 16) {
         let n = out_strip.len() / 16;
         let recs = &mut strip_buf[..n];
-        lanes_strip::<15, 2, 30>(t, &BC2_WIDTHS, &mut lanes, src, &mut src_pos, recs)?;
+        lanes_strip::<15, 2, 30>(t, &BC2_WIDTHS, &mut lanes, src, &mut src_pos, recs, use_avx2)?;
         for (k, (s, out)) in recs.iter().zip(out_strip.chunks_exact_mut(16)).enumerate() {
             let i = block_base + k;
             let (er, xr) = references_paired(s);
@@ -1095,7 +1197,7 @@ fn decode_bc2(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
 }
 
 #[inline(never)]
-fn decode_bc3(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
+fn decode_bc3(src: &[u8], dst: &mut [u8], t: &Tables, use_avx2: bool) -> Result<(), Error> {
     let mut lanes = [Lane::new(dst.len() / 16 * 2); 12];
     let mut src_pos = 0usize;
     let mut strip_buf = [[0u8; 24]; STRIP];
@@ -1109,7 +1211,7 @@ fn decode_bc3(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
     for out_strip in dst.chunks_mut(STRIP * 16) {
         let n = out_strip.len() / 16;
         let recs = &mut strip_buf[..n];
-        lanes_strip::<12, 2, 24>(t, &BC3_WIDTHS, &mut lanes, src, &mut src_pos, recs)?;
+        lanes_strip::<12, 2, 24>(t, &BC3_WIDTHS, &mut lanes, src, &mut src_pos, recs, use_avx2)?;
         for (k, (s, out)) in recs.iter().zip(out_strip.chunks_exact_mut(16)).enumerate() {
             let i = block_base + k;
             let (ep_ref, ix_ref) = references_paired(s);
@@ -1138,7 +1240,7 @@ fn decode_bc3(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
 }
 
 #[inline(never)]
-fn decode_bc4(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
+fn decode_bc4(src: &[u8], dst: &mut [u8], t: &Tables, use_avx2: bool) -> Result<(), Error> {
     let mut lanes = [Lane::new(dst.len() / 8); 12];
     let mut src_pos = 0usize;
     let mut strip_buf = [[0u8; 12]; STRIP];
@@ -1151,7 +1253,7 @@ fn decode_bc4(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
     for out_strip in dst.chunks_mut(STRIP * 8) {
         let n = out_strip.len() / 8;
         let recs = &mut strip_buf[..n];
-        lanes_strip::<12, 1, 12>(t, &BC4_WIDTHS, &mut lanes, src, &mut src_pos, recs)?;
+        lanes_strip::<12, 1, 12>(t, &BC4_WIDTHS, &mut lanes, src, &mut src_pos, recs, use_avx2)?;
         for (k, (s, out)) in recs.iter().zip(out_strip.chunks_exact_mut(8)).enumerate() {
             let i = block_base + k;
             let (ep_ref, ix_ref) = references_unpaired(s);
@@ -1171,7 +1273,7 @@ fn decode_bc4(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
 }
 
 #[inline(never)]
-fn decode_bc5(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
+fn decode_bc5(src: &[u8], dst: &mut [u8], t: &Tables, use_avx2: bool) -> Result<(), Error> {
     let mut lanes = [Lane::new(dst.len() / 16 * 2); 12];
     let mut src_pos = 0usize;
     let mut strip_buf = [[0u8; 24]; STRIP];
@@ -1184,7 +1286,7 @@ fn decode_bc5(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
     for out_strip in dst.chunks_mut(STRIP * 16) {
         let n = out_strip.len() / 16;
         let recs = &mut strip_buf[..n];
-        lanes_strip::<12, 2, 24>(t, &BC5_WIDTHS, &mut lanes, src, &mut src_pos, recs)?;
+        lanes_strip::<12, 2, 24>(t, &BC5_WIDTHS, &mut lanes, src, &mut src_pos, recs, use_avx2)?;
         for (k, (s, out)) in recs.iter().zip(out_strip.chunks_exact_mut(16)).enumerate() {
             let i = block_base + k;
             let (ep_ref, ix_ref) = references_paired(s);
@@ -1227,6 +1329,7 @@ impl Bits {
     /// Writes `value` assuming all bits at and above `n` are already zero (`n < 64`).
     #[inline(always)]
     fn put_unmasked(&mut self, value: u64, n: u32) {
+        debug_assert!(self.at + n <= 128, "a block holds 128 bits");
         let at = self.at;
         if at < 64 {
             self.lo |= value << at;
@@ -1365,7 +1468,7 @@ fn zz_u16(v: u8) -> u16 {
 }
 
 #[inline(never)]
-fn decode_bc7(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
+fn decode_bc7(src: &[u8], dst: &mut [u8], t: &Tables, use_avx2: bool) -> Result<(), Error> {
     let mut lanes = [Lane::new(dst.len() / 16 * 2); 16];
     let mut src_pos = 0usize;
     let mut strip_buf = [[0u8; 32]; STRIP];
@@ -1378,7 +1481,7 @@ fn decode_bc7(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
     for out_strip in dst.chunks_mut(STRIP * 16) {
         let n = out_strip.len() / 16;
         let recs = &mut strip_buf[..n];
-        lanes_strip::<16, 2, 32>(t, &BC7_WIDTHS, &mut lanes, src, &mut src_pos, recs)?;
+        lanes_strip::<16, 2, 32>(t, &BC7_WIDTHS, &mut lanes, src, &mut src_pos, recs, use_avx2)?;
         for (k, (s, block)) in recs.iter().zip(out_strip.chunks_exact_mut(16)).enumerate() {
             let i = block_base + k;
             let (ep_ref, ix_ref) = references_paired(s);
@@ -1725,7 +1828,7 @@ const fn bc6_index_bits(mode: u8) -> u8 {
 }
 
 #[inline(never)]
-fn decode_bc6(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
+fn decode_bc6(src: &[u8], dst: &mut [u8], t: &Tables, use_avx2: bool) -> Result<(), Error> {
     let mut lanes = [Lane::new(dst.len() / 16 * 2); 16];
     let mut src_pos = 0usize;
     let mut strip_buf = [[0u8; 32]; STRIP];
@@ -1744,7 +1847,7 @@ fn decode_bc6(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
     for out_strip in dst.chunks_mut(STRIP * 16) {
         let n = out_strip.len() / 16;
         let recs = &mut strip_buf[..n];
-        lanes_strip::<16, 2, 32>(t, &BC6_WIDTHS, &mut lanes, src, &mut src_pos, recs)?;
+        lanes_strip::<16, 2, 32>(t, &BC6_WIDTHS, &mut lanes, src, &mut src_pos, recs, use_avx2)?;
         for (k, (s, block)) in recs.iter().zip(out_strip.chunks_exact_mut(16)).enumerate() {
             let i = block_base + k;
             let (ep_ref, ix_ref) = references_paired(s);
@@ -3074,7 +3177,8 @@ mod tests {
         let mut got = vec![[0u8; 12]; records.len()];
         let mut lanes = [Lane::new(records.len()); 12];
         let mut src_pos = 0;
-        lanes_strip::<12, 1, 12>(&t, &BC4_LANES, &mut lanes, &src, &mut src_pos, &mut got).unwrap();
+        lanes_strip::<12, 1, 12>(&t, &BC4_LANES, &mut lanes, &src, &mut src_pos, &mut got, false)
+            .unwrap();
         assert_eq!(got.as_flattened(), records.concat());
     }
 
@@ -3236,6 +3340,17 @@ mod tests {
         let mut no_tiling = tables();
         no_tiling[0] = 1;
         assert!(Tables::parse(&no_tiling).is_err());
+    }
+
+    /// A control word that would write past the block is refused when the
+    /// table is read, not silently truncated by `Bits::put_unmasked`.
+    #[test]
+    fn a_bc7_control_word_that_overfills_a_block_is_refused() {
+        let ctrl_at = MODELS * BUCKETS * 2 + 256 + 64 + 256 + 64 + 64;
+        // Mode 1 (two subsets) with its subset field saying three: 164 bits.
+        let mut raw = tables();
+        raw[ctrl_at..ctrl_at + 2].copy_from_slice(&0x00c1u16.to_le_bytes());
+        assert!(Tables::parse(&raw).is_err());
     }
 
     #[test]
@@ -3481,6 +3596,7 @@ mod tests {
                             &src,
                             &mut src_pos,
                             chunk,
+                            false,
                         )
                         .unwrap();
                     }
@@ -3562,6 +3678,71 @@ mod tests {
                     assert_eq!(got, want, "{label} BC{bc} {blocks} blocks");
                 }
             }
+        }
+    }
+
+    /// The AVX2 fused rounds and the scalar lanes agree on every layout
+    /// (12, 15 and 16 lanes; one or two symbols per block), over strip
+    /// boundaries and reset multi-fragment streams, outcome and bytes.
+    #[test]
+    fn avx2_and_scalar_agree_on_every_layout() {
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            eprintln!("skipping: not an x86-64 build, so there is no AVX2 path to compare");
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            if !std::is_x86_feature_detected!("avx2") {
+                eprintln!("skipping: this CPU does not report AVX2, so there is no AVX2 path to compare");
+                return;
+            }
+            let raw = tables();
+            let t = Tables::parse(&raw).unwrap();
+            let rt = ref_oracle::RefTables::parse(&raw).unwrap();
+            let (mut decodes, mut rounds) = (0, 0);
+            for (bc, widths, per, block_bytes) in [
+                (1u8, &BC1_WIDTHS[..], 1usize, 8usize),
+                (2, &BC2_WIDTHS[..], 2, 16),
+                (3, &BC3_WIDTHS[..], 2, 16),
+                (4, &BC4_WIDTHS[..], 1, 8),
+                (5, &BC5_WIDTHS[..], 2, 16),
+                (6, &BC6_WIDTHS[..], 2, 16),
+                (7, &BC7_WIDTHS[..], 2, 16),
+            ] {
+                for blocks in [1usize, 2, 17, 255, 256, 257, 300, 512] {
+                    let recs = valid_records_for(
+                        bc,
+                        &t,
+                        blocks,
+                        0x6a09_e667_f3bc_c909 ^ u64::from(bc) ^ (blocks as u64).rotate_left(23),
+                    );
+                    for chunk in [1usize, 7, 37, 380] {
+                        let src = stream_multi_fragment(&rt, widths, per, &recs, chunk);
+                        let mut scalar = vec![0u8; blocks * block_bytes];
+                        let mut vector = vec![0u8; blocks * block_bytes];
+                        let before = avx2::fused_rounds_run();
+                        let rs = decode_with(bc, &src, &mut scalar, &t, false);
+                        let rv = decode_with(bc, &src, &mut vector, &t, true);
+                        rounds += avx2::fused_rounds_run() - before;
+                        assert_eq!(
+                            rs, rv,
+                            "BC{bc} {blocks} blocks, {chunk}-symbol fragments: outcome"
+                        );
+                        if rs.is_ok() {
+                            assert_eq!(
+                                scalar, vector,
+                                "BC{bc} {blocks} blocks, {chunk}-symbol fragments: bytes"
+                            );
+                        }
+                        decodes += 1;
+                    }
+                }
+            }
+            eprintln!(
+                "AVX2 and scalar agree on {decodes} synthetic decodes; {rounds} AVX2 fused rounds"
+            );
+            assert!(rounds > 0, "the AVX2 fused lane loop never ran");
         }
     }
 

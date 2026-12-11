@@ -95,14 +95,71 @@
 //!   build's `VertexCount` and into the clamp dispatch recorded at
 //!   translation, so the switch leaves the scan out and the title's count
 //!   stands.
+//! - per-draw top-level lookups (`tlas_gpu_va`, called from `draw.rs` for
+//!   every draw that binds a TLAS) read a tiny mirror of the live TLASes
+//!   ([`HwRtManager::tlas_map`], 1-4 entries) instead of taking `as_map`'s
+//!   read lock, which BLAS builds hold for writing: ReTerry `cc56c98`
+//!   (v0.9.0 `hwrt.rs:2820`). The mirror keeps each buffer alive, so a
+//!   replaced entry's buffer is retired past the fences rather than dropped;
+//!   a lookup keeps its buffer on the list once per list ([`HostList::first_use`])
+//!   instead of once per draw. A build that records no `g_used` mark uses
+//!   `remap_fast`, a second entry of [`REMAP_HLSL`] with no mark and no
+//!   `g_stats` atomics: on the frames without a sample
+//!   (`LVINUX_HW_RT_FEEDBACK_STRIDE=1`: three of four) the card's
+//!   masked-instance count is then not sampled (the price upstream pays for
+//!   the same entry).
+//! - `LVINUX_HW_RT_CONTENT_SKIP` (off by default): `1` leaves a TLAS build
+//!   in place when its recorded content is provably unchanged — the same
+//!   instance-descriptor copy revision (with nothing new on the title side),
+//!   the same count and flags, the same host buffer, and the BLAS table at
+//!   the same generation — and caps builds+rehydrates at 24 a frame
+//!   (AMD-4K `d663734`, `rtas.rs:95`, `:1795-1871`). `report` makes and
+//!   counts the decisions and builds anyway. The signature is recorded as
+//!   the list is submitted, so a build recorded into a list the title resets
+//!   without submitting can never make a later build skip a structure no
+//!   build produced.
+//! - `LVINUX_RT_FAST_TRACE=0|1|all|report` (off by default): `PREFER_FAST_TRACE`
+//!   in place of `PREFER_FAST_BUILD` on the builds it covers (mode 1: top
+//!   levels and bottom levels without `ALLOW_UPDATE`; `all`: every build),
+//!   applied at the prebuild and the build alike so the sizes the title is
+//!   told fit, an update keeping the flags of the build it updates
+//!   (gimmzy/larp `LARP_RT_FAST_TRACE`, `renderfast.rs:196-250`, used at
+//!   `rt.rs:2723`). `report`/`0` keep the title's flags and count the builds
+//!   by kind every 5 s; only `1`/`all` replace a flag, so `report`'s changed
+//!   count stays 0 — it does not predict what a later `1` would change.
+//! - `LVINUX_HW_RT_REHYDRATE_FULL` (off by default): a rehydrate
+//!   (`RehydrateRaytracingAccelerationStructureBatched2X`) whose inputs the
+//!   layer has already built a bottom level from takes that structure at its
+//!   new console address instead of a build on the card. The key is the
+//!   build's descriptor words — buffer addresses out, so a reload elsewhere
+//!   matches — and every byte of the title-memory spans its decode reads: a
+//!   quant24 vertex buffer with its 32-byte header, and a meshlet index
+//!   buffer with its header, meshlets, packed triangles and the vertex
+//!   indices they reach; the whole material is hashed with blake3 and every
+//!   hit is verified by comparing the stored bytes with the title's byte for
+//!   byte — a difference builds again and replaces the entry (the
+//!   sampled-key design this replaces could not tell two inputs apart:
+//!   `target/nogo-audit.md` N6(i)). A built structure is kept only when the
+//!   material read again after the build's geometry was decoded is still the
+//!   key's bytes: a title write in between built what the key does not
+//!   describe, and that structure is not kept. Only rehydrates of the title's
+//!   quant24/meshlet forms are keyed: a plain-format buffer, a transform and
+//!   a procedural geometry reach the card through a shadow copy, whose bytes
+//!   this key cannot compare at translation, and `LVINUX_HW_RT_LATE_READ`
+//!   reads the spans after translation; all are counted and built as
+//!   before. Kept in memory up to 64 MiB (material plus the structures it
+//!   holds), least recently used first out; a kept structure is served only
+//!   once the list that built it has been submitted. The periodic
+//!   `hardware RT rehydrate cache` line counts what was keyed, served and
+//!   why not.
 
 // The `XboxBvhBuilder` entry points take the title's pointers as the DLL's do
 // (`lvinux-hle`'s `xboxbvh` calls them from its exports), as `descriptor.rs`.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -191,10 +248,31 @@ fn blas_fresh() -> bool {
 /// Whether a request at an address may rebuild the structure already mapped
 /// there in place: never when the request itself says so (`force_new`), nor
 /// when the switch for its kind asks for a buffer of its own (`fresh`:
-/// [`tlas_fresh`] for a TLAS, [`blas_fresh`] for a BLAS — the caller reads the
-/// one its `kind` names).
-fn reuse_in_place(force_new: bool, _kind: AsKind, fresh: bool) -> bool {
+/// [`tlas_fresh`] for a TLAS, [`blas_fresh`] for a BLAS — the caller reads
+/// the one its `kind` names and passes the answer; the rule here is the
+/// same for either kind).
+fn reuse_in_place(force_new: bool, fresh: bool) -> bool {
     !force_new && !fresh
+}
+
+/// Whether the structure already at a console address may be rebuilt in place
+/// ([`HwRtManager::alloc_or_reuse_as`]) while `holders` `Arc`s name it and a
+/// copy may alias its buffer (`copied`).
+///
+/// A TLAS: unless a copy aliases it ([`HostAs::copied`]). A second recording
+/// thread's local `Arc` does **not** stop the reuse: with `LVINUX_THIN=1` two
+/// workers that enter the same TLAS build within ~0.5 ms made
+/// `Arc::strong_count` 2, which was read as "shared", so each made a fresh
+/// unbuilt 4 MiB TLAS and pointed live shader-visible SRV descriptors at it
+/// while earlier frames were tracing the old buffer: `nvlddmkm` Event 13 (SM
+/// warp exception: MMU fault), `0x887A0006` (Darner `353404b`). A BLAS: only
+/// while no holder beyond the map keeps its `Arc` (a copy, a refit source, a
+/// table in flight).
+const fn may_reuse_in_place(kind: AsKind, copied: bool, holders: usize) -> bool {
+    match kind {
+        AsKind::Tlas => !copied,
+        AsKind::Blas => holders == 1,
+    }
 }
 
 /// `LVINUX_HW_RT_REFIT_BUILT` (off by default here; on unless `0` upstream,
@@ -242,6 +320,73 @@ fn source_built(src: &HostAs) -> bool {
     false
 }
 
+/// A number no other build of this process has had, for
+/// [`HostAs::build_token`]; never 0, which means no build.
+fn next_build_token() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    // 1..=2^61-1, the range [`build_token_key`] leaves room for.
+    NEXT.fetch_add(1, Ordering::Relaxed) % ((1 << 61) - 1) + 1
+}
+
+/// The [`HostList::first_use`] key naming the build `token` in the recording
+/// that took it. A namespace of its own above the pointer-shaped keys
+/// (`2 << 61`; this module's other key is `1 << 61`), so the build marks and
+/// the kept-resource marks cannot be read as each other.
+fn build_token_key(token: u64) -> usize {
+    (2usize << 61) | (token as usize & ((1usize << 61) - 1))
+}
+
+/// Whether the recording `list` (`this_list`) took the build whose token is
+/// `at` ([`HostAs::build_token`]): the last build of the structure was
+/// recorded into a recording of this very host list (`build_in`), and that
+/// recording's set still holds its token ([`HostList::first_use`]). The set
+/// goes at the list's reset, so a build of an earlier recording of the same
+/// host list is not found.
+///
+/// The probe itself inserts the token ([`HostList::first_use`]); when it was
+/// not there, `at` is moved to a token no set holds, or a later copy would
+/// read the probe's own insert as a build. A copy in another list returns
+/// before the probe: it cannot disturb the recording that took the build.
+fn build_in_recording(build_in: usize, at: &AtomicU64, this_list: usize, first_use: impl FnOnce(usize) -> bool) -> bool {
+    if build_in == 0 || build_in != this_list {
+        return false;
+    }
+    let token = at.load(Ordering::Acquire);
+    if token == 0 {
+        return false;
+    }
+    if !first_use(build_token_key(token)) {
+        return true;
+    }
+    // The token was from an earlier recording of this same host list (reset
+    // since): the probe inserted it, so move to a token no set holds.
+    let _ = at.compare_exchange(token, next_build_token(), Ordering::AcqRel, Ordering::Acquire);
+    false
+}
+
+/// Notes, in `list`'s recording, that a build of `as_` was recorded into it:
+/// a token no other build has had goes on the structure with the recording's
+/// host list, and in the recording's set ([`HostList::first_use`]), so a copy
+/// later in the same list may alias the buffer ([`copy_may_alias`]).
+fn note_build_recorded(list: &HostList, as_: &HostAs) {
+    let token = next_build_token();
+    as_.build_token.store(token, Ordering::Release);
+    as_.build_in.store(std::ptr::from_ref(list) as usize, Ordering::Release);
+    list.first_use(build_token_key(token));
+}
+
+/// Whether a copy's destination may alias the source structure's buffer: the
+/// source's last build was submitted (`built`: the buffer holds a structure
+/// some submitted build produced), or it was recorded into the copying
+/// recording (`recorded`: its commands run before the copy's readers). A
+/// build recorded into another list, which may be submitted after the copy's
+/// ([`refit_sources_built`]'s hazard, `hwrt.rs:277-296`), is neither: the
+/// destination would name a buffer no submitted build produced, so the copy
+/// is skipped instead.
+const fn copy_may_alias(built: bool, recorded: bool) -> bool {
+    built || recorded
+}
+
 /// Whether a switch here is on: exactly `1`, as `asked_for!`'s rule. A pure
 /// function so the decision can be tested without the process environment.
 fn switched_on(value: Option<&std::ffi::OsStr>) -> bool {
@@ -257,6 +402,94 @@ fn switch_value(name: &str) -> Result<bool, u32> {
         return Err(bit);
     }
     Ok(switched_on(std::env::var_os(name).as_deref()))
+}
+
+/// `LVINUX_HW_RT_CONTENT_SKIP` (off by default): `1` leaves a top-level
+/// build in place when its recorded content is provably unchanged and caps
+/// builds+rehydrates at [`GOVERNED_BUILDS_PER_FRAME`] a frame; `report`
+/// makes and counts those decisions and builds anyway. See the module docs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ContentSkip {
+    Off,
+    Report,
+    On,
+}
+
+/// The environment leg of [`ContentSkip`]. Unlike the `asked_for!` switches
+/// this one takes `report`, so it parses its own value; any other spelling is
+/// off, with one warning.
+fn content_skip() -> ContentSkip {
+    static MODE: OnceLock<ContentSkip> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let Some(value) = std::env::var_os("LVINUX_HW_RT_CONTENT_SKIP") else {
+            return ContentSkip::Off;
+        };
+        let mode = match value.to_str().map(str::trim) {
+            Some("1") | Some("on") | Some("ON") => ContentSkip::On,
+            Some("report") | Some("REPORT") => ContentSkip::Report,
+            Some("0") | Some("off") | Some("OFF") | Some("") => ContentSkip::Off,
+            _ => {
+                tracing::warn!(
+                    value = ?value,
+                    "hwrt: LVINUX_HW_RT_CONTENT_SKIP is 0, 1 or report; this value is off"
+                );
+                return ContentSkip::Off;
+            }
+        };
+        if mode != ContentSkip::Off {
+            tracing::info!(
+                mode = ?mode,
+                cap = if mode == ContentSkip::On { GOVERNED_BUILDS_PER_FRAME } else { BUILDS_PER_FRAME },
+                "hwrt: top levels are left in place when their recorded content and the BLAS table are \
+                 unchanged (LVINUX_HW_RT_CONTENT_SKIP)"
+            );
+        }
+        mode
+    })
+}
+
+/// `LVINUX_RT_FAST_TRACE` (off by default): `PREFER_FAST_TRACE` in place of
+/// `PREFER_FAST_BUILD` on the builds [`fast_trace_flags`] covers; `report`
+/// keeps the title's flags and counts the builds by kind, its changed count
+/// staying 0 (only `1`/`all` replace a flag; `report` does not predict what a
+/// later `1` would change). `0` is off, not gimmzy's counting mode: their
+/// `0`/`report` both count, and here the counting mode has its own word.
+/// See the module docs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FastTrace {
+    Off,
+    Report,
+    /// Top levels and bottom levels built without `ALLOW_UPDATE`.
+    Mode1,
+    All,
+}
+
+fn fast_trace() -> FastTrace {
+    static MODE: OnceLock<FastTrace> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let Some(value) = std::env::var_os("LVINUX_RT_FAST_TRACE") else {
+            return FastTrace::Off;
+        };
+        let mode = match value.to_str().map(str::trim) {
+            Some("1") => FastTrace::Mode1,
+            Some("all") | Some("ALL") | Some("2") => FastTrace::All,
+            Some("report") | Some("REPORT") => FastTrace::Report,
+            Some("0") | Some("off") | Some("OFF") | Some("") => return FastTrace::Off,
+            _ => {
+                tracing::warn!(
+                    value = ?value,
+                    "hwrt: LVINUX_RT_FAST_TRACE is 0, 1, all or report; this value is off"
+                );
+                return FastTrace::Off;
+            }
+        };
+        tracing::info!(
+            mode = ?mode,
+            "hwrt: builds take PREFER_FAST_TRACE in place of PREFER_FAST_BUILD where the switch covers \
+             them (LVINUX_RT_FAST_TRACE)"
+        );
+        mode
+    })
 }
 
 /// `LVINUX_HW_RT_DRAIN` (diagnostic, off by default): before a
@@ -442,8 +675,559 @@ fn unchanged_stamps(recorded: &[u64], now: Option<Vec<u64>>) -> bool {
     now.is_some_and(|now| now == recorded)
 }
 
-/// Queries the host D3D12 device's DXR raytracing tier.
-pub(crate) fn raytracing_tier(device: &ID3D12Device) -> D3D12_RAYTRACING_TIER {
+// ---------------------------------------------------------------------------
+// Rehydrated structures kept by their full inputs (`LVINUX_HW_RT_REHYDRATE_FULL`)
+// ---------------------------------------------------------------------------
+
+/// The most the rehydrate cache keeps alive: material bytes plus the host
+/// structures they built. Past it the least recently used entries go.
+const REHYDRATE_FULL_BYTES: u64 = 64 << 20;
+
+/// The most one rehydrate's material may be: a third of the whole bound, so
+/// the structure it built has room beside it, and a span the title's garbage
+/// names cannot make the key read and hash an unbounded buffer.
+const REHYDRATE_FULL_MATERIAL: u64 = 24 << 20;
+
+/// What one geometry's identity words take: flags, formats and counts
+/// (5 × u32), the vertex stride (u64) and the meshlet flag (u8). Counted in
+/// the material's running total as it is appended, so the bound covers every
+/// byte that is hashed.
+const REHYDRATE_IDENTITY_GEOMETRY: u64 = 5 * 4 + 8 + 1;
+
+/// Begins every material: an entry made by another version of this rule is
+/// never compared as one of this version's.
+const REHYDRATE_MAGIC: &[u8] = b"LVINUX HW RT rehydrate full content v1";
+
+/// `LVINUX_HW_RT_REHYDRATE_FULL` (off by default): a rehydrate whose inputs
+/// the layer has already built a bottom level from takes that structure at
+/// its new console address instead of a build on the card. See the module
+/// docs.
+fn rehydrate_full() -> bool {
+    let on = crate::asked_for!("LVINUX_HW_RT_REHYDRATE_FULL");
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!(
+            on,
+            "hwrt: rehydrated structures are kept by their full inputs and byte-verified before reuse \
+             (LVINUX_HW_RT_REHYDRATE_FULL)"
+        )
+    });
+    on
+}
+
+/// Whether two materials are the same bytes. A `const fn` so a sabotage of the
+/// verification fails the build's own const assertions (this module's tests
+/// only compile on a Windows host).
+const fn material_same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Why a rehydrate is not keyed. Counted per report line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unkeyed {
+    /// `LVINUX_HW_RT_LATE_READ=1`: the bytes are decoded as the list is
+    /// submitted, after a key taken at translation would have read them.
+    LateRead,
+    /// A vertex or index buffer the build reads through a shadow copy: the
+    /// bytes that feed the card are the copy's, not title memory's here.
+    PlainInput,
+    /// A procedural (AABB) geometry.
+    Procedural,
+    /// A geometry with a transform: its 48 bytes reach the card through a
+    /// shadow copy refreshed at submission, not from the bytes this key can
+    /// compare at translation.
+    Transform,
+    /// Counts, formats or a header the build would give inactive, or one the
+    /// build refuses.
+    BadShape,
+    /// A span the key must cover cannot be read now.
+    Unreadable,
+    /// One material (or a material plus its structure) larger than the
+    /// cache's whole bound.
+    TooBig,
+    /// Postbuild info owed: the title reads the structure's size back.
+    Postbuild,
+}
+
+impl Unkeyed {
+    /// This reason's counter slot after [`RH_UNKEYED`].
+    const fn index(self) -> usize {
+        match self {
+            Unkeyed::LateRead => 0,
+            Unkeyed::PlainInput => 1,
+            Unkeyed::Procedural => 2,
+            Unkeyed::Transform => 3,
+            Unkeyed::BadShape => 4,
+            Unkeyed::Unreadable => 5,
+            Unkeyed::TooBig => 6,
+            Unkeyed::Postbuild => 7,
+        }
+    }
+}
+
+/// How many bytes a quant24 geometry's decode reads: its 32-byte header at
+/// `vb - 0x20` and every vertex, `(vcount - 1) * stride + 8`; `None` when
+/// that names no vertex or overflows. Mirrors `decode_title_quant24_vb_read`.
+const fn quant24_read(vcount: u32, stride: u64) -> Option<u64> {
+    let stride = stride & 0x7FFF;
+    let stride = if stride < 8 { 8 } else { stride };
+    match (vcount as u64).checked_sub(1) {
+        None => None,
+        Some(last) => match last.checked_mul(stride) {
+            None => None,
+            Some(bytes) => match bytes.checked_add(8) {
+                None => None,
+                Some(vbytes) => vbytes.checked_add(0x20),
+            },
+        },
+    }
+}
+
+/// What a meshlet index buffer's decode reads (`IndexFormat == 53`). The copy
+/// decode builds it from its checked offsets
+/// ([`decode_title_meshlet_ib_read`]); the read in place mirrors its
+/// arithmetic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MeshletSpans {
+    /// The header, the meshlet headers and the packed triangles decoded.
+    used_end: u64,
+    /// The vertex indices begin (`packed_tris + num_packed_tris * 4`), where
+    /// the packed triangles not decoded end.
+    vertex_indices: u64,
+    /// Triangles decoded and meshlets named.
+    tris: u32,
+    meshlets: u32,
+}
+
+const fn meshlet_spans(icount: u32, w0: u32, w1: u32) -> Option<MeshletSpans> {
+    let meshlets = (w0 & 0x1_FFFF) as u64;
+    let packed = w1 as u64;
+    let req = (icount / 3) as u64;
+    let tris = if req < packed { req } else { packed };
+    if meshlets == 0 || tris == 0 {
+        return None;
+    }
+    // Both products fit u64 many times over (meshlets ≤ 0x1FFFF, packed ≤ u32::MAX).
+    let packed_tris = 12 + meshlets * 16;
+    Some(MeshletSpans {
+        used_end: packed_tris + tris * 4,
+        vertex_indices: packed_tris + packed * 4,
+        tris: tris as u32,
+        meshlets: meshlets as u32,
+    })
+}
+
+/// The farthest vertex index the packed triangles reach: each names a meshlet
+/// (`base_vi`, 17 bits) and a 7-bit local index. This is the scan the copy
+/// decode ([`decode_title_meshlet_ib_read`]) and the rehydrate key share, so
+/// the key and the decode it names cannot disagree about which vertex-index
+/// bytes were read; the read in place repeats it over the title's mapping
+/// ([`decode_title_meshlet_ib_in_place`]). `body` is `[0, used_end)` of the
+/// buffer.
+///
+/// `const` so a sabotage fails this module's const assertions (the tests only
+/// compile on a Windows host).
+const fn meshlet_reach(body: &[u8], spans: MeshletSpans) -> u32 {
+    let packed_at = spans.used_end as usize - spans.tris as usize * 4;
+    let mut reach = 0u32;
+    let mut t = 0usize;
+    while t < spans.tris as usize {
+        let packed = word_at(body, packed_at + t * 4);
+        let meshlet_id = (packed >> 21) & 0x7FF;
+        if meshlet_id < spans.meshlets {
+            let at = 12 + meshlet_id as usize * 16;
+            let base = ((word_at(body, at) << 2) & 0x1_0000) | (word_at(body, at + 4) & 0xFFFF);
+            let mut max_loc = packed & 0x7F;
+            let i1 = (packed >> 7) & 0x7F;
+            let i2 = (packed >> 14) & 0x7F;
+            if i1 > max_loc {
+                max_loc = i1;
+            }
+            if i2 > max_loc {
+                max_loc = i2;
+            }
+            let far = base + max_loc + 1;
+            if far > reach {
+                reach = far;
+            }
+        }
+        t += 1;
+    }
+    reach
+}
+
+/// Whether the quant24 header's bias and scale are finite, as the decode
+/// requires (else the geometry is given inactive).
+fn quant24_header_sane(bytes: &[u8]) -> bool {
+    [0, 1, 2, 4, 5, 6].into_iter().all(|i| f32::from_bits(word_at(bytes, i * 4)).is_finite())
+}
+
+/// Whether a rehydrate's build is one this cache can key: every geometry a
+/// triangle geometry whose vertices and indices the build decodes from title
+/// memory on the CPU at translation — the title's quant24 vertex buffer with
+/// a meshlet index buffer, or the non-indexed form. A plain-format buffer is
+/// read through a shadow copy whose bytes are not title memory's here, and a
+/// transform or a procedural geometry reads its inputs the same way; those
+/// would need a verification this key cannot make.
+fn rehydrate_shape(b: &OwnedBuild) -> Result<(), Unkeyed> {
+    if b.is_tlas || b.dest_va == 0 {
+        return Err(Unkeyed::BadShape);
+    }
+    if !b.postbuild.is_empty() {
+        return Err(Unkeyed::Postbuild);
+    }
+    if b.geometries.is_empty() {
+        return Err(Unkeyed::BadShape);
+    }
+    // An update's answer is its source's, not a rebuild's.
+    if b.flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32 != 0 {
+        return Err(Unkeyed::BadShape);
+    }
+    for g in &b.geometries {
+        let OwnedGeometry::Triangles {
+            transform3x4,
+            index_format,
+            vertex_format,
+            index_count,
+            vertex_count,
+            index_buffer,
+            vertex_buffer,
+            ..
+        } = *g
+        else {
+            return Err(Unkeyed::Procedural);
+        };
+        if transform3x4 != 0 {
+            return Err(Unkeyed::Transform);
+        }
+        if vertex_buffer == 0 || vertex_count == 0 {
+            return Err(Unkeyed::BadShape);
+        }
+        if vertex_format != TITLE_QUANT24_VFMT {
+            return Err(Unkeyed::PlainInput);
+        }
+        if index_format == TITLE_MESHLET_IFMT {
+            if index_buffer == 0 || index_count < 3 {
+                return Err(Unkeyed::BadShape);
+            }
+            // The meshlet header's own counts are checked when it is read.
+        } else if index_format == 0
+            && index_count == 0
+            && pc_index_format(index_format) == DXGI_FORMAT_UNKNOWN
+        {
+            if (vertex_count / 3) * 3 < 3 {
+                return Err(Unkeyed::BadShape);
+            }
+        } else {
+            return Err(Unkeyed::PlainInput);
+        }
+    }
+    Ok(())
+}
+
+/// One rehydrate's key and the material it is verified by: the build's
+/// descriptor words (buffer addresses out, so a reload elsewhere matches)
+/// followed by every byte of the title-memory spans the build reads, each
+/// with its length.
+struct RehydrateKeyed {
+    hash: blake3::Hash,
+    material: Vec<u8>,
+}
+
+/// What [`HwRtManager::rehydrate_attempt`] decided.
+enum RehydrateAttempt {
+    /// The kept structure was mapped at the request's address: no build.
+    Served,
+    /// Build it, then keep it under this material.
+    Keyed(RehydrateKeyed),
+    /// Not keyed (counted): build as before.
+    Unkeyed,
+}
+
+/// The material of a rehydrate's build ([`rehydrate_shape`]'s forms): the
+/// descriptor words followed by every byte of every span the build will
+/// decode, length-prefixed. Split from the key so the re-read that verifies a
+/// kept build pays only for the bytes it compares, not for a hash it would
+/// discard.
+fn rehydrate_material_bytes(b: &OwnedBuild) -> Result<Vec<u8>, Unkeyed> {
+    if late_read() {
+        return Err(Unkeyed::LateRead);
+    }
+    rehydrate_shape(b)?;
+    // The same wait the decodes make (`LVINUX_HW_RT_DRAIN`), so the key reads
+    // what they read.
+    if drain_wanted() {
+        drain_submitted_work();
+    }
+    /// Adds a piece's length and bytes to the material's running size, before
+    /// the piece is read: a length the title's garbage names is refused here,
+    /// not at the allocation.
+    fn room(total: &mut u64, len: u64) -> Result<(), Unkeyed> {
+        let after = total.saturating_add(8).saturating_add(len);
+        if after > REHYDRATE_FULL_MATERIAL {
+            return Err(Unkeyed::TooBig);
+        }
+        *total = after;
+        Ok(())
+    }
+    let mut identity =
+        Vec::with_capacity(REHYDRATE_MAGIC.len() + 16 + b.geometries.len().saturating_mul(32));
+    identity.extend_from_slice(REHYDRATE_MAGIC);
+    identity.extend_from_slice(&b.flags.to_le_bytes());
+    identity.extend_from_slice(&b.num_descs.to_le_bytes());
+    identity.extend_from_slice(&(b.geometries.len() as u32).to_le_bytes());
+    let mut pieces: Vec<Vec<u8>> = Vec::with_capacity(b.geometries.len() * 3);
+    let mut total = identity.len() as u64;
+    for g in &b.geometries {
+        // `rehydrate_shape` admitted this geometry: a triangle one with a
+        // quant24 vertex buffer, no transform, and one of the two index forms.
+        let OwnedGeometry::Triangles {
+            flags,
+            index_format,
+            vertex_format,
+            index_count,
+            vertex_count,
+            index_buffer,
+            vertex_buffer,
+            vertex_stride,
+            ..
+        } = *g
+        else {
+            return Err(Unkeyed::Procedural);
+        };
+        for word in [flags, vertex_format, index_format, vertex_count, index_count] {
+            identity.extend_from_slice(&word.to_le_bytes());
+        }
+        identity.extend_from_slice(&vertex_stride.to_le_bytes());
+        identity.push(u8::from(index_format == TITLE_MESHLET_IFMT));
+        total = total.saturating_add(REHYDRATE_IDENTITY_GEOMETRY);
+        if total > REHYDRATE_FULL_MATERIAL {
+            return Err(Unkeyed::TooBig);
+        }
+        let vertices_len = quant24_read(vertex_count, vertex_stride).ok_or(Unkeyed::BadShape)?;
+        let vb = vertex_buffer.checked_sub(0x20).ok_or(Unkeyed::BadShape)?;
+        room(&mut total, vertices_len)?;
+        let vertices = read_title(vb, usize::try_from(vertices_len).map_err(|_| Unkeyed::TooBig)?)
+            .ok_or(Unkeyed::Unreadable)?;
+        if !quant24_header_sane(&vertices) {
+            return Err(Unkeyed::BadShape);
+        }
+        pieces.push(vertices);
+        if index_format == TITLE_MESHLET_IFMT {
+            let ib = index_buffer & !3;
+            let head = read_title(ib, 12).ok_or(Unkeyed::Unreadable)?;
+            let spans = meshlet_spans(index_count, word_at(&head, 0), word_at(&head, 4))
+                .ok_or(Unkeyed::BadShape)?;
+            room(&mut total, spans.used_end)?;
+            // The decode requires every packed triangle readable, even those
+            // it decodes no triangle of: ask the same, so a mesh it would
+            // drop now is not served from a key taken when it was readable.
+            if !title_readable(ib, spans.vertex_indices) {
+                return Err(Unkeyed::Unreadable);
+            }
+            let body = read_title(ib, usize::try_from(spans.used_end).map_err(|_| Unkeyed::TooBig)?)
+                .ok_or(Unkeyed::Unreadable)?;
+            let reach = meshlet_reach(&body, spans);
+            let vi_addr = ib.checked_add(spans.vertex_indices).ok_or(Unkeyed::BadShape)?;
+            let vi_len = if reach == 0 { 2 } else { u64::from(reach) * 2 };
+            room(&mut total, vi_len)?;
+            let vi = read_title(vi_addr, usize::try_from(vi_len).map_err(|_| Unkeyed::TooBig)?)
+                .ok_or(Unkeyed::Unreadable)?;
+            pieces.push(body);
+            pieces.push(vi);
+        }
+    }
+    let mut material = identity;
+    for piece in &pieces {
+        material.extend_from_slice(&(piece.len() as u64).to_le_bytes());
+        material.extend_from_slice(piece);
+    }
+    // `room` counted every piece and the loop above counted every identity
+    // word: the bound's total must be the material's length, no byte missed.
+    debug_assert_eq!(material.len() as u64, total, "the material's bound counts every byte appended");
+    Ok(material)
+}
+
+/// The key of a rehydrate's build: its material
+/// ([`rehydrate_material_bytes`]) hashed with blake3. Only the first read, the
+/// one that may be kept, takes the hash; the re-read compares bytes.
+fn rehydrate_material(b: &OwnedBuild) -> Result<RehydrateKeyed, Unkeyed> {
+    let material = rehydrate_material_bytes(b)?;
+    Ok(RehydrateKeyed { hash: blake3::hash(&material), material })
+}
+
+/// One kept rehydrate: the material it was verified by and the host structure
+/// it built.
+struct RehydrateKept<E> {
+    material: Vec<u8>,
+    kept: E,
+    /// Material bytes plus the structure's buffer.
+    weight: u64,
+    /// The cache's use number when it was last served or stored.
+    used: u64,
+}
+
+/// What [`RehydrateCache::look`] found.
+enum RehydrateLook<E> {
+    /// The same key and byte-for-byte the same material.
+    Hit(E),
+    /// The same 256-bit key, a material that is not the same bytes: a blake3
+    /// collision, or a bug (title bytes rewritten under a key change the key
+    /// and are a [`RehydrateLook::Miss`]). The entry is stale and the build
+    /// replaces it.
+    OtherInputs,
+    /// No entry.
+    Miss,
+}
+
+/// The rehydrate cache, independent of D3D12 so its rules are tested without
+/// a device: a material's blake3 key to what it built, bounded by `cap` in
+/// material plus kept-structure bytes, least recently used first out.
+struct RehydrateCache<E> {
+    by_key: HashMap<blake3::Hash, RehydrateKept<E>>,
+    bytes: u64,
+    used: u64,
+    cap: u64,
+}
+
+impl<E> RehydrateCache<E> {
+    fn new(cap: u64) -> Self {
+        RehydrateCache { by_key: HashMap::new(), bytes: 0, used: 0, cap }
+    }
+
+    /// The kept structure for `hash` when its material is byte-for-byte
+    /// `material`. A key that matches with other bytes is never a hit.
+    fn look(&mut self, hash: &blake3::Hash, material: &[u8]) -> RehydrateLook<E>
+    where
+        E: Clone,
+    {
+        self.used = self.used.wrapping_add(1);
+        let used = self.used;
+        let Some(entry) = self.by_key.get_mut(hash) else {
+            return RehydrateLook::Miss;
+        };
+        if !material_same(&entry.material, material) {
+            return RehydrateLook::OtherInputs;
+        }
+        entry.used = used;
+        RehydrateLook::Hit(entry.kept.clone())
+    }
+
+    /// Keeps `kept` under `hash`, replacing what was there, and gives back
+    /// what went past the bound (the caller drops them outside this cache's
+    /// lock). `evicted` counts the entries the bound, rather than the
+    /// replacement, removed. A single entry heavier than the bound is not
+    /// kept.
+    fn store(
+        &mut self,
+        hash: blake3::Hash,
+        material: Vec<u8>,
+        kept: E,
+        kept_bytes: u64,
+        evicted: &mut usize,
+    ) -> Vec<E> {
+        let weight = material.len() as u64 + kept_bytes;
+        if weight > self.cap {
+            return Vec::new();
+        }
+        self.used = self.used.wrapping_add(1);
+        let mut gone = Vec::new();
+        if let Some(old) = self.by_key.insert(hash, RehydrateKept { material, kept, weight, used: self.used }) {
+            self.bytes -= old.weight;
+            gone.push(old.kept);
+        }
+        self.bytes += weight;
+        while self.bytes > self.cap {
+            let oldest = self.by_key.iter().min_by_key(|(_, e)| e.used).map(|(k, _)| *k);
+            match oldest {
+                Some(oldest) => {
+                    if let Some(old) = self.by_key.remove(&oldest) {
+                        self.bytes -= old.weight;
+                        gone.push(old.kept);
+                        *evicted += 1;
+                    }
+                }
+                None => break,
+            }
+        }
+        gone
+    }
+
+    /// Entries and bytes kept now.
+    fn kept(&self) -> (usize, u64) {
+        (self.by_key.len(), self.bytes)
+    }
+}
+
+/// The kept rehydrates. Lock order: taken alone, holding no other table of
+/// this module's.
+static REHYDRATE_CACHE: Mutex<Option<RehydrateCache<Arc<HostAs>>>> = Mutex::new(None);
+
+fn rehydrate_cache() -> std::sync::MutexGuard<'static, Option<RehydrateCache<Arc<HostAs>>>> {
+    REHYDRATE_CACHE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The rehydrate cache's counters (`report_line`): 0 rehydrates keyed
+/// (materials hashed), 1-8 why a rehydrate was not keyed ([`Unkeyed::index`]),
+/// 9 verified hits served, 10 the same 256-bit key with other bytes (a blake3
+/// collision, or a bug — a title rewrite changes the key and is a miss; must
+/// be 0), 11 misses, 12 kept, 13 evicted, 14 structure bytes served, 15
+/// material bytes read (the key, hashed, and its re-read, only compared), 16
+/// a kept build not sent yet when it was asked for, 17 a material that
+/// changed between the key's read and the read after the decode, or could not
+/// be re-read (not kept).
+const RH_SLOTS: usize = 18;
+static RH: [AtomicU64; RH_SLOTS] = [const { AtomicU64::new(0) }; RH_SLOTS];
+const RH_KEYED: usize = 0;
+const RH_UNKEYED: usize = 1;
+const RH_HITS: usize = 9;
+const RH_MISMATCH: usize = 10;
+const RH_MISS: usize = 11;
+const RH_KEPT: usize = 12;
+const RH_EVICTED: usize = 13;
+const RH_HIT_BYTES: usize = 14;
+const RH_READ_BYTES: usize = 15;
+const RH_UNSENT: usize = 16;
+const RH_CHANGED: usize = 17;
+
+/// Keeps the structure a rehydrate just built, under its material, bounded
+/// ([`REHYDRATE_FULL_BYTES`]). Called as the list is submitted, so a build a
+/// list that is never submitted recorded is never served.
+fn rehydrate_keep(keyed: RehydrateKeyed, kept: &Arc<HostAs>) {
+    let weight = keyed.material.len() as u64 + kept.size;
+    if weight > REHYDRATE_FULL_BYTES {
+        RH[RH_UNKEYED + Unkeyed::TooBig.index()].fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let mut evicted = 0usize;
+    let gone = {
+        let mut cache = rehydrate_cache();
+        let cache = cache.get_or_insert_with(|| RehydrateCache::new(REHYDRATE_FULL_BYTES));
+        cache.store(keyed.hash, keyed.material, kept.clone(), kept.size, &mut evicted)
+    };
+    RH[RH_KEPT].fetch_add(1, Ordering::Relaxed);
+    if evicted > 0 {
+        RH[RH_EVICTED].fetch_add(evicted as u64, Ordering::Relaxed);
+    }
+    drop(gone);
+}
+
+/// The host D3D12 device's DXR raytracing tier, with the query's failure kept
+/// apart from its answer: `None` when `CheckFeatureSupport` itself failed.
+/// A failed query is transient (a device on its way out, a driver not done
+/// starting), so [`manager`] retries it rather than reading it as the card's
+/// verdict; a successful answer below tier 1.1 is the only one cached.
+fn queried_tier(device: &ID3D12Device) -> Option<D3D12_RAYTRACING_TIER> {
     let mut opts5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
     // SAFETY: plain CheckFeatureSupport query for OPTIONS5.
     let ok = unsafe {
@@ -454,18 +1238,13 @@ pub(crate) fn raytracing_tier(device: &ID3D12Device) -> D3D12_RAYTRACING_TIER {
         )
     }
     .is_ok();
-    if ok {
-        opts5.RaytracingTier
-    } else {
-        D3D12_RAYTRACING_TIER_NOT_SUPPORTED
-    }
+    ok.then_some(opts5.RaytracingTier)
 }
 
-/// Whether the host GPU supports DXR 1.1 (`RayQuery` + `ID3D12Device5` +
-/// `ID3D12GraphicsCommandList4`).
-pub(crate) fn supported(device: &ID3D12Device) -> bool {
-    raytracing_tier(device).0 >= D3D12_RAYTRACING_TIER_1_1.0
-        && device.cast::<ID3D12Device5>().is_ok()
+/// Queries the host D3D12 device's DXR raytracing tier; a failed query reads
+/// as no tier, for callers with no retry of their own.
+pub(crate) fn raytracing_tier(device: &ID3D12Device) -> D3D12_RAYTRACING_TIER {
+    queried_tier(device).unwrap_or(D3D12_RAYTRACING_TIER_NOT_SUPPORTED)
 }
 
 /// Whether hardware RT is both requested and active on the host GPU.
@@ -590,6 +1369,41 @@ pub(crate) enum HwRtOp {
     Copy { dest: u64, src: u64, mode: u32 },
 }
 
+/// A title count of descriptors, capped at [`SANITIZE_MOST`] as the
+/// sanitising copies cap their vertex and triangle counts, and at the pages
+/// readable at the array (its address `addr`, elements of `bytes_each`
+/// bytes): a corrupt count must neither size a host allocation of gigabytes
+/// nor walk the title's array past the heap it lives in — and the count
+/// alone cannot know where the array ends, while a page that cannot be read
+/// can ([`readable_len`]). A clamp is counted and logged (the first eight,
+/// then every power of two), never an abort: the title's own DLL trusts its
+/// callers, and what lies past the bound is not built either way. `what`
+/// names the array in the warning.
+fn capped_count(count: u32, addr: u64, bytes_each: usize, what: &'static str) -> usize {
+    let want = count as usize;
+    let bytes_each = bytes_each.max(1);
+    // One entry past the module's own bound is the most asked about: a
+    // corrupt count into a big mapped heap would otherwise walk every page
+    // of it here, and one past the bound is what lets the clamp be tested.
+    let probe = (count.min(SANITIZE_MOST.saturating_add(1)) as u64).saturating_mul(bytes_each as u64);
+    let readable = (readable_len(addr, probe) / bytes_each as u64) as usize;
+    let n = want.min(readable).min(SANITIZE_MOST as usize);
+    if n != want {
+        static CLAMPED: AtomicU64 = AtomicU64::new(0);
+        let k = CLAMPED.fetch_add(1, Ordering::Relaxed) + 1;
+        if k <= 8 || k.is_power_of_two() {
+            tracing::warn!(
+                asked = count,
+                readable,
+                most = SANITIZE_MOST,
+                what,
+                "hardware RT: a title descriptor count is past the module's bound; clamped"
+            );
+        }
+    }
+    n
+}
+
 /// Converts a slice of `XboxGeometryDesc` (array or array-of-pointers) into
 /// owned geometry descriptions.
 ///
@@ -599,14 +1413,16 @@ unsafe fn read_geometries(inputs: &XboxBuildInputs) -> Vec<OwnedGeometry> {
     if inputs.kind != 1 || inputs.num_descs == 0 || inputs.descs == 0 {
         return Vec::new();
     }
-    let n = inputs.num_descs as usize;
+    let bytes_each =
+        if inputs.descs_layout == 1 { size_of::<*const XboxGeometryDesc>() } else { size_of::<XboxGeometryDesc>() };
+    let n = capped_count(inputs.num_descs, inputs.descs, bytes_each, "geometry descriptors");
     let mut out = Vec::with_capacity(n);
     // A null pointer keeps its place (`GeometryIndex`): it becomes an
     // inactive geometry of the kind of the others, given at the end.
     let mut nulls = Vec::new();
     for i in 0..n {
         let g = if inputs.descs_layout == 1 {
-            // SAFETY: ARRAY_OF_POINTERS layout.
+            // SAFETY: ARRAY_OF_POINTERS layout; the pointer at `i` is valid under this function's `# Safety` contract.
             let ptr = unsafe { *(inputs.descs as *const *const XboxGeometryDesc).add(i) };
             if ptr.is_null() {
                 nulls.push(out.len());
@@ -623,10 +1439,10 @@ unsafe fn read_geometries(inputs: &XboxBuildInputs) -> Vec<OwnedGeometry> {
                 });
                 continue;
             }
-            // SAFETY: non-null geometry descriptor pointer.
+            // SAFETY: non-null geometry descriptor pointer, valid under this function's `# Safety` contract.
             unsafe { ptr.read_unaligned() }
         } else {
-            // SAFETY: contiguous ARRAY layout.
+            // SAFETY: contiguous ARRAY layout; the descriptor at `i` is valid under this function's `# Safety` contract.
             unsafe { (inputs.descs as *const XboxGeometryDesc).add(i).read_unaligned() }
         };
         if g.kind == 0 {
@@ -679,6 +1495,103 @@ fn pc_build_flags(flags: u32, want_compaction: bool) -> D3D12_RAYTRACING_ACCELER
         f &= !0x8;
     }
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(f as i32)
+}
+
+// Console build bits (`D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS`).
+const ALLOW_UPDATE_BIT: u32 = 0x1;
+const PREFER_FAST_TRACE_BIT: u32 = 0x4;
+const PREFER_FAST_BUILD_BIT: u32 = 0x8;
+const PERFORM_UPDATE_BIT: u32 = 0x20;
+
+/// The title's `flags` under `mode` for a structure of level `top`: every
+/// bit is the title's except that `PREFER_FAST_TRACE` takes
+/// `PREFER_FAST_BUILD`'s place (D3D12 forbids both) where the mode covers
+/// the build. Mode `1` covers top levels and bottom levels built without
+/// `ALLOW_UPDATE` — a structure that can be refitted wants build speed —
+/// `all` covers every build. An update keeps the flags of the build it
+/// updates: the caller passes those, never the update request's, because a
+/// refit's flags are only valid against its source.
+fn fast_trace_flags(mode: FastTrace, top: bool, flags: u32) -> u32 {
+    let covered = match mode {
+        FastTrace::Off | FastTrace::Report => false,
+        FastTrace::Mode1 => top || flags & ALLOW_UPDATE_BIT == 0,
+        FastTrace::All => true,
+    };
+    if covered {
+        (flags & !PREFER_FAST_BUILD_BIT) | PREFER_FAST_TRACE_BIT
+    } else {
+        flags
+    }
+}
+
+/// Whether `mode` replaces this build's flags. An update keeps its build's,
+/// so it is never a change (and [`rt_built`]'s changed count stays 0 for
+/// it).
+fn rt_flags_changed(mode: FastTrace, top: bool, flags: u32, update: bool) -> bool {
+    !update && fast_trace_flags(mode, top, flags) != flags
+}
+
+/// [`pc_build_flags`] with the `LVINUX_RT_FAST_TRACE` replacement applied
+/// first: the prebuild and the build of one structure get the same flags,
+/// or the size the title is told disagrees with the build that follows
+/// ([`prebuild_info`]).
+fn pc_build_flags_at(
+    top: bool,
+    flags: u32,
+    want_compaction: bool,
+) -> D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS {
+    pc_build_flags(fast_trace_flags(fast_trace(), top, flags), want_compaction)
+}
+
+/// Builds by kind since the last line, for `LVINUX_RT_FAST_TRACE`
+/// ([`rt_build_kind`]): top full, top update, bottom full refittable, bottom
+/// full never refitted, bottom update.
+static FT_BUILDS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// Of those, the builds whose flags the switch replaces.
+static FT_CHANGED: AtomicU64 = AtomicU64::new(0);
+/// The first 16 `(level, title flags)` pairs built, each logged once: whether
+/// any build asks `PREFER_FAST_BUILD` at all is a property of the title.
+static FT_SEEN: Mutex<Vec<(bool, u32)>> = Mutex::new(Vec::new());
+
+/// `LVINUX_RT_FAST_TRACE`'s kind of a build, gimmzy/larp's mapping
+/// (`renderfast.rs:196-215`): `(top, update)` and whether the title allowed
+/// an update on this structure. The two bottom-full kinds are refittable
+/// (`ALLOW_UPDATE`) and never refitted.
+fn rt_build_kind(top: bool, update: bool, allow_update: bool) -> usize {
+    match (top, update, allow_update) {
+        (true, false, _) => 0,
+        (true, true, _) => 1,
+        (false, false, true) => 2,
+        (false, false, false) => 3,
+        (false, true, _) => 4,
+    }
+}
+
+/// Counts a build the title asked for; `update` when it writes into an
+/// existing structure (`PERFORM_UPDATE`, or a build that replaces one
+/// requested). Nothing is counted while the switch is off.
+fn rt_built(top: bool, flags: u32, update: bool) {
+    let mode = fast_trace();
+    if mode == FastTrace::Off {
+        return;
+    }
+    FT_BUILDS[rt_build_kind(top, update, flags & ALLOW_UPDATE_BIT != 0)]
+        .fetch_add(1, Ordering::Relaxed);
+    if rt_flags_changed(mode, top, flags, update) {
+        FT_CHANGED.fetch_add(1, Ordering::Relaxed);
+    }
+    let mut seen = FT_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() < 16 && !seen.contains(&(top, flags)) {
+        seen.push((top, flags));
+        let built = if mode == FastTrace::Report { flags } else { fast_trace_flags(mode, top, flags) };
+        tracing::info!(
+            "hwrt: {} {} with the title's flags {flags:#x}, built with {built:#x}{} (LVINUX_RT_FAST_TRACE, \
+             first 16)",
+            if top { "top level" } else { "bottom level" },
+            if update { "update" } else { "build" },
+            if built != flags { ", changed" } else { "" },
+        );
+    }
 }
 
 /// The title builder's own geometry formats (worked out from
@@ -818,9 +1731,10 @@ fn read_title(addr: u64, len: usize) -> Option<Vec<u8>> {
     crate::host::read_into(addr as *const u8, &mut bytes).then_some(bytes)
 }
 
-/// The little-endian `u32` at byte `at` of `b`.
+/// The little-endian `u32` at byte `at` of `b`. `const` so the key's meshlet
+/// scan can be pinned by this module's const assertions.
 #[inline]
-fn word_at(b: &[u8], at: usize) -> u32 {
+const fn word_at(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
 }
 
@@ -948,8 +1862,15 @@ fn meshlet_check() -> bool {
 /// Full-buffer meshlet recheck cadence (frames): the 16-byte header is
 /// verified every frame, and a full-buffer stamp check runs every
 /// `MESHLET_FULL_RECHECK_FRAMES` frames (or every frame when
-/// `LVINUX_HW_RT_MESHLET_CHECK=always`).
-const MESHLET_FULL_RECHECK_FRAMES: u64 = 16;
+/// `LVINUX_HW_RT_MESHLET_CHECK=always`). 64 is ReTerry's shipped default
+/// (v0.9.0 `6161d06`, `hwrt.rs:788`; `cf00bba` moved it from 16). With the
+/// BLAS keep window at 120 frames ([`BLAS_KEEP_FRAMES`]) a structure kept
+/// because an instance names it is fully revalidated at least once before it
+/// can be evicted (120 / 64 = 1.875: one or two checks depending on where the
+/// window starts), while the every-frame header check still catches a reused
+/// address immediately. Full stamp checks fall 4x, and each reads every byte
+/// the decode read.
+const MESHLET_FULL_RECHECK_FRAMES: u64 = 64;
 
 fn meshlet_check_always() -> bool {
     static ALWAYS: OnceLock<bool> = OnceLock::new();
@@ -1207,16 +2128,18 @@ fn decode_title_meshlet_ib_read(
         ((m0 << 2) & 0x1_0000) | (m1 & 0xFFFF)
     };
     // The vertex indices the triangles reach (each at most `base_vi` (17
-    // bits) + a 7-bit local index): just those are read.
-    let mut reach = 0u32;
-    for t in 0..tris as usize {
-        let packed = word_at(&body, packed_tris_off + t * 4);
-        let meshlet_id = (packed >> 21) & 0x7FF;
-        if meshlet_id < num_meshlets {
-            let max_loc = (packed & 0x7F).max((packed >> 7) & 0x7F).max((packed >> 14) & 0x7F);
-            reach = reach.max(base_of(meshlet_id) + max_loc + 1);
-        }
-    }
+    // bits) + a 7-bit local index): just those are read. The scan is the
+    // key's too ([`meshlet_reach`]), so the two cannot disagree about which
+    // vertex-index bytes the build reads.
+    let reach = meshlet_reach(
+        &body,
+        MeshletSpans {
+            used_end: used_end as u64,
+            vertex_indices: vertex_indices_off,
+            tris,
+            meshlets: num_meshlets,
+        },
+    );
     let vi_addr = ib.checked_add(vertex_indices_off)?;
     let vi = if reach == 0 {
         // The read in place still asks whether the vertex indices begin in a
@@ -1296,7 +2219,9 @@ fn decode_title_meshlet_ib_in_place(
         }
     };
     // The vertex indices the triangles reach, for the stamp: the same scan
-    // the read from copies makes.
+    // [`meshlet_reach`] makes for the read from copies and the rehydrate key,
+    // repeated here over the title's mapping rather than a copy of it (a copy
+    // would undo what this path avoids).
     let mut reach = 0u32;
     for t in 0..tris as usize {
         // SAFETY: `title_readable(ib, vertex_indices_off)` covers every packed triangle.
@@ -1652,6 +2577,13 @@ fn sane_triangle(t: [u32; 3], vertex_count: u32) -> [u32; 3] {
 /// positions to float3 with [`sane_position`]'s rule). Integer work on the
 /// bits only, so no compiler folds a NaN test away. Sources are read through
 /// a root view 16-byte aligned, `src_bias` bytes in.
+///
+/// A triangle's or a vertex's bytes are read with one `Load2`/`Load3` rather
+/// than one scalar `Load` per component (ReTerry `7645e47`, v0.9.0 `hwrt.rs`
+/// `:1137`/`:1159`): three indices are 12 bytes in one `Load3` (32-bit
+/// indices) or 6 bytes in one `Load2` (16-bit, from the 4-byte word that
+/// holds them), and a float3/float2 position is 12/8 bytes in one
+/// `Load3`/`Load2`.
 const SANITIZE_HLSL: &str = r#"
 #define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), UAV(u0)"
 
@@ -1664,15 +2596,6 @@ cbuffer Params : register(b0) {
 ByteAddressBuffer g_src : register(t0);
 RWByteAddressBuffer g_dst : register(u0);
 
-uint index_at(uint i) {
-    if (mode == 1) {
-        return g_src.Load(src_bias + i * 4);
-    }
-    uint at = src_bias + i * 2;
-    uint w = g_src.Load(at & ~3u);
-    return (at & 2u) != 0 ? (w >> 16) : (w & 0xFFFFu);
-}
-
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void clamp_ib(uint3 tid : SV_DispatchThreadID) {
@@ -1680,7 +2603,16 @@ void clamp_ib(uint3 tid : SV_DispatchThreadID) {
     if (t >= count) {
         return;
     }
-    uint3 tri = uint3(index_at(t * 3), index_at(t * 3 + 1), index_at(t * 3 + 2));
+    uint3 tri;
+    if (mode == 1) {
+        tri = g_src.Load3(src_bias + t * 12);
+    } else {
+        uint at = src_bias + t * 6;
+        uint2 w = g_src.Load2(at & ~3u);
+        tri = (at & 2u) != 0
+            ? uint3(w.x >> 16, w.y & 0xFFFFu, w.y >> 16)
+            : uint3(w.x & 0xFFFFu, w.x >> 16, w.y & 0xFFFFu);
+    }
     if (tri.x >= limit || tri.y >= limit || tri.z >= limit) {
         tri = uint3(0, 0, 0);
     }
@@ -1695,7 +2627,7 @@ void copy_vb(uint3 tid : SV_DispatchThreadID) {
         return;
     }
     uint at = src_bias + v * limit;
-    uint3 p = uint3(g_src.Load(at), g_src.Load(at + 4), mode >= 3 ? g_src.Load(at + 8) : 0u);
+    uint3 p = mode >= 3 ? g_src.Load3(at) : uint3(g_src.Load2(at), 0u);
     uint3 m = p & 0x7FFFFFFFu;
     if (m.x > 0x501502F9u || m.y > 0x501502F9u || m.z > 0x501502F9u) {
         p = uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u);
@@ -1901,15 +2833,37 @@ struct BlasRefs {
     /// table in flight holds it.
     #[allow(dead_code)]
     memory: Vec<Arc<BlasMemory>>,
-    /// The console BLAS of each slot of the table (0: empty): what the
-    /// card's marks of use ([`Feedback`]) name.
-    slots: Vec<u64>,
+    /// The table's slot count: [`Feedback`] reads at most this many words.
+    cap: usize,
+    /// The populated `(slot, console BLAS)` pairs in ascending slot order, so
+    /// [`Feedback`] scans the slots the table names instead of every empty
+    /// one (ReTerry v0.9.0 `6161d06`, `hwrt.rs:1663`). Empty on a table built
+    /// without feedback: no mark was written for it.
+    active_slots: Vec<(u32, u64)>,
+    /// The console BLASes the table names, for a top level the content skip
+    /// leaves in place: it uploads no table and reads back no marks, so it
+    /// names these again at every frame it stays ([`name_kept_top_level`]).
+    /// Both shapes of the table fill it — the sampled one with the slots
+    /// [`Feedback`] scans, a frame without a sample from the entries the
+    /// table inserted — so a build that samples nothing still has the live
+    /// keys its kept structure resolves through.
+    keys: Vec<u64>,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for BlasRefs {}
 // SAFETY: as above.
 unsafe impl Sync for BlasRefs {}
+
+/// The BLASes a top level the content skip leaves in place names again at
+/// `frame` (`LVINUX_HW_RT_CONTENT_SKIP`), as a completed feedback pass does
+/// ([`BlasLru::complete`]): the keys of the table it was last built from are
+/// what its instances resolve through. A build without a sample uploads no
+/// table and reads back no marks, so without this its instances would age out
+/// of the LRU ([`BlasLru::victims`]) while every frame still traces them.
+fn name_kept_top_level(lru: &mut BlasLru, frame: u64, refs: &BlasRefs) {
+    lru.named(frame, refs.keys.iter().copied());
+}
 
 // ---------------------------------------------------------------------------
 // BLAS memory budget, least recently used out (#3706)
@@ -1944,6 +2898,60 @@ const BLAS_EVICT_PER_FRAME: usize = 512;
 const FEEDBACK_LOST_FRAMES: u64 = 600;
 /// Frames between two looks at the card's budget.
 const BUDGET_LOOK_FRAMES: u64 = 300;
+/// Frames between two samples of the card's BLAS marks ([`Feedback`]) when
+/// `LVINUX_HW_RT_FEEDBACK_STRIDE=1` (off by default: every build samples, as
+/// before the cadence). `BLAS_KEEP_FRAMES = 120`, so every 4th frame delivers
+/// 30 full samples inside the LRU's keep window while 75% of the `used_buf`
+/// leases, readback copies and CPU scans are gone (ReTerry v0.9.0 `6161d06`
+/// chose 4 and `cf00bba` moved it to 8 with 15 samples; this wave's A/B asks
+/// for 4).
+const FEEDBACK_FRAME_STRIDE: u64 = 4;
+
+/// `LVINUX_HW_RT_FEEDBACK_ALWAYS` (off by default): sample the card's BLAS
+/// marks at every TLAS build, as before the cadence, for an A/B of the stride
+/// alone. (ReTerry v0.9.0 has no environment switch for this: its
+/// `force_feedback` is armed by the live RT toggle's resume, which this tree
+/// does not have.)
+fn feedback_always() -> bool {
+    let on = crate::asked_for!("LVINUX_HW_RT_FEEDBACK_ALWAYS");
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!(on, "hwrt: TLAS BLAS-usage feedback at every build (LVINUX_HW_RT_FEEDBACK_ALWAYS)")
+    });
+    on
+}
+
+/// `LVINUX_HW_RT_FEEDBACK_STRIDE=1` (off by default): sample the card's BLAS
+/// marks every [`FEEDBACK_FRAME_STRIDE`] frames instead of at every TLAS
+/// build. Unset, [`feedback_period`] is 1 and every build samples, byte for
+/// byte the pre-cadence behaviour.
+fn feedback_stride_on() -> bool {
+    let on = crate::asked_for!("LVINUX_HW_RT_FEEDBACK_STRIDE");
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!(
+            on,
+            stride = FEEDBACK_FRAME_STRIDE,
+            "hwrt: TLAS BLAS-usage feedback cadence (LVINUX_HW_RT_FEEDBACK_STRIDE)"
+        )
+    });
+    on
+}
+
+/// The frames between two samples under `asked`
+/// (`LVINUX_HW_RT_FEEDBACK_STRIDE`): every build (1) unless asked.
+const fn feedback_period(asked: bool) -> u64 {
+    if asked { FEEDBACK_FRAME_STRIDE } else { 1 }
+}
+
+/// Whether the TLAS build on `frame` samples the card's BLAS marks under
+/// `asked` (`LVINUX_HW_RT_FEEDBACK_STRIDE`): every build unset, every
+/// [`FEEDBACK_FRAME_STRIDE`]-th asked. The pre-cadence code sampled every
+/// build; [`fast_remap`] and the false shape of [`fill_blas_table`] are only
+/// reached when this returns `false`.
+const fn samples_feedback(frame: u64, asked: bool) -> bool {
+    frame.is_multiple_of(feedback_period(asked))
+}
 
 /// The BLAS budget for a card's local budget of `local` bytes (0: unknown).
 fn blas_budget(local: u64) -> u64 {
@@ -2038,6 +3046,42 @@ struct BlasKey {
     stamps: Vec<u64>,
 }
 
+/// What a submitted build applies to the reuse key at its destination: the
+/// key it was built from ([`BlasKey`]), a removal when its request cannot be
+/// keyed ([`request_keyable`]), or nothing when the switch is off. Carried
+/// from the recording to the list's submission ([`ReadyBlas`],
+/// [`HwRtManager::emit_blas_wave`]): a key installed as the build is recorded
+/// would let another list's identical request skip a structure the build has
+/// not produced — and may never, if the recording is reset unsubmitted.
+enum LruKey {
+    /// `LVINUX_SKIP_UNCHANGED_BLAS` off: no key is kept at all.
+    Off,
+    /// The structure this build leaves at the destination is the key's.
+    Set(BlasKey),
+    /// The request cannot be keyed: no key describes what the build leaves.
+    Clear,
+}
+
+/// Applies `action` for `dest_va`, where `ours` says the lookup table still
+/// names the very structure the build was recorded into. Another entry there
+/// means the destination was allocated anew after the recording and this
+/// build wrote a buffer that no longer lives at the address: its key is left
+/// to the submissions of the builds that do.
+fn apply_key(lru: &mut BlasLru, dest_va: u64, ours: bool, action: LruKey) {
+    if !ours {
+        return;
+    }
+    match action {
+        LruKey::Off => {}
+        LruKey::Set(key) => {
+            lru.built.insert(dest_va, key);
+        }
+        LruKey::Clear => {
+            lru.built.remove(&dest_va);
+        }
+    }
+}
+
 /// When each BLAS was last named or asked for, the title's last request for
 /// each (what it is built again from), and those evicted.
 struct BlasLru {
@@ -2129,7 +3173,18 @@ impl BlasLru {
     /// The marks of TLAS `stamp` came back: the instances named `used`.
     fn complete(&mut self, stamp: u32, used: impl IntoIterator<Item = u64>) {
         let Some(frame) = self.in_flight.remove(&stamp) else { return };
-        for key in used {
+        self.named(frame, used);
+    }
+
+    /// The BLASes `keys` were named at `frame`: in use now, and one evicted
+    /// is queued to be built again when the budget next rolls
+    /// ([`Self::take_wanted`]). A completed feedback pass gives what the
+    /// card marked; a top level the content skip leaves in place gives the
+    /// BLASes its last table names again — it uploads no table and reads
+    /// back no marks, so without this its instances would age out of the
+    /// LRU ([`Self::victims`]) while every frame still traces them.
+    fn named(&mut self, frame: u64, keys: impl IntoIterator<Item = u64>) {
+        for key in keys {
             if key == 0 {
                 continue;
             }
@@ -2213,14 +3268,29 @@ struct Feedback {
     cap: u32,
     readback: Option<ID3D12Resource>,
     bucket: u64,
-    /// The table the list was given at submission ([`BlasRefs::slots`]).
+    /// The table the list was given at submission ([`BlasRefs::active_slots`]).
     table: Arc<Mutex<Option<Arc<BlasRefs>>>>,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Feedback {}
 
-/// The slots of `marks` equal to `stamp`, as the keys `slots` names.
+/// Fast path for [`Feedback`]: the keys of the populated `(slot, key)` pairs
+/// the card marked with `stamp`, without walking the table's empty slots
+/// (ReTerry v0.9.0 `6161d06`, `hwrt.rs:2024`).
+fn marked_active(marks: &[u32], stamp: u32, active: &[(u32, u64)]) -> Vec<u64> {
+    let mut out = Vec::new();
+    for &(slot, key) in active {
+        if marks.get(slot as usize).copied() == Some(stamp) {
+            out.push(key);
+        }
+    }
+    out
+}
+
+/// [`marked_active`] over the whole table, for the test that checks the fast
+/// path against a full scan.
+#[cfg(test)]
 fn marked(marks: &[u32], stamp: u32, slots: &[u64]) -> Vec<u64> {
     marks
         .iter()
@@ -2236,7 +3306,7 @@ impl Drop for Feedback {
         let table = self.table.lock().unwrap_or_else(|e| e.into_inner()).take();
         let mut used = Vec::new();
         if let (Some(rb), Some(table)) = (&self.readback, &table) {
-            let n = (self.cap as usize).min(table.slots.len());
+            let n = (self.cap as usize).min(table.cap);
             let mut ptr = std::ptr::null_mut();
             let range = D3D12_RANGE { Begin: 0, End: n * 4 };
             // SAFETY: a readback buffer of at least `cap` words, the list
@@ -2244,7 +3314,7 @@ impl Drop for Feedback {
             if unsafe { rb.Map(0, Some(&range), Some(&mut ptr)) }.is_ok() && !ptr.is_null() {
                 // SAFETY: mapped above, `n` words.
                 let marks = unsafe { std::slice::from_raw_parts(ptr.cast::<u32>(), n) };
-                used = marked(marks, self.stamp, &table.slots);
+                used = marked_active(marks, self.stamp, &table.active_slots);
                 // SAFETY: mapped above; nothing written.
                 unsafe { rb.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 })) };
                 LRU[5].fetch_add(1, Ordering::Relaxed);
@@ -2277,6 +3347,12 @@ struct Work {
     /// (`NON_PIXEL_SHADER_RESOURCE`) before them, unordered access again
     /// after.
     touched: Vec<ID3D12Resource>,
+    /// Currently bound `SANITIZE_HLSL` pipeline on this list (`0` = none,
+    /// `1` = `clamp_ib`, `2` = `copy_vb`), avoiding redundant root-signature
+    /// and PSO binds across consecutive sanitize dispatches in one BLAS batch
+    /// (ReTerry `7645e47`, v0.9.0 `hwrt.rs:2082`). Reset when a batch is
+    /// flushed ([`HwRtManager::flush_blas_batch`]).
+    sanitize_pso: u8,
 }
 
 /// One region of a BLAS batch's staging bytes whose contents come from title
@@ -2517,6 +3593,33 @@ struct Caps {
 }
 
 const CAPS: Caps = Caps { builds: BUILDS_PER_FRAME, bytes: BUILD_BYTES_PER_FRAME, refits: REFITS_PER_FRAME };
+
+/// Builds and rehydrates given per frame once `LVINUX_HW_RT_CONTENT_SKIP=1`
+/// arms the governor: AMD-4K `d663734`'s `DEFAULT_MAX_BLAS_PER_FRAME = 24`
+/// (`rtas.rs:95`). Our default is 256 (#3706); the switch trades a longer
+/// masked window, and less time under the building thread's `as_map` write
+/// lock, for smaller bursts.
+const GOVERNED_BUILDS_PER_FRAME: u32 = 24;
+
+/// The caps `mode` runs with: the governor's 24 builds a frame only with
+/// the switch fully on; bytes and refits are the same in every mode.
+const fn caps_for(mode: ContentSkip) -> Caps {
+    if matches!(mode, ContentSkip::On) {
+        Caps { builds: GOVERNED_BUILDS_PER_FRAME, ..CAPS }
+    } else {
+        CAPS
+    }
+}
+
+/// [`caps_for`] for the mode read once ([`content_skip`]).
+fn frame_caps() -> Caps {
+    caps_for(content_skip())
+}
+
+/// `LVINUX_HW_RT_CONTENT_SKIP`'s counts since the start: 0 top-level builds
+/// skipped, 1 that `report` would have skipped, 2 skip decisions rejected,
+/// 3 BLAS requests deferred by the governor's cap.
+static CSKIP: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// What the current frame has given so far.
 #[derive(Debug)]
@@ -2847,7 +3950,9 @@ void remap(uint3 tid : SV_DispatchThreadID) {
 
         if ((c_lo | c_hi) != 0) {
             uint slot = hash_u64(c_lo, c_hi) & table_mask;
-            // Probe up to 64 slots (table load factor <= 0.5).
+            // Probe up to 64 slots. `table_entries` stops inserting once the
+            // table is three quarters full, and a key past that (or in a
+            // 64-slot cluster) is left out: its instance is masked below.
             [loop]
             for (uint step = 0; step < 64; ++step) {
                 uint at = (slot + step) & table_mask;
@@ -2857,8 +3962,12 @@ void remap(uint3 tid : SV_DispatchThreadID) {
                 }
                 if (entry.x == c_lo && entry.y == c_hi) {
                     // Named by an instance (built, waiting or evicted): the
-                    // LRU's mark, read back once the list has run.
-                    g_used.Store(at * 4, stamp);
+                    // LRU's mark, read back once the list has run. Skipped on
+                    // a non-sampled frame (`stamp == 0`, ReTerry v0.9.0
+                    // `6161d06`), where u2 is a dummy never written.
+                    if (stamp != 0) {
+                        g_used.Store(at * 4, stamp);
+                    }
                     h_lo = entry.z;
                     h_hi = entry.w;
                     // Host address 0: its build waits for a later frame
@@ -2905,7 +4014,76 @@ void remap(uint3 tid : SV_DispatchThreadID) {
         }
     }
 }
+
+// A frame without a sample (`stamp == 0`; with
+// `LVINUX_HW_RT_FEEDBACK_STRIDE=1`, three of four): the same remapped
+// descriptors as `remap`, with no `g_used` mark and no `g_stats` atomics at
+// all, so the entry binds neither and the frame's masked-instance counts stay
+// as their last sampled value. ReTerry `cc56c98` (v0.9.0 `hwrt.rs:2542`),
+// whose version also avoided LDS and a barrier that this `remap` no longer has.
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void remap_fast(uint3 tid : SV_DispatchThreadID) {
+    uint idx = tid.x;
+    if (idx >= num_instances) {
+        return;
+    }
+    uint src_off = src_bias + idx * 64;
+    uint dst_off = idx * 64;
+
+    uint4 d0 = g_src.Load4(src_off + 0);
+    uint4 d1 = g_src.Load4(src_off + 16);
+    uint4 d2 = g_src.Load4(src_off + 32);
+    uint4 d3 = g_src.Load4(src_off + 48);
+
+    uint c_lo = d3.z;
+    uint c_hi = d3.w;
+    uint h_lo = 0;
+    uint h_hi = 0;
+    bool found = false;
+
+    if ((c_lo | c_hi) != 0) {
+        uint slot = hash_u64(c_lo, c_hi) & table_mask;
+        [loop]
+        for (uint step = 0; step < 64; ++step) {
+            uint at = (slot + step) & table_mask;
+            uint4 entry = g_table.Load4(at * 16);
+            if ((entry.x | entry.y) == 0) {
+                break;
+            }
+            if (entry.x == c_lo && entry.y == c_hi) {
+                h_lo = entry.z;
+                h_hi = entry.w;
+                found = (h_lo | h_hi) != 0;
+                break;
+            }
+        }
+    }
+
+    if (found) {
+        d3.z = h_lo;
+        d3.w = h_hi;
+    } else {
+        d3.x &= 0x00FFFFFFu;
+        d3.z = 0;
+        d3.w = 0;
+    }
+
+    g_dst.Store4(dst_off + 0, d0);
+    g_dst.Store4(dst_off + 16, d1);
+    g_dst.Store4(dst_off + 32, d2);
+    g_dst.Store4(dst_off + 48, d3);
+}
 "#;
+
+/// Whether this build's remap uses [`REMAP_HLSL`]'s `remap_fast`: a frame
+/// that records no `g_used` mark (`stamp == 0`; with
+/// `LVINUX_HW_RT_FEEDBACK_STRIDE=1` three frames of four:
+/// [`FEEDBACK_FRAME_STRIDE`]) samples neither the marks nor the counts, so
+/// the entry that writes neither is bound. Unset, no frame takes this path.
+const fn fast_remap(stamp: u32) -> bool {
+    stamp == 0
+}
 
 #[inline]
 fn hash_u64(va: u64) -> u32 {
@@ -3074,6 +4252,10 @@ struct PreparedBlas<'a> {
     source_va: u64,
     was_update_req: bool,
     flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS,
+    /// The title's flags before [`pc_build_flags_at`]: `LVINUX_RT_FAST_TRACE`
+    /// counts and reports the builds by what the title asked
+    /// ([`rt_built`]).
+    title_flags: u32,
     geoms: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
     /// The title's index buffer of each geometry, and a meshlet decode's
     /// content ([`refit_topology`], [`GeomKey`]).
@@ -3092,6 +4274,11 @@ struct PreparedBlas<'a> {
     /// What this build read, if every input is accounted for: recorded once
     /// the build is issued ([`skip_unchanged_blas`]).
     key: Option<BlasKey>,
+    /// A rehydrate's material to keep once its build is submitted
+    /// (`LVINUX_HW_RT_REHYDRATE_FULL`): only when every geometry was given.
+    /// Carried into the wave ([`ReadyBlas::rehydrate`]), so a build that
+    /// never reaches a recorded wave keeps nothing.
+    rehydrate: Option<RehydrateKeyed>,
 }
 
 struct ReadyBlas<'a> {
@@ -3099,12 +4286,20 @@ struct ReadyBlas<'a> {
     was_update_req: bool,
     is_refit: bool,
     flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS,
+    /// [`PreparedBlas::title_flags`].
+    title_flags: u32,
     geoms: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
     dest_as: Arc<HostAs>,
     src_as: Option<Arc<HostAs>>,
     source_gpu_va: u64,
     scratch_off: u64,
     postbuild: &'a [(u64, u32)],
+    /// [`PreparedBlas::rehydrate`]: kept only when this build is recorded in
+    /// a wave that holds its scratch lease ([`HwRtManager::emit_blas_wave`]).
+    rehydrate: Option<RehydrateKeyed>,
+    /// What this build applies to the reuse key at [`Self::dest_va`] as the
+    /// list is submitted ([`LruKey`], [`HwRtManager::emit_blas_wave`]).
+    lru_key: LruKey,
 }
 
 impl HostAs {
@@ -3145,9 +4340,27 @@ struct HostAs {
     refs: Mutex<Option<Arc<BlasRefs>>>,
     /// A BLAS: its bytes in the budget's ledger ([`BlasMemory`]).
     memory: Option<Arc<BlasMemory>>,
-    /// A BLAS: set when the build recorded in a list has been submitted, so
-    /// a refit may read it ([`refit_sources_built`]).
+    /// Set when the build recorded in a list has been submitted, so a refit
+    /// may read a BLAS ([`refit_sources_built`]) and a copy may alias either
+    /// kind ([`copy_may_alias`]). Until then the buffer holds whatever its
+    /// last submitted build left (nothing, for a fresh one).
     built: Arc<AtomicBool>,
+    /// The token of the last build of this structure recorded into a list
+    /// ([`next_build_token`]); 0 before one is. With `build_in`, the host
+    /// list that recorded it: the recording holds the same token, so a copy
+    /// in that recording knows the build runs before it
+    /// ([`build_in_recording`], [`copy_may_alias`]).
+    build_token: AtomicU64,
+    /// The host list ([`HostList`] address) of the recording named by
+    /// `build_token`; 0 before any.
+    build_in: AtomicUsize,
+    /// Set by [`HwRtManager::execute_copy`] when this structure is aliased to
+    /// a second console VA. [`may_reuse_in_place`] refuses to rebuild a TLAS
+    /// whose buffer a copy names: the alias would otherwise be rebuilt under
+    /// the other address's readers. A second worker's transient `Arc` does
+    /// not set it, so concurrent THIN workers reuse one TLAS in place
+    /// (Darner `353404b`).
+    copied: AtomicBool,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -3189,6 +4402,127 @@ impl Drop for HostAs {
             retire(refs);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// The TLAS mirror (`tlas_map`) and the content skip's signature
+// ---------------------------------------------------------------------------
+
+/// What a top level's last submitted build read: its host buffer, the
+/// instance count and host build flags, the BLAS table's generation
+/// (`as_map_version`), and the revision of the instance-descriptor copy it
+/// read, with nothing new left on the title side ([`Shadow::revision`],
+/// [`Shadow::nothing_new`]). A later build that finds all of them equal may
+/// leave the structure in place (`LVINUX_HW_RT_CONTENT_SKIP`). AMD-4K
+/// `d663734`'s `TlasBuildSignature` (`rtas.rs:1795`): their
+/// `hash_tlas_instance_bytes` is our copy revision, which is exact for every
+/// write this tree tracks, so no bytes are read here.
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct TlasSig {
+    gpu_va: u64,
+    count: u32,
+    flags: u32,
+    version: u64,
+    stamps: Vec<u64>,
+}
+
+/// One host top level in [`HwRtManager::tlas_map`]: the buffer a per-draw
+/// lookup returns and what its last submitted build read (`None` after a new
+/// buffer or a copy, until a build submits).
+struct TlasSlot {
+    buffer: ID3D12Resource,
+    sig: Option<TlasSig>,
+}
+
+/// The mirror's index of `console_va`.
+fn mirror_find<T>(mirror: &[(u64, u64, T)], console_va: u64) -> Option<usize> {
+    mirror.iter().position(|(va, ..)| *va == console_va)
+}
+
+/// Puts `payload` for `console_va` in the mirror at `gpu_va`, one entry per
+/// console address: an entry there is replaced and given back, so the caller
+/// retires its buffer past the fences (the mirror is what keeps a replaced
+/// TLAS buffer alive between the map's replacement and the last list that
+/// names it).
+fn mirror_put<T>(
+    mirror: &mut Vec<(u64, u64, T)>,
+    console_va: u64,
+    gpu_va: u64,
+    payload: T,
+) -> Option<T> {
+    if let Some(at) = mirror_find(mirror, console_va) {
+        mirror[at].1 = gpu_va;
+        return Some(std::mem::replace(&mut mirror[at].2, payload));
+    }
+    mirror.push((console_va, gpu_va, payload));
+    None
+}
+
+/// Removes `console_va`'s entry, giving its payload back (retired by the
+/// caller).
+fn mirror_remove<T>(mirror: &mut Vec<(u64, u64, T)>, console_va: u64) -> Option<T> {
+    mirror_find(mirror, console_va).map(|at| mirror.swap_remove(at).2)
+}
+
+/// Why [`tlas_skip_decision`] does or does not leave a top level in place.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TlasSkipDecision {
+    Skip,
+    Disabled,
+    NoPriorBuild,
+    ContentUnknown,
+    BufferChanged,
+    TableChanged,
+    CountChanged,
+    FlagsChanged,
+    ContentChanged,
+}
+
+/// Whether a TLAS build of `count` instances with host flags `flags` may
+/// leave the structure at `gpu_va` in place: only when the switch asks, the
+/// last submitted build's signature names this same buffer, its instance copy
+/// is still readable at a revision the signature recorded (so the bytes are
+/// provably unchanged), and neither the BLAS table's generation, the count
+/// nor the flags moved. AMD-4K `d663734` `tlas_skip_decision`
+/// (`rtas.rs:1816-1866`), whose extra `RetirerNeedsEpoch` case this tree has
+/// no retirer for.
+#[allow(clippy::too_many_arguments)]
+fn tlas_skip_decision(
+    mode: ContentSkip,
+    sig: Option<&TlasSig>,
+    gpu_va: u64,
+    count: u32,
+    flags: u32,
+    version: u64,
+    stamps: Option<&[u64]>,
+) -> TlasSkipDecision {
+    if mode == ContentSkip::Off {
+        return TlasSkipDecision::Disabled;
+    }
+    let Some(sig) = sig else { return TlasSkipDecision::NoPriorBuild };
+    if sig.gpu_va != gpu_va {
+        return TlasSkipDecision::BufferChanged;
+    }
+    let Some(stamps) = stamps else { return TlasSkipDecision::ContentUnknown };
+    if sig.version != version {
+        return TlasSkipDecision::TableChanged;
+    }
+    if sig.count != count {
+        return TlasSkipDecision::CountChanged;
+    }
+    if sig.flags != flags {
+        return TlasSkipDecision::FlagsChanged;
+    }
+    if sig.stamps != stamps {
+        return TlasSkipDecision::ContentChanged;
+    }
+    TlasSkipDecision::Skip
+}
+
+/// Whether a decision lets this build be left out: only with the switch
+/// fully on (`report` says what it would skip and builds anyway).
+const fn skip_applies(mode: ContentSkip, decision: TlasSkipDecision) -> bool {
+    matches!((mode, decision), (ContentSkip::On, TlasSkipDecision::Skip))
 }
 
 // ---------------------------------------------------------------------------
@@ -3568,9 +4902,12 @@ struct ScratchPool {
 // free-threaded; accessed under `Mutex`.
 unsafe impl Send for ScratchPool {}
 
-/// CPU-cached linear-probing BLAS remap hash table (`console_va -> host_va`).
-/// Rebuilt in cached RAM only when `as_map_version` changes, then copied
-/// sequentially (write-only) into each TLAS upload buffer with zero WC reads.
+/// CPU-cached linear-probing BLAS remap hash table (`console_va -> host_va`),
+/// one per shape: with the waiting/evicted dummies a sampled frame needs, and
+/// without them (the other frames with `LVINUX_HW_RT_FEEDBACK_STRIDE=1`;
+/// unset, only the full shape is ever filled). Rebuilt in cached RAM only
+/// when `as_map_version` changes, then copied sequentially (write-only) into
+/// each TLAS upload buffer with zero WC reads.
 #[derive(Default)]
 struct CachedBlasTable {
     version: u64,
@@ -3625,6 +4962,10 @@ struct HwRtManager {
     device5: ID3D12Device5,
     remap_root: ID3D12RootSignature,
     remap_pso: ID3D12PipelineState,
+    /// `REMAP_HLSL`'s `remap_fast`: the same remap with no `g_used` mark and
+    /// no `g_stats` atomics, for a build whose frame does not sample them
+    /// ([`fast_remap`]).
+    remap_fast_pso: ID3D12PipelineState,
     /// `SANITIZE_HLSL`: its root signature, `clamp_ib`, `copy_vb`.
     sanitize_root: ID3D12RootSignature,
     clamp_ib_pso: ID3D12PipelineState,
@@ -3635,10 +4976,22 @@ struct HwRtManager {
     leases: Mutex<LeasePool<ID3D12Resource>>,
     empty_tlas: Arc<HostAs>,
     as_map: RwLock<HashMap<u64, Arc<HostAs>>>,
+    /// Per console address, the live top level a per-draw lookup returns: its
+    /// host GPU VA, its buffer (kept alive here, so a buffer `as_map` has
+    /// replaced is retired past the fences rather than dropped under a reader)
+    /// and its last build's signature ([`TlasSig`]). [`tlas_gpu_va`] is called
+    /// for every draw, and `as_map` is written by every BLAS build for
+    /// thousands of entries; this is 1-4. ReTerry `cc56c98` (v0.9.0
+    /// `hwrt.rs:2820`). Lock order: after `as_map`, never held across a list's
+    /// locks.
+    tlas_map: RwLock<Vec<(u64, u64, TlasSlot)>>,
     /// Monotonically incremented whenever a BLAS `console_va -> host_va`
     /// mapping is inserted, replaced with a new GPU VA, copied, or evicted.
     as_map_version: AtomicU64,
-    blas_table: Mutex<CachedBlasTable>,
+    /// Indexed by `want_feedback`: 1 is the shape a sampled frame uploads
+    /// (with waiting/evicted dummies), 0 the ready-only shape of the frames
+    /// without a sample (`LVINUX_HW_RT_FEEDBACK_STRIDE=1`: three of four).
+    blas_table: Mutex<[CachedBlasTable; 2]>,
     /// Per console address, the bottom structure whose build or copy lies in lists submitted so
     /// far: what a top level's instances are given. `as_map` is written as lists are recorded,
     /// up to a frame ahead of the submitting thread, and a top level's table is filled as its
@@ -3674,7 +5027,8 @@ unsafe impl Sync for HwRtManager {}
 
 static STATS: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
 // 0: blas_builds, 1: blas_refits, 2: tlas_builds, 3: rehydrates, 4: copies,
-// 5: evictions, 6: tlas_hits, 7: tlas_misses, 8: decoded_quant24_vbs,
+// 5: structures freed with title memory (the LRU's evictions are `LRU[0]`),
+// 6: tlas_hits, 7: tlas_misses, 8: decoded_quant24_vbs,
 // 9: decoded_meshlet_ibs, 10: blas_update_fallbacks, 11: blas_waves,
 // 12: blas_prep_us, 13: tlas_prep_us,
 // (ours) 14: bytes of host structures alive, 15: bytes decoded (quant24
@@ -3799,6 +5153,66 @@ fn edge_report() -> bool {
     crate::toggled!("LVINUX_HW_RT_EDGE")
 }
 
+/// The counters the `hardware RT` report line prints, loaded together when
+/// the line is due, so its text is a pure function of them ([`report_text`]).
+struct ReportCounts {
+    blas: u64,
+    tlas: u64,
+    built: u64,
+    refit: u64,
+    rebuilt: u64,
+    rehydrated: u64,
+    builds: u64,
+    tlas_found: u64,
+    tlas_missed: u64,
+    copies: u64,
+    copy_refused: u64,
+    copy_unseen: u64,
+    freed: u64,
+    quant24_vbs: u64,
+    meshlet_ibs: u64,
+    decoded_mb: u64,
+    cache_dropped: u64,
+    blas_prep_ms: u64,
+    tlas_prep_ms: u64,
+    skipped_unchanged: u64,
+    as_memory_mb: u64,
+}
+
+/// The `hardware RT` report line, as text: [`ReportCounts`] with the copy
+/// gating counters ([`COPY_REFUSED`], [`COPY_UNSEEN`]) in their slots. Pure,
+/// so the wording and counter order are testable without a device.
+fn report_text(c: &ReportCounts) -> String {
+    format!(
+        "hardware RT: BLAS live {} (built {}, refit {}, refit->rebuild {}, rehydrated {}), TLAS live {} \
+         (builds {}), TLAS asked {} found / {} misses (console TLAS with no host one), copies {} ({} refused \
+         unbuilt, {} source unseen), freed with title memory {}, \
+         quant24 VB {} / meshlet IB {} decoded ({} MB), meshlet IB cache dropped {}, BLAS prep {} ms, TLAS prep \
+         {} ms, skipped unchanged {}, AS memory {} MB",
+        c.blas,
+        c.built,
+        c.refit,
+        c.rebuilt,
+        c.rehydrated,
+        c.tlas,
+        c.builds,
+        c.tlas_found,
+        c.tlas_missed,
+        c.copies,
+        c.copy_refused,
+        c.copy_unseen,
+        c.freed,
+        c.quant24_vbs,
+        c.meshlet_ibs,
+        c.decoded_mb,
+        c.cache_dropped,
+        c.blas_prep_ms,
+        c.tlas_prep_ms,
+        c.skipped_unchanged,
+        c.as_memory_mb,
+    )
+}
+
 /// The lines of the log every five seconds, over `frames` frames.
 pub(crate) fn report_line(frames: f64) {
     if !requested() {
@@ -3819,29 +5233,30 @@ pub(crate) fn report_line(frames: f64) {
         map.values().fold((0u32, 0u32), |(b, t), e| if e.kind == AsKind::Blas { (b + 1, t) } else { (b, t + 1) })
     };
     let s = |i: usize| STATS[i].load(Ordering::Relaxed);
-    tracing::info!(
-        "hardware RT: BLAS live {blas} (built {}, refit {}, refit->rebuild {}, rehydrated {}), TLAS live {tlas} \
-         (builds {}), TLAS asked {} found / {} misses (console TLAS with no host one), copies {}, evicted {}, \
-         quant24 VB {} / meshlet IB {} decoded ({} MB), meshlet IB cache dropped {}, BLAS prep {} ms, TLAS prep \
-         {} ms, skipped unchanged {}, AS memory {} MB",
-        s(0),
-        s(1),
-        s(10),
-        s(3),
-        s(2),
-        s(6),
-        s(7),
-        s(4),
-        s(5),
-        s(8),
-        s(9),
-        s(15) >> 20,
-        s(17),
-        s(12) / 1000,
-        s(13) / 1000,
-        s(16),
-        s(14) >> 20,
-    );
+    let counts = ReportCounts {
+        blas: u64::from(blas),
+        tlas: u64::from(tlas),
+        built: s(0),
+        refit: s(1),
+        rebuilt: s(10),
+        rehydrated: s(3),
+        builds: s(2),
+        tlas_found: s(6),
+        tlas_missed: s(7),
+        copies: s(4),
+        copy_refused: COPY_REFUSED.load(Ordering::Relaxed),
+        copy_unseen: COPY_UNSEEN.load(Ordering::Relaxed),
+        freed: s(5),
+        quant24_vbs: s(8),
+        meshlet_ibs: s(9),
+        decoded_mb: s(15) >> 20,
+        cache_dropped: s(17),
+        blas_prep_ms: s(12) / 1000,
+        tlas_prep_ms: s(13) / 1000,
+        skipped_unchanged: s(16),
+        as_memory_mb: s(14) >> 20,
+    };
+    tracing::info!("{}", report_text(&counts));
     let z = |i: usize| SANITY[i].load(Ordering::Relaxed);
     let (spare, spare_pieces) = {
         let pool = mgr.leases.lock().unwrap_or_else(|e| e.into_inner());
@@ -3912,8 +5327,9 @@ pub(crate) fn report_line(frames: f64) {
     let b = |i: usize| BUDGET[i].load(Ordering::Relaxed);
     let most = |i: usize| BUDGET[i].swap(0, Ordering::Relaxed);
     let skipped = BUDGET[10].swap(0, Ordering::Relaxed) as f64 / frames.max(1.0);
+    let cap = frame_caps().builds;
     tracing::info!(
-        "hardware RT budget (per frame {BUILDS_PER_FRAME} builds+rehydrates / {} MB inputs, {REFITS_PER_FRAME} refits): \
+        "hardware RT budget (per frame {cap} builds+rehydrates / {} MB inputs, {REFITS_PER_FRAME} refits): \
          deferred builds {}, rehydrates {}, refits {}; per frame at most {} given, {} deferred; at most {} waiting, \
          {waiting} now; frames with a backlog {}; chunks {}; past the budget (postbuild/copy) {}; instances masked \
          for a BLAS not built yet {masked}; skipped unchanged {skipped:.1}/frame",
@@ -3928,6 +5344,73 @@ pub(crate) fn report_line(frames: f64) {
         b(4),
         b(5),
     );
+    // The two default-off switches: their lines are absent (today's log)
+    // unless one is set.
+    let content = content_skip();
+    if content != ContentSkip::Off {
+        let [skipped_tlas, would, rejected, deferred] =
+            CSKIP.each_ref().map(|c| c.load(Ordering::Relaxed));
+        tracing::info!(
+            "hardware RT content skip (LVINUX_HW_RT_CONTENT_SKIP={}): top-level builds skipped {skipped_tlas}, \
+             would be skipped {would} (report), decisions rejected {rejected}, BLAS requests deferred by the \
+             governor {deferred}; builds+rehydrates a frame {cap}",
+            if content == ContentSkip::On { "1" } else { "report" },
+        );
+    }
+    let fast = fast_trace();
+    if fast != FastTrace::Off {
+        let [top, top_up, bottom_refit, bottom_static, bottom_up] =
+            FT_BUILDS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+        let changed = FT_CHANGED.swap(0, Ordering::Relaxed);
+        tracing::info!(
+            "hardware RT build flags (LVINUX_RT_FAST_TRACE={}): top-level builds {top}, updates {top_up}; \
+             bottom-level builds {bottom_refit} refittable and {bottom_static} never refitted, updates \
+             {bottom_up}; built with PREFER_FAST_TRACE in place of PREFER_FAST_BUILD by the switch {changed}",
+            match fast {
+                FastTrace::Mode1 => "1",
+                FastTrace::All => "all",
+                _ => "report",
+            },
+        );
+    }
+    // `LVINUX_HW_RT_REHYDRATE_FULL`: absent (today's log) unless set.
+    if rehydrate_full() {
+        let r = |i: usize| RH[i].load(Ordering::Relaxed);
+        let unkeyed: u64 = (0..8).map(|i| r(RH_UNKEYED + i)).sum();
+        let (entries, bytes) = {
+            let cache = rehydrate_cache();
+            cache.as_ref().map_or((0, 0), |c| c.kept())
+        };
+        tracing::info!(
+            "hardware RT rehydrate cache (LVINUX_HW_RT_REHYDRATE_FULL=1): keyed {} ({} MB read: hashed, then \
+             re-read and byte-compared), not \
+             keyed {unkeyed} (late read {}, plain input {}, procedural {}, transform {}, bad shape {}, unreadable \
+             {}, too big {}, postbuild {}); verified hits {} ({} MB of structures reused), same key, other bytes \
+             {} (must be 0), changed or not re-readable while being built {}, no entry {}, build not sent {}; kept \
+             {} ({} MB of {} \
+             MB), evicted {}",
+            r(RH_KEYED),
+            r(RH_READ_BYTES) >> 20,
+            r(RH_UNKEYED),
+            r(RH_UNKEYED + 1),
+            r(RH_UNKEYED + 2),
+            r(RH_UNKEYED + 3),
+            r(RH_UNKEYED + 4),
+            r(RH_UNKEYED + 5),
+            r(RH_UNKEYED + 6),
+            r(RH_UNKEYED + 7),
+            r(RH_HITS),
+            r(RH_HIT_BYTES) >> 20,
+            r(RH_MISMATCH),
+            r(RH_CHANGED),
+            r(RH_MISS),
+            r(RH_UNSENT),
+            entries,
+            bytes >> 20,
+            REHYDRATE_FULL_BYTES >> 20,
+            r(RH_EVICTED),
+        );
+    }
     // The BLAS budget (#3706): live in the lookup table (each structure
     // once), pinned (out of it, still held by a TLAS or a list in flight),
     // freed only past the last fence that could see them.
@@ -3954,7 +5437,7 @@ pub(crate) fn report_line(frames: f64) {
         LEDGER.freed_bytes[1].load(Ordering::Relaxed),
     ];
     tracing::info!(
-        "hardware RT BLAS memory: budget {} MB, live {} MB ({live_n} BLAS), pinned {} MB; evicted {} ({} MB), {evicted_now}          evicted now, named again {}, rebuilt after eviction {}; bytes freed past their fence {} MB (of them evicted {} MB); freed past their fence by kind BLAS {} ({} MB), TLAS {} ({} MB);          requests kept {kept}; TLAS marks read {}, lost {}",
+        "hardware RT BLAS memory: budget {} MB, live {} MB ({live_n} BLAS), pinned {} MB; evicted {} ({} MB), {evicted_now} evicted now, named again {}, rebuilt after eviction {}; bytes freed past their fence {} MB (of them evicted {} MB); freed past their fence by kind BLAS {} ({} MB), TLAS {} ({} MB); requests kept {kept}; TLAS marks read {}, lost {}",
         l(4) >> 20,
         live_bytes >> 20,
         alive.saturating_sub(live_bytes) >> 20,
@@ -4196,16 +5679,96 @@ fn name(buffer: &ID3D12Resource, text: impl FnOnce() -> String) {
     }
 }
 
+/// Which barrier form a ray-tracing batch's completion takes: the enhanced
+/// global barrier (`ID3D12GraphicsCommandList7::Barrier`) when the list
+/// exposes the interface, the device reports enhanced-barrier support
+/// (`D3D12_FEATURE_DATA_D3D12_OPTIONS12::EnhancedBarriersSupported`) and
+/// [`enhanced_barriers_enabled`] allows it, the legacy `ResourceBarrier`
+/// shape otherwise (ReTerry `7645e47`; their fallback is `list7.is_none()`).
+/// The interface alone is not enough: barrier support is a device
+/// capability, and a device that lacks it makes `Barrier` illegal even
+/// though the list exposes the interface. The enhanced form names the writes
+/// and the readers, so it completes the same acceleration-structure work
+/// without draining unrelated graphics or copy work; the legacy form is the
+/// post-`cf00bba` shape (one targeted UAV barrier per structure in the wave,
+/// one untargeted one before a batch). The two sites are `emit_blas_wave`'s
+/// wave completion and `flush_blas_waves`' pre-batch barrier, both in
+/// [`HwRtManager`].
+const fn uses_enhanced_barriers(
+    list7_available: bool,
+    device_supported: bool,
+    enabled: bool,
+) -> bool {
+    list7_available && device_supported && enabled
+}
+
+/// `LVINUX_HW_RT_ENHANCED_BARRIERS` (on unless `0`): whether a list that
+/// exposes `ID3D12GraphicsCommandList7` takes the enhanced barrier form. `0`
+/// forces the legacy shape for an A/B; the interface and the device's own
+/// support are still required ([`uses_enhanced_barriers`]). Read once, as
+/// every switch is.
+fn enhanced_barriers_enabled() -> bool {
+    crate::toggled!("LVINUX_HW_RT_ENHANCED_BARRIERS")
+}
+
+/// Whether the host device can record enhanced barriers, asked once and
+/// cached by [`crate::host::place::enhanced_barriers`] (the
+/// `D3D12_OPTIONS12` feature structure). Never makes the host: a command
+/// list, and so a BLAS wave, cannot exist before the host does.
+fn enhanced_barriers_supported() -> bool {
+    crate::host::host_made().is_some_and(crate::host::place::enhanced_barriers)
+}
+
+/// The barrier decision both sites take, and the fallback's one warning: a
+/// list that exposes `ID3D12GraphicsCommandList7` on a device without
+/// enhanced barriers records the legacy shape (always legal), and the first
+/// wave says why once.
+fn enhanced_barriers_for(list7_available: bool) -> bool {
+    let supported = enhanced_barriers_supported();
+    let enabled = enhanced_barriers_enabled();
+    if list7_available && enabled && !supported && !ENHANCED_FALLBACK_WARNED.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            "hardware RT: the device does not support enhanced barriers; a list with \
+             ID3D12GraphicsCommandList7 records the legacy barrier shape (LVINUX_HW_RT_ENHANCED_BARRIERS)"
+        );
+    }
+    uses_enhanced_barriers(list7_available, supported, enabled)
+}
+
+/// One fallback warning per run for [`enhanced_barriers_for`].
+static ENHANCED_FALLBACK_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// A resource-targeted UAV barrier (the caller must keep `res` alive on the
+/// command list via `list.keep(res)`), as ReTerry `cf00bba` uses for a wave:
+/// one per structure completes its build without draining unrelated work.
+fn uav_barrier_for(res: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: a non-owning pointer kept alive by `list.keep` for
+                // the command list's lifetime; the wrapper is not dropped.
+                pResource: unsafe { std::mem::transmute_copy(res) },
+            }),
+        },
+    }
+}
+
 impl HwRtManager {
     fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
         let device5: ID3D12Device5 = device.cast()?;
         // CS 6.0 for `WaveActiveCountBits`/`WaveIsFirstLane`: one `g_stats`
         // atomic per wave instead of a groupshared counter and two barriers.
         let code = crate::host::compile(REMAP_HLSL, s!("remap"), s!("cs_6_0"))?;
-        // SAFETY: compiled shader carries its own root signature.
-        let (remap_root, remap_pso) = unsafe {
+        // The non-sampled frames' entry (`stamp == 0`): the same root
+        // signature, no `g_used` mark and no `g_stats` atomics (ReTerry
+        // `cc56c98`).
+        let fast_code = crate::host::compile(REMAP_HLSL, s!("remap_fast"), s!("cs_6_0"))?;
+        // SAFETY: compiled shaders carrying their own root signature.
+        let (remap_root, remap_pso, remap_fast_pso) = unsafe {
             let root: ID3D12RootSignature = device.CreateRootSignature(0, &code)?;
-            let pso: ID3D12PipelineState =
+            let pso = |code: &[u8]| -> windows::core::Result<ID3D12PipelineState> {
                 device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                     pRootSignature: std::mem::transmute_copy(&root),
                     CS: D3D12_SHADER_BYTECODE {
@@ -4213,8 +5776,11 @@ impl HwRtManager {
                         BytecodeLength: code.len(),
                     },
                     ..Default::default()
-                })?;
-            (root, pso)
+                })
+            };
+            let remap = pso(&code)?;
+            let fast = pso(&fast_code)?;
+            (root, remap, fast)
         };
         let clamp_code = crate::host::compile(SANITIZE_HLSL, s!("clamp_ib"), s!("cs_5_1"))?;
         let copy_code = crate::host::compile(SANITIZE_HLSL, s!("copy_vb"), s!("cs_5_1"))?;
@@ -4336,6 +5902,7 @@ impl HwRtManager {
             device5,
             remap_root,
             remap_pso,
+            remap_fast_pso,
             sanitize_root,
             clamp_ib_pso,
             copy_vb_pso,
@@ -4343,9 +5910,10 @@ impl HwRtManager {
             leases: Mutex::new(LeasePool::new()),
             empty_tlas,
             as_map: RwLock::new(HashMap::new()),
+            tlas_map: RwLock::new(Vec::new()),
             as_map_version: AtomicU64::new(1),
             shown: RwLock::new(HashMap::new()),
-            blas_table: Mutex::new(CachedBlasTable::default()),
+            blas_table: Mutex::new([CachedBlasTable::default(), CachedBlasTable::default()]),
             decoded_ibs: RwLock::new(HashMap::new()),
             validated_ibs: RwLock::new(HashMap::new()),
             pool: Mutex::new(ScratchPool {
@@ -4353,7 +5921,7 @@ impl HwRtManager {
                 stats,
                 stats_rb,
             }),
-            queue: Mutex::new(BlasQueue { budget: Budget::new(CAPS), waiting: Backlog::new() }),
+            queue: Mutex::new(BlasQueue { budget: Budget::new(frame_caps()), waiting: Backlog::new() }),
             lru: Mutex::new(BlasLru::new(BLAS_KEEP_FRAMES)),
             readbacks: Mutex::new(LeasePool::new()),
             blas_budget: Mutex::new((BLAS_BUDGET_LEAST, u64::MAX)),
@@ -4449,6 +6017,9 @@ impl HwRtManager {
             memory: None,
             // Built above, and waited for.
             built: Arc::new(AtomicBool::new(true)),
+            build_token: AtomicU64::new(0),
+            build_in: AtomicUsize::new(0),
+            copied: AtomicBool::new(false),
         }))
     }
 
@@ -4616,12 +6187,17 @@ impl HwRtManager {
         work.touched.push(buffer);
         Some(va)
     }
-    /// One of `SANITIZE_HLSL`'s copies: `count` threads from `src` (any
-    /// 4-byte aligned card address) to `dst` (16-byte aligned).
+    /// One of `SANITIZE_HLSL`'s copies (`which`: `1` = `clamp_ib`, `2` =
+    /// `copy_vb`): `count` threads from `src` (any 4-byte aligned card
+    /// address) to `dst` (16-byte aligned). The root signature and PSO are
+    /// bound only when the batch has not bound them already
+    /// ([`Work::sanitize_pso`]).
     #[allow(clippy::too_many_arguments)]
     fn sanitize(
         &self,
         list4: &ID3D12GraphicsCommandList4,
+        work: &mut Work,
+        which: u8,
         pso: &ID3D12PipelineState,
         src: u64,
         dst: u64,
@@ -4634,8 +6210,13 @@ impl HwRtManager {
         // destination a lease it holds; the title's binding is set again
         // after it (`bound`).
         unsafe {
-            list4.SetComputeRootSignature(&self.sanitize_root);
-            list4.SetPipelineState(pso);
+            if work.sanitize_pso == 0 {
+                list4.SetComputeRootSignature(&self.sanitize_root);
+            }
+            if work.sanitize_pso != which {
+                list4.SetPipelineState(pso);
+                work.sanitize_pso = which;
+            }
             list4.SetComputeRoot32BitConstants(0, 4, params.as_ptr().cast(), 0);
             list4.SetComputeRootShaderResourceView(1, src & !15);
             list4.SetComputeRootUnorderedAccessView(2, dst);
@@ -4680,8 +6261,9 @@ impl HwRtManager {
     }
 
     /// Allocates or reuses a `HostAs` buffer for `console_va`.
-    /// Never overwrites a buffer shared with a compacted/cloned copy
-    /// (`Arc::strong_count > 1`).
+    /// Never overwrites a buffer shared with a compacted/cloned copy: a
+    /// copied TLAS ([`HostAs::copied`]), or a BLAS another holder's `Arc`
+    /// names ([`may_reuse_in_place`]).
     #[allow(clippy::too_many_arguments)]
     fn alloc_or_reuse_as(
         &self,
@@ -4700,7 +6282,7 @@ impl HwRtManager {
             AsKind::Tlas => tlas_fresh(),
             AsKind::Blas => blas_fresh(),
         };
-        if reuse_in_place(force_new, kind, fresh) {
+        if reuse_in_place(force_new, fresh) {
             let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = map.get(&console_va)
                 && existing.kind == kind
@@ -4711,7 +6293,11 @@ impl HwRtManager {
                         && existing.update_scratch == update_scratch
                         && existing.num_descs == num_descs
                         && existing.geom_keys == geom_keys))
-                && Arc::strong_count(existing) == 1
+                && may_reuse_in_place(
+                    kind,
+                    existing.copied.load(Ordering::Acquire),
+                    Arc::strong_count(existing),
+                )
             {
                 return Some(existing.clone());
             }
@@ -4777,10 +6363,50 @@ impl HwRtManager {
             refs: Mutex::new(refs),
             memory: (kind == AsKind::Blas).then(|| Arc::new(BlasMemory::new(alloc_size, &LEDGER))),
             built: Arc::new(AtomicBool::new(false)),
+            build_token: AtomicU64::new(0),
+            build_in: AtomicUsize::new(0),
+            copied: AtomicBool::new(false),
         });
-        {
+        let replaced = {
             let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
-            map.insert(console_va, entry.clone());
+            // A second recording thread may have mapped a reusable TLAS at
+            // this address between the read above and this write (lists are
+            // recorded on several threads): take it rather than replace it,
+            // so the descriptors that already name its buffer keep a buffer
+            // that is built, not a fresh unbuilt one (Darner `353404b`). The
+            // entry just made is dropped on return, which stages its buffer
+            // back when the AS pool is on ([`HostAs`]'s `Drop`).
+            if kind == AsKind::Tlas
+                && !force_new
+                && !fresh
+                && let Some(existing) = map.get(&console_va)
+                && existing.kind == AsKind::Tlas
+                && existing.size >= need
+                && !existing.copied.load(Ordering::Acquire)
+            {
+                return Some(existing.clone());
+            }
+            let replaced_tlas =
+                map.insert(console_va, entry.clone()).is_some_and(|old| old.kind == AsKind::Tlas);
+            // The mirror names the new buffer, not the one the entry it
+            // replaced held, under the same write lock: a per-draw lookup
+            // never sees the map's new entry beside the mirror's old buffer
+            // (ReTerry `cc56c98`). A console address that is now a BLAS has
+            // no top level to name. The replaced buffer is retired past the
+            // fences below, as the pool would have staged it.
+            if kind == AsKind::Tlas {
+                let slot = TlasSlot { buffer: entry.buffer.clone(), sig: None };
+                let mut tlas = self.tlas_map.write().unwrap_or_else(|e| e.into_inner());
+                mirror_put(&mut tlas, console_va, entry.gpu_va, slot)
+            } else if replaced_tlas {
+                let mut tlas = self.tlas_map.write().unwrap_or_else(|e| e.into_inner());
+                mirror_remove(&mut tlas, console_va)
+            } else {
+                None
+            }
+        };
+        if let Some(old) = replaced {
+            retire_resource(old.buffer);
         }
         if skip_unchanged_blas() {
             // A new buffer at this address is not what the last build left
@@ -4799,32 +6425,84 @@ impl HwRtManager {
     /// slots) with a linear-probing `console_blas_va -> host_blas_va` hash
     /// table. Rebuilds the table in cached CPU RAM only when `as_map_version`
     /// changes, then issues one sequential write-only `memcpy` into WC memory.
-    /// The BLASes the table names ([`BlasRefs`]).
-    fn fill_blas_table(&self, cap: u32, dst_ptr: *mut [u64; 2]) -> Arc<BlasRefs> {
+    ///
+    /// With `want_feedback` false (three frames of four when
+    /// `LVINUX_HW_RT_FEEDBACK_STRIDE=1`; never unset) the `queue.waiting` and
+    /// `lru.evicted` entries are left out of the table altogether, and the
+    /// `active_slots` scan with them: a name for one is not written at all
+    /// (a hash miss in [`REMAP_HLSL`] already outputs `VA = 0, InstanceMask =
+    /// 0`), never the stale host address of a buffer the LRU let go, so the
+    /// table is smaller and its WC upload shorter (ReTerry v0.9.0 `6161d06`,
+    /// `hwrt.rs:3762`). Each shape has a cache of its own (the index is
+    /// `want_feedback`). The BLASes the table names are held either way
+    /// ([`BlasRefs`]).
+    fn fill_blas_table(&self, cap: u32, want_feedback: bool, dst_ptr: *mut [u64; 2]) -> Arc<BlasRefs> {
         let ver = self.as_map_version.load(Ordering::Acquire);
-        let mut cached = self.blas_table.lock().unwrap_or_else(|e| e.into_inner());
+        let mut tables = self.blas_table.lock().unwrap_or_else(|e| e.into_inner());
+        let cached = &mut tables[usize::from(want_feedback)];
         if cached.version != ver
             || cached.cap != cap
             || cached.entries.len() != cap as usize
             || cached.refs.is_none()
         {
-            // Those waiting for their build, and those evicted (#3706):
-            // host address 0, masked; an evicted one named is marked, and
-            // built again.
-            let queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-            let mut waiting: std::collections::HashSet<u64> = queue.waiting.keys().collect();
+            // Those waiting for their build, and those evicted (#3706): on a
+            // feedback frame, host address 0 and masked; an evicted one named
+            // is marked, and built again. The other frames still need the set
+            // to leave a shown entry out; they write no dummy for it
+            // (ReTerry v0.9.0 `6161d06`, `hwrt.rs:3762`).
+            let mut waiting: std::collections::HashSet<u64> = {
+                let queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                let waiting = queue.waiting.keys().collect();
+                drop(queue);
+                waiting
+            };
             waiting.extend(self.lru.lock().unwrap_or_else(|e| e.into_inner()).evicted.keys().copied());
-            drop(queue);
             let map = self.shown.read().unwrap_or_else(|e| e.into_inner());
             let mut live = Vec::new();
             let mut entries_of = Vec::new();
             for (&c_va, entry) in map.iter() {
-                if c_va != 0 {
-                    live.push((c_va, entry.gpu_va));
-                    entries_of.push(entry);
+                if c_va == 0 {
+                    continue;
                 }
+                // Not ready in any shape: the feedback table writes the
+                // `[c_va, 0]` dummy (so the card can mark it), the others
+                // write nothing and the shader's miss clears VA and mask.
+                // Never a stale host address, which the dummy's 0 rules out.
+                if !want_feedback && waiting.contains(&c_va) {
+                    continue;
+                }
+                live.push((c_va, entry.gpu_va));
+                entries_of.push(entry);
             }
-            let (entries, named) = table_entries(cap, &live, &waiting);
+            let none_waiting = std::collections::HashSet::new();
+            let (entries, named) = table_entries(
+                cap,
+                &live,
+                if want_feedback { &waiting } else { &none_waiting },
+            );
+            let active_slots: Vec<(u32, u64)> = if want_feedback {
+                entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| e[0] != 0)
+                    .map(|(i, e)| (i as u32, e[0]))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            // What the content skip names again ([`name_kept_top_level`]):
+            // the sampled table's slots [`Feedback`] scans (the waiting
+            // dummies among them, as before), or — on a frame that samples
+            // nothing — the entries the table inserted, `named`'s places in
+            // `live`. The unsampled shape has no dummies (its waiting are
+            // masked by the shader's miss and named by their own request,
+            // [`BlasLru::asked`]) and no mark, but its keys are the ones its
+            // kept top level resolves through.
+            let keys: Vec<u64> = if want_feedback {
+                active_slots.iter().map(|&(_, key)| key).collect()
+            } else {
+                named.iter().map(|&i| live[i].0).collect()
+            };
             let mut held = Vec::with_capacity(named.len());
             let mut memory = Vec::with_capacity(named.len());
             for i in named {
@@ -4835,13 +6513,18 @@ impl HwRtManager {
             }
             drop(entries_of);
             drop(map);
-            let slots = entries.iter().map(|e| e[0]).collect();
             cached.entries = entries;
             cached.version = ver;
             cached.cap = cap;
             // The snapshot it replaces may still be held by TLASes: retired
             // with them.
-            if let Some(old) = cached.refs.replace(Arc::new(BlasRefs { held, memory, slots })) {
+            if let Some(old) = cached.refs.replace(Arc::new(BlasRefs {
+                held,
+                memory,
+                cap: cap as usize,
+                active_slots,
+                keys,
+            })) {
                 retire(old);
             }
         }
@@ -5056,13 +6739,22 @@ impl HwRtManager {
             wave.clear();
             return;
         };
-        let uav_barrier = D3D12_RESOURCE_BARRIER {
-            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-            ..Default::default()
+        // The wave's completion: one targeted UAV barrier per structure when
+        // the list takes the legacy form (ReTerry `cf00bba`), a single global
+        // barrier when it takes the enhanced one (ReTerry `7645e47`).
+        let list7 = list.list7();
+        let enhanced = enhanced_barriers_for(list7.is_some());
+        let mut uav_barriers: Vec<D3D12_RESOURCE_BARRIER> = if enhanced {
+            Vec::new()
+        } else {
+            Vec::with_capacity(wave.len())
         };
 
         for r in wave.iter() {
             list.keep(&r.dest_as.buffer);
+            if !enhanced {
+                uav_barriers.push(uav_barrier_for(&r.dest_as.buffer));
+            }
             if let Some(ref src) = r.src_as {
                 list.keep(&src.buffer);
             }
@@ -5090,12 +6782,43 @@ impl HwRtManager {
                 );
             }
         }
-        // One UAV barrier completes all concurrent BLAS builds/refits in this wave.
-        // SAFETY: open list.
-        unsafe { list4.ResourceBarrier(&[uav_barrier]) };
+        // Complete all concurrent BLAS builds/refits in this wave without
+        // draining unrelated graphics or copy work, when the list takes
+        // enhanced barriers (ReTerry `7645e47`): the writers are the BLAS
+        // builds, the readers every shading stage (the traces), later builds
+        // and refits (a wave's AS may be another's source), AS copies and
+        // postbuild-info emits. The targeted barriers above complete them too
+        // on the legacy path (ReTerry `cf00bba`).
+        match (list7, enhanced) {
+            (Some(list7), true) => {
+                let gb = [D3D12_GLOBAL_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+                    SyncAfter: D3D12_BARRIER_SYNC_ALL_SHADING
+                        | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+                        | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE
+                        | D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO,
+                    AccessBefore: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+                    AccessAfter: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
+                }];
+                let group = D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_GLOBAL,
+                    NumBarriers: 1,
+                    Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: gb.as_ptr() },
+                };
+                // SAFETY: open list; `gb` outlives the call.
+                unsafe { list7.Barrier(&[group]) };
+            }
+            // SAFETY: open list, every `dest_as.buffer` is kept on `list`.
+            _ => unsafe { list4.ResourceBarrier(&uav_barriers) },
+        }
         STATS[11].fetch_add(1, Ordering::Relaxed);
 
         self.show(list, wave.iter().map(|r| (r.dest_va, r.dest_as.shown())).collect());
+        // The builds this list records: a copy later in it may alias their
+        // buffers now, their commands run first ([`copy_may_alias`]).
+        for r in wave.iter() {
+            note_build_recorded(list, &r.dest_as);
+        }
         // From when this list is submitted, a build of this wave may be a
         // refit's source ([`refit_sources_built`]): until then the buffer
         // holds whatever it last did (nothing, for a new one).
@@ -5105,15 +6828,48 @@ impl HwRtManager {
                 b.store(true, Ordering::Release);
             }
         });
+        // A rehydrate's material is kept only now: this wave holds its
+        // scratch lease, so these are builds the list records. A wave the
+        // lease above dropped records none, and its materials die with it;
+        // a prepared build that never reached a wave keeps nothing either.
+        // The store runs as the list is submitted: a list the title never
+        // submits records a build that never ran, and an in-place reuse
+        // would leave the address holding the previous build's bytes.
+        let materials: Vec<(Arc<HostAs>, RehydrateKeyed)> = wave
+            .iter_mut()
+            .filter_map(|r| r.rehydrate.take().map(|keyed| (r.dest_as.clone(), keyed)))
+            .collect();
+        if !materials.is_empty() {
+            // `at_submit` wants an `Fn`: the materials are taken out of
+            // their slot, so a second run keeps nothing.
+            let slot = Mutex::new(materials);
+            list.at_submit(move || {
+                let materials = std::mem::take(&mut *slot.lock().unwrap_or_else(|e| e.into_inner()));
+                for (kept, keyed) in materials {
+                    rehydrate_keep(keyed, &kept);
+                }
+            });
+        }
         let mut builds = 0u64;
         let mut refits = 0u64;
         let mut fallbacks = 0u64;
         let mut pb_items: Vec<(u64, u64, &[(u64, u32)])> = Vec::new();
-        for r in wave.drain(..) {
+        // The reuse keys this wave's builds leave, applied as the list is
+        // submitted ([`LruKey`]); empty with `LVINUX_SKIP_UNCHANGED_BLAS` off.
+        let mut lru_keys: Vec<(u64, Weak<HostAs>, LruKey)> = Vec::new();
+        for mut r in wave.drain(..) {
+            let lru_key = std::mem::replace(&mut r.lru_key, LruKey::Off);
+            if !matches!(lru_key, LruKey::Off) {
+                lru_keys.push((r.dest_va, Arc::downgrade(&r.dest_as), lru_key));
+            }
             if !r.postbuild.is_empty() {
                 // One barrier pair for the whole wave, not one per structure.
                 pb_items.push((r.dest_as.gpu_va, r.dest_as.size, r.postbuild));
             }
+            // `LVINUX_RT_FAST_TRACE`'s per-kind counts: a fallback full
+            // build that took an update request counts as an update, as
+            // gimmzy's `(false, true, _)` kind does.
+            rt_built(false, r.title_flags, r.is_refit || r.was_update_req);
             if r.is_refit {
                 refits += 1;
             } else if r.was_update_req {
@@ -5121,6 +6877,37 @@ impl HwRtManager {
             } else {
                 builds += 1;
             }
+        }
+        if !lru_keys.is_empty() {
+            // The reuse keys are applied as the list is submitted, beside
+            // `HostAs::built` above: a build merely recorded has not produced
+            // the structure its key claims ([`LruKey`]). The lookup table
+            // must still name the very entry the build was recorded into: an
+            // entry allocated anew at the address means this build wrote a
+            // buffer that no longer lives there, and a key installed for the
+            // address would describe another buffer's bytes. A list the
+            // title resets without submitting applies nothing, leaving the
+            // key of the build whose bytes are still at the address.
+            let keys = Mutex::new(lru_keys);
+            list.at_submit(move || {
+                // `at_submit` wants an `Fn`: the keys are taken, so a second
+                // run (which no path makes) applies nothing.
+                let keys = std::mem::take(&mut *keys.lock().unwrap_or_else(|e| e.into_inner()));
+                if keys.is_empty() {
+                    return;
+                }
+                let Some(mgr) = manager() else { return };
+                // `lru` before `as_map`, the order `evict_over_budget` takes
+                // them (it holds `lru` while it removes the victims).
+                let mut lru = mgr.lru.lock().unwrap_or_else(|e| e.into_inner());
+                let map = mgr.as_map.read().unwrap_or_else(|e| e.into_inner());
+                for (dest_va, entry, action) in keys {
+                    let ours = entry
+                        .upgrade()
+                        .is_some_and(|entry| map.get(&dest_va).is_some_and(|current| Arc::ptr_eq(current, &entry)));
+                    apply_key(&mut lru, dest_va, ours, action);
+                }
+            });
         }
         if !pb_items.is_empty() {
             self.emit_postbuild_batch(list, list4, &pb_items);
@@ -5148,6 +6935,9 @@ impl HwRtManager {
         if prepared.is_empty() {
             stage.clear();
             late.clear();
+            // A sanitise dispatch whose build was abandoned still leaves the
+            // batch's pipeline bound: bind both again next time.
+            work.sanitize_pso = 0;
             return;
         }
         // The sanitised copies, written by `SANITIZE_HLSL` in unordered
@@ -5183,6 +6973,10 @@ impl HwRtManager {
             // SAFETY: as above.
             unsafe { list4.ResourceBarrier(&to_uav) };
         }
+        // What the sanitize dispatches bound is no longer known after the
+        // flush: the next batch binds the root signature and PSO again
+        // (ReTerry `7645e47`).
+        work.sanitize_pso = 0;
     }
 
     fn flush_blas_waves(
@@ -5236,9 +7030,33 @@ impl HwRtManager {
             ..Default::default()
         };
         // Ensure prior skinning/compute writes to VBs/IBs and prior BLAS builds
-        // are visible to this batch.
-        // SAFETY: open list.
-        unsafe { list4.ResourceBarrier(&[uav_barrier]) };
+        // are visible to this batch, without stalling unrelated graphics/copy
+        // work when the list takes enhanced barriers (ReTerry `7645e47`): the
+        // writers are every shading stage and earlier BLAS builds, the readers
+        // this batch's builds (their inputs as shader resources, their sources
+        // as acceleration structures).
+        let list7 = list.list7();
+        if let (Some(list7), true) = (list7, enhanced_barriers_for(list7.is_some())) {
+            let gb = [D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING
+                    | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+                SyncAfter: D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+                AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                    | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+                AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+                    | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
+            }];
+            let group = D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: gb.as_ptr() },
+            };
+            // SAFETY: open list; `gb` outlives the call.
+            unsafe { list7.Barrier(&[group]) };
+        } else {
+            // SAFETY: open list.
+            unsafe { list4.ResourceBarrier(&[uav_barrier]) };
+        }
 
         const ALLOW_UPDATE: i32 =
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0;
@@ -5417,19 +7235,20 @@ impl HwRtManager {
                     )
                 };
 
-            // The structure at `dest_va` is (about to be) this build's: from
-            // here an identical request at the same input revisions reuses it.
-            if skip_unchanged_blas() {
-                let mut lru = self.lru.lock().unwrap_or_else(|e| e.into_inner());
+            // What this build leaves the reuse key at `dest_va` as, applied
+            // as the list is submitted ([`Self::emit_blas_wave`]): the
+            // structure is this build's only once its commands have been
+            // sent. A key installed here would let another list's identical
+            // request skip a build that may submit after that list — or
+            // never, when the title resets the recording.
+            let lru_key = if skip_unchanged_blas() {
                 match key {
-                    Some(key) => {
-                        lru.built.insert(pb.dest_va, key);
-                    }
-                    None => {
-                        lru.built.remove(&pb.dest_va);
-                    }
+                    Some(key) => LruKey::Set(key),
+                    None => LruKey::Clear,
                 }
-            }
+            } else {
+                LruKey::Off
+            };
 
             let need_aligned = scratch_need.max(256).next_multiple_of(256);
             let dest_gpu = dest_as.gpu_va;
@@ -5449,12 +7268,17 @@ impl HwRtManager {
                 was_update_req: pb.was_update_req,
                 is_refit,
                 flags: ready_flags,
+                title_flags: pb.title_flags,
                 geoms: host_geoms,
                 dest_as,
                 src_as,
                 source_gpu_va,
                 scratch_off,
                 postbuild: pb.postbuild,
+                // A refit updates a source in place: it is not this
+                // material's build and must never be kept as one.
+                rehydrate: if is_refit { None } else { pb.rehydrate },
+                lru_key,
             });
         }
         self.emit_blas_wave(list, list4, &mut wave, wave_scratch);
@@ -5553,6 +7377,11 @@ impl HwRtManager {
                     };
                     BUDGET[i].fetch_add(1, Ordering::Relaxed);
                     budget.deferred += 1;
+                    if content_skip() == ContentSkip::On {
+                        // Deferred by the governor's caps (`BUDGET` is the
+                        // same count for the default ones).
+                        CSKIP[3].fetch_add(1, Ordering::Relaxed);
+                    }
                     moved |= waiting.push(key, b, job, bytes);
                 }
             }
@@ -5650,6 +7479,100 @@ impl HwRtManager {
         unchanged_stamps(&stamps, stamps_of(&ranges))
     }
 
+    /// `LVINUX_HW_RT_REHYDRATE_FULL`: the kept structure this rehydrate's
+    /// inputs were already built into, when its material is byte-for-byte the
+    /// same now; otherwise the keyed material to keep once the build is
+    /// submitted. Counters say what was keyed and why not.
+    fn rehydrate_attempt(&self, list: &HostList, b: &OwnedBuild) -> RehydrateAttempt {
+        let keyed = match rehydrate_material(b) {
+            Ok(keyed) => {
+                RH[RH_KEYED].fetch_add(1, Ordering::Relaxed);
+                RH[RH_READ_BYTES].fetch_add(keyed.material.len() as u64, Ordering::Relaxed);
+                keyed
+            }
+            Err(reason) => {
+                RH[RH_UNKEYED + reason.index()].fetch_add(1, Ordering::Relaxed);
+                return RehydrateAttempt::Unkeyed;
+            }
+        };
+        let found = {
+            let mut cache = rehydrate_cache();
+            cache.as_mut().map_or(RehydrateLook::Miss, |c| c.look(&keyed.hash, &keyed.material))
+        };
+        match found {
+            // A build of a list not submitted yet is not the structure its
+            // bytes would build: the address may be reused in place (its
+            // contents are the previous build's until the list is submitted).
+            RehydrateLook::Hit(kept) if kept.built.load(Ordering::Acquire) => {
+                self.rehydrate_serve(list, b, &kept);
+                RehydrateAttempt::Served
+            }
+            RehydrateLook::Hit(_) => {
+                RH[RH_UNSENT].fetch_add(1, Ordering::Relaxed);
+                RehydrateAttempt::Keyed(keyed)
+            }
+            RehydrateLook::OtherInputs => {
+                RH[RH_MISMATCH].fetch_add(1, Ordering::Relaxed);
+                RehydrateAttempt::Keyed(keyed)
+            }
+            RehydrateLook::Miss => {
+                RH[RH_MISS].fetch_add(1, Ordering::Relaxed);
+                RehydrateAttempt::Keyed(keyed)
+            }
+        }
+    }
+
+    /// Maps the kept structure at the rehydrate's destination, as a copy of
+    /// the title's would (`execute_copy`'s alias): the same buffer at the new
+    /// console address, no card work.
+    fn rehydrate_serve(&self, list: &HostList, b: &OwnedBuild, kept: &Arc<HostAs>) {
+        // Aliased: the map now holds the same Arc at two console addresses
+        // and the cache a third, and `may_reuse_in_place` rebuilds a BLAS in
+        // place only while no holder beyond the map keeps it — so a build at
+        // either address allocates a fresh buffer while the alias lives.
+        // `copied` mirrors `execute_copy`'s convention (a TLAS's reuse rule
+        // reads it; a BLAS's guard is the Arc count).
+        kept.copied.store(true, Ordering::Release);
+        let mut replaced_mirror = None;
+        let (previous, previous_tlas) = {
+            let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
+            let previous = map.insert(b.dest_va, kept.clone());
+            let previous_tlas = previous.as_ref().is_some_and(|old| old.kind == AsKind::Tlas);
+            if previous_tlas {
+                // A previous top level at the address: its mirror slot goes,
+                // retired past the fences that may read it.
+                let mut tlas = self.tlas_map.write().unwrap_or_else(|e| e.into_inner());
+                replaced_mirror = mirror_remove(&mut tlas, b.dest_va);
+            }
+            (previous, previous_tlas)
+        };
+        if let Some(old) = replaced_mirror {
+            retire_resource(old.buffer);
+        }
+        // The address held a top level: the shader-visible heaps' slots that
+        // name its console VA still point at its buffer, and the heap's kept
+        // clone pins it past the map's replacement. Re-point them at the
+        // structure that lives at the address now, as `execute_copy` does
+        // when it aliases a top level ([`crate::descriptor::refresh_tlas_views`]),
+        // so the retired buffer is let go rather than held until the title
+        // rewrites the slot.
+        if previous_tlas {
+            crate::descriptor::refresh_tlas_views(b.dest_va, kept.gpu_va, &kept.buffer);
+        }
+        // The replaced entry goes outside `as_map`'s lock (`HostAs::Drop`
+        // stages a buffer back into the pool).
+        drop(previous);
+        list.keep(&kept.buffer);
+        self.show(list, vec![(b.dest_va, kept.shown())]);
+        self.as_map_version.fetch_add(1, Ordering::Release);
+        // The structure at the destination is this one, not a build's of its
+        // own: a request key left there must not reuse it (`Lru::copied`'s
+        // first act).
+        self.lru.lock().unwrap_or_else(|e| e.into_inner()).built.remove(&b.dest_va);
+        RH[RH_HITS].fetch_add(1, Ordering::Relaxed);
+        RH[RH_HIT_BYTES].fetch_add(kept.size, Ordering::Relaxed);
+    }
+
     /// `bound`: set when it bound a pipeline of its own (the sanitising
     /// copies; the title's is set again before its next dispatch).
     fn execute_blas_batch(&self, list: &HostList, bound: &mut bool, builds: &[OwnedBuild]) {
@@ -5677,12 +7600,31 @@ impl HwRtManager {
                 BUDGET[10].fetch_add(1, Ordering::Relaxed);
                 continue;
             }
+            // `LVINUX_HW_RT_REHYDRATE_FULL`: a rehydrate whose inputs the
+            // layer has already built from takes that structure at its new
+            // address, byte-verified, instead of a build on the card.
+            let mut rehydrate: Option<RehydrateKeyed> = None;
+            if b.is_rehydrate && rehydrate_full() && !touched.contains(&b.dest_va) {
+                match self.rehydrate_attempt(list, b) {
+                    RehydrateAttempt::Served => {
+                        // A later request for this address must run in
+                        // order, not look the cache up again.
+                        touched.insert(b.dest_va);
+                        continue;
+                    }
+                    RehydrateAttempt::Keyed(keyed) => rehydrate = Some(keyed),
+                    RehydrateAttempt::Unkeyed => {}
+                }
+            }
+            // A geometry the build gives inactive is not the build the key
+            // was taken of: such a structure is not kept.
+            let mut all_given = true;
             // Collect what this build reads only when it can be keyed
             // (`LVINUX_SKIP_UNCHANGED_BLAS=1`); the old path pushes nothing.
             let mut keyed = skip_unchanged_blas() && request_keyable(b);
             let mut ranges: Vec<(u64, u64)> = Vec::new();
             let want_compaction = b.postbuild.iter().any(|&(_, kind)| kind == 0);
-            let mut flags = pc_build_flags(b.flags, want_compaction);
+            let mut flags = pc_build_flags_at(false, b.flags, want_compaction);
             let was_update_req = (flags.0 as u32
                 & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32)
                 != 0;
@@ -5740,6 +7682,7 @@ impl HwRtManager {
                                 refit_safe &= safe;
                             }
                             None => {
+                                all_given = false;
                                 host_geoms.push(self.inactive_geometry(true, gflags));
                                 topology.push(0);
                             }
@@ -5748,10 +7691,43 @@ impl HwRtManager {
                     OwnedGeometry::Aabbs { flags: gflags, count, start_address, stride } => {
                         let desc = self
                             .prepare_aabbs(list, gflags, count, start_address, stride, &mut keyed, &mut ranges)
-                            .unwrap_or_else(|| self.inactive_geometry(false, gflags));
+                            .unwrap_or_else(|| {
+                                all_given = false;
+                                self.inactive_geometry(false, gflags)
+                            });
                         host_geoms.push(desc);
                         topology.push(0);
                         index_vas.push(0);
+                    }
+                }
+            }
+
+            // The material was read before the geometry above was decoded
+            // from the same title bytes. Read it again and keep the build
+            // only when the material is still the key's: a write between the
+            // key's read and the decode built a structure from bytes the key
+            // does not describe, and a later request for the key's bytes must
+            // not be served it. A write after a span's copy is harmless: the
+            // copy is already taken, and if the bytes are written back before
+            // this read the match is honest. The window this cannot see is
+            // per span: a write that lands after the key read the span but
+            // before (or during) its copy for the build, and is written back
+            // before this read of it. That copy can then hold the interim
+            // bytes while this read matches the key, and the structure is
+            // kept under a key one span does not describe (the alternative,
+            // deriving the key from the decode's own copies, is a decode
+            // signature this path does not take).
+            if all_given && let Some(keyed) = rehydrate.take() {
+                let again = rehydrate_material_bytes(b);
+                if let Ok(now) = &again {
+                    RH[RH_READ_BYTES].fetch_add(now.len() as u64, Ordering::Relaxed);
+                }
+                match again {
+                    Ok(now) if material_same(&now, &keyed.material) => rehydrate = Some(keyed),
+                    // Changed between the key and the decode (or not
+                    // re-readable now): keep nothing.
+                    _ => {
+                        RH[RH_CHANGED].fetch_add(1, Ordering::Relaxed);
                     }
                 }
             }
@@ -5763,6 +7739,7 @@ impl HwRtManager {
                     source_va: b.source_va,
                     was_update_req,
                     flags,
+                    title_flags: b.flags,
                     geoms: host_geoms,
                     topology,
                     index_vas,
@@ -5775,6 +7752,7 @@ impl HwRtManager {
                     } else {
                         None
                     },
+                    rehydrate: if all_given { rehydrate } else { None },
                 });
                 // Cap per-chunk staging buffer at 16 MiB so large initial rehydrate
                 // batches stay friendly to upload-chunk pooling.
@@ -6166,7 +8144,7 @@ impl HwRtManager {
                 let dst = self.work(list, work, u64::from(tris) * 12)?;
                 #[cfg(feature = "diagnostics")]
                 list.note_op(|| format!("hardware RT: index clamp, {tris} triangles, {eff_vc} vertices"));
-                self.sanitize(list4, &self.clamp_ib_pso, host_ib, dst, tris, eff_vc, u32::from(isize == 4));
+                self.sanitize(list4, work, 1, &self.clamp_ib_pso, host_ib, dst, tris, eff_vc, u32::from(isize == 4));
                 *bound = true;
                 SANITY[0].fetch_add(1, Ordering::Relaxed);
                 (dst, icount, DXGI_FORMAT_R32_UINT, eff_vc)
@@ -6190,7 +8168,7 @@ impl HwRtManager {
             let components = if vfmt == DXGI_FORMAT_R32G32B32_FLOAT { 3 } else { 2 };
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("hardware RT: vertex copy, {vcount_eff} vertices"));
-            self.sanitize(list4, &self.copy_vb_pso, host_vb, dst, vcount_eff, vstride as u32, components);
+            self.sanitize(list4, work, 2, &self.copy_vb_pso, host_vb, dst, vcount_eff, vstride as u32, components);
             *bound = true;
             SANITY[1].fetch_add(1, Ordering::Relaxed);
             (vfmt, host_vb, vstride) = (DXGI_FORMAT_R32G32B32_FLOAT, dst, 12);
@@ -6275,7 +8253,7 @@ impl HwRtManager {
         }
         let started = std::time::Instant::now();
         let want_compaction = b.postbuild.iter().any(|&(_, kind)| kind == 0);
-        let mut flags = pc_build_flags(b.flags, want_compaction);
+        let mut flags = pc_build_flags_at(true, b.flags, want_compaction);
         let uav_barrier = D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
             ..Default::default()
@@ -6289,6 +8267,81 @@ impl HwRtManager {
                 (flags.0 & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0) != 0;
 
             let n = b.num_descs;
+            // `LVINUX_HW_RT_CONTENT_SKIP`: a build whose recorded content and
+            // BLAS table are provably unchanged leaves the structure in place;
+            // `report` makes the decision, counts it and builds anyway.
+            // Nothing with a postbuild answer owed is skipped (the title reads
+            // it).
+            let skip_mode = content_skip();
+            let mut sig_stamps: Option<Vec<u64>> = None;
+            let mut sig_version = 0u64;
+            if skip_mode != ContentSkip::Off && b.postbuild.is_empty() && n > 0 && b.instance_descs_va != 0 {
+                let ibytes = u64::from(n) * 64;
+                sig_stamps = stamps_of(&[(b.instance_descs_va, ibytes)]);
+                sig_version = self.as_map_version.load(Ordering::Acquire);
+                let (decision, kept) = {
+                    let mirror = self.tlas_map.read().unwrap_or_else(|e| e.into_inner());
+                    let decision = match mirror_find(&mirror, b.dest_va) {
+                        Some(at) => tlas_skip_decision(
+                            skip_mode,
+                            mirror[at].2.sig.as_ref(),
+                            mirror[at].1,
+                            n,
+                            flags.0 as u32,
+                            sig_version,
+                            sig_stamps.as_deref(),
+                        ),
+                        None => TlasSkipDecision::NoPriorBuild,
+                    };
+                    // Cloned out of the lock: `keep` takes the list's own
+                    // lock, which a submitting thread holds while it takes
+                    // this one (`at_submit`'s signature install).
+                    let kept = if skip_applies(skip_mode, decision) {
+                        mirror_find(&mirror, b.dest_va).map(|at| mirror[at].2.buffer.clone())
+                    } else {
+                        None
+                    };
+                    (decision, kept)
+                };
+                if let Some(buffer) = kept {
+                    list.keep(&buffer);
+                    CSKIP[0].fetch_add(1, Ordering::Relaxed);
+                    // The structure stays, so no remap table is uploaded and
+                    // no feedback marks come back for the BLASes its
+                    // instances name. Under the budget ([`BlasLru::victims`])
+                    // those would age out past `keep` frames though every
+                    // frame still traces them. Name them again at this frame,
+                    // as a completed pass does ([`Feedback::drop`] →
+                    // [`BlasLru::complete`]): the table the kept top level was
+                    // last built from is what its instances resolve through,
+                    // and its keys are recorded on both of its shapes — with
+                    // or without a sample ([`BlasRefs::keys`]).
+                    let entry = {
+                        let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
+                        map.get(&b.dest_va).cloned()
+                    };
+                    // The refs lock is taken alone, as the table fill does
+                    // ([`Feedback::drop`] holds it while it takes `lru`).
+                    let refs =
+                        entry.and_then(|entry| entry.refs.lock().unwrap_or_else(|e| e.into_inner()).clone());
+                    if let Some(refs) = refs {
+                        let frame = crate::frame::current();
+                        let mut lru = self.lru.lock().unwrap_or_else(|e| e.into_inner());
+                        name_kept_top_level(&mut lru, frame, &refs);
+                    }
+                    return;
+                }
+                match decision {
+                    // Would have been skipped: `report`'s count.
+                    TlasSkipDecision::Skip => {
+                        CSKIP[1].fetch_add(1, Ordering::Relaxed);
+                    }
+                    TlasSkipDecision::Disabled => {}
+                    _ => {
+                        CSKIP[2].fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
             let mut host_inst_va = 0u64;
             let mut dst_inst_used: Option<ID3D12Resource> = None;
             if n > 0 && b.instance_descs_va != 0 {
@@ -6315,26 +8368,47 @@ impl HwRtManager {
                 // Snapshot-at-submit hash table of all currently live BLAS mappings!
                 // Rebuilt in cached CPU RAM only when `as_map_version` changes and
                 // sequentially copied into the upload chunk (zero WC memory reads).
-                let approx_blas = self.queue.lock().unwrap_or_else(|e| e.into_inner()).waiting.len()
-                    + self.lru.lock().unwrap_or_else(|e| e.into_inner()).evicted.len()
-                    + self.as_map.read().unwrap_or_else(|e| e.into_inner()).len();
+                let frame_now = crate::frame::current();
+                let want_feedback =
+                    feedback_always() || samples_feedback(frame_now, feedback_stride_on());
+                // On the frames without feedback (`LVINUX_HW_RT_FEEDBACK_STRIDE=1`:
+                // three of four) the table leaves out `queue.waiting` and
+                // `lru.evicted` (their `[c_va, 0]` dummies): fewer slots, a
+                // shorter upload on most builds (ReTerry v0.9.0 `6161d06`).
+                let approx_blas = if want_feedback {
+                    self.queue.lock().unwrap_or_else(|e| e.into_inner()).waiting.len()
+                        + self.lru.lock().unwrap_or_else(|e| e.into_inner()).evicted.len()
+                        + self.as_map.read().unwrap_or_else(|e| e.into_inner()).len()
+                } else {
+                    self.as_map.read().unwrap_or_else(|e| e.into_inner()).len()
+                };
                 let cap = ((approx_blas + 1024) * 2).next_power_of_two().max(4096) as u32;
                 let table_bytes = u64::from(cap) * 16;
                 let tlas_va = b.dest_va;
                 // The marks of the BLASes its instances name (#3706): a
                 // word per slot, copied back, read when the list is reset.
-                let Some((used_buf, used_va)) = self.lease(list, u64::from(cap) * 4) else {
-                    return;
-                };
-                let Some((readback, rb_bucket)) = self.readback(u64::from(cap) * 4) else {
-                    return;
-                };
+                // Sampled every `FEEDBACK_FRAME_STRIDE` frames when
+                // `LVINUX_HW_RT_FEEDBACK_STRIDE=1` (30 times inside the
+                // 120-frame keep window): 75% of the leases, readback copies
+                // and CPU scans are gone; unset, every build samples.
+                let feedback_res: Option<(ID3D12Resource, u64, ID3D12Resource, u64)> =
+                    if want_feedback {
+                        let Some((used_buf, used_va)) = self.lease(list, u64::from(cap) * 4) else {
+                            return;
+                        };
+                        let Some((readback, rb_bucket)) = self.readback(u64::from(cap) * 4) else {
+                            return;
+                        };
+                        Some((used_buf, used_va, readback, rb_bucket))
+                    } else {
+                        None
+                    };
                 let given: Arc<Mutex<Option<Arc<BlasRefs>>>> = Arc::new(Mutex::new(None));
                 let given_fill = given.clone();
                 let Some(table_buf) = list.plane_upload(table_bytes, (0, 0), move |dst_ptr| {
                     let Some(mgr) = manager() else { return };
                     let t0 = std::time::Instant::now();
-                    let refs = mgr.fill_blas_table(cap, dst_ptr as *mut [u64; 2]);
+                    let refs = mgr.fill_blas_table(cap, want_feedback, dst_ptr as *mut [u64; 2]);
                     *given_fill.lock().unwrap_or_else(|e| e.into_inner()) = Some(refs.clone());
                     // The TLAS keeps the BLASes the table names until its
                     // next build (those its builds in flight name are
@@ -6353,18 +8427,51 @@ impl HwRtManager {
                     }
                     STATS[13].fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
                 }) else {
+                    // No table, so no `Feedback` is made to return the
+                    // readback lease with it (`Feedback::drop` is its only
+                    // other way back): give it to the pool here, as a pass
+                    // that came back with no marks would, rather than lose
+                    // the buffer and its VRAM from the lease accounting.
+                    if let Some((_, _, readback, rb_bucket)) = feedback_res {
+                        let let_go = self
+                            .readbacks
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .give(rb_bucket, readback, LEASE_SPARE);
+                        for over in let_go {
+                            retire_resource(over);
+                        }
+                    }
                     return;
                 };
                 list.keep(&table_buf);
-                let stamp = self.lru.lock().unwrap_or_else(|e| e.into_inner()).submit(crate::frame::current());
-                list.keep(&readback);
-                list.hold(Box::new(Feedback { stamp, cap, readback: Some(readback.clone()), bucket: rb_bucket, table: given }));
 
                 let stats_buf = {
                     let pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
                     list.keep(&pool.stats);
                     pool.stats.clone()
                 };
+
+                // The mark this build's remap writes into `g_used`; 0 when not
+                // sampling (the shader writes none then, and the stats buffer
+                // stands in as a valid, never-written dummy UAV).
+                let (stamp, used_uav_va) =
+                    if let Some((_, used_va, readback, rb_bucket)) = &feedback_res {
+                        let stamp = self.lru.lock().unwrap_or_else(|e| e.into_inner()).submit(frame_now);
+                        list.keep(readback);
+                        list.hold(Box::new(Feedback {
+                            stamp,
+                            cap,
+                            readback: Some(readback.clone()),
+                            bucket: *rb_bucket,
+                            table: given.clone(),
+                        }));
+                        (stamp, *used_va)
+                    } else {
+                        // SAFETY: live buffer kept on the list; `stamp == 0`
+                        // means `REMAP_HLSL` never writes it.
+                        (0, unsafe { stats_buf.GetGPUVirtualAddress() })
+                    };
 
                 // Run GPU instance-VA remapping compute shader right before TLAS build.
                 // Only record `g_stats` atomics on periodic log frames (1 of 600).
@@ -6389,28 +8496,39 @@ impl HwRtManager {
                 unsafe {
                     list4.ResourceBarrier(std::slice::from_ref(&uav_barrier));
                     list4.SetComputeRootSignature(&self.remap_root);
-                    list4.SetPipelineState(&self.remap_pso);
+                    list4.SetPipelineState(if fast_remap(stamp) {
+                        &self.remap_fast_pso
+                    } else {
+                        &self.remap_pso
+                    });
                     list4.SetComputeRoot32BitConstants(0, 5, params.as_ptr().cast(), 0);
                     list4.SetComputeRootShaderResourceView(1, src_aligned);
                     list4.SetComputeRootShaderResourceView(2, table_buf.GetGPUVirtualAddress());
                     list4.SetComputeRootUnorderedAccessView(3, dst_inst_buf.GetGPUVirtualAddress());
                     list4.SetComputeRootUnorderedAccessView(4, stats_buf.GetGPUVirtualAddress());
-                    list4.SetComputeRootUnorderedAccessView(5, used_va);
+                    list4.SetComputeRootUnorderedAccessView(5, used_uav_va);
                     list4.Dispatch(n.div_ceil(64), 1, 1);
-                    list4.ResourceBarrier(&[
-                        inst_to_read,
-                        crate::host::transition(
-                            &used_buf,
-                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                            D3D12_RESOURCE_STATE_COPY_SOURCE,
-                        ),
-                    ]);
-                    list4.CopyBufferRegion(&readback, 0, &used_buf, 0, u64::from(cap) * 4);
-                    list4.ResourceBarrier(&[crate::host::transition(
-                        &used_buf,
-                        D3D12_RESOURCE_STATE_COPY_SOURCE,
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    )]);
+                    match &feedback_res {
+                        Some((used_buf, _, readback, _)) => {
+                            list4.ResourceBarrier(&[
+                                inst_to_read,
+                                crate::host::transition(
+                                    used_buf,
+                                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                ),
+                            ]);
+                            list4.CopyBufferRegion(readback, 0, used_buf, 0, u64::from(cap) * 4);
+                            list4.ResourceBarrier(&[crate::host::transition(
+                                used_buf,
+                                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            )]);
+                        }
+                        None => {
+                            list4.ResourceBarrier(std::slice::from_ref(&inst_to_read));
+                        }
+                    }
                     host_inst_va = dst_inst_buf.GetGPUVirtualAddress();
                 }
                 *bound = true;
@@ -6446,6 +8564,15 @@ impl HwRtManager {
                 return;
             };
             list.keep(&dest_as.buffer);
+            // The build this list records: a copy later in it may alias the
+            // buffer, its commands run first ([`copy_may_alias`]); from the
+            // list's submission a copy may alias it in another list too
+            // ([`HostAs::built`]).
+            note_build_recorded(list, &dest_as);
+            {
+                let built = dest_as.built.clone();
+                list.at_submit(move || built.store(true, Ordering::Release));
+            }
 
             // SAFETY: open list, live resources kept on list.
             unsafe {
@@ -6483,7 +8610,37 @@ impl HwRtManager {
                 &list4,
                 &[(dest_as.gpu_va, info.ResultDataMaxSizeInBytes, b.postbuild.as_slice())],
             );
+            // What this build read, installed as the list is submitted: a
+            // build recorded into a list the title resets without submitting
+            // must never make a later build skip a structure no build
+            // produced. (`sig_stamps` is `None` with the switch off or a
+            // postbuild owed, and the install is skipped then.)
+            if let Some(stamps) = sig_stamps.take() {
+                let sig = Mutex::new(Some(TlasSig {
+                    gpu_va: dest_as.gpu_va,
+                    count: n,
+                    flags: flags.0 as u32,
+                    version: sig_version,
+                    stamps,
+                }));
+                let console_va = b.dest_va;
+                list.at_submit(move || {
+                    // `at_submit` wants an `Fn`: the signature is taken, so a
+                    // second run (which no path makes) installs nothing.
+                    let Some(sig) = sig.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+                        return;
+                    };
+                    let Some(mgr) = manager() else { return };
+                    let mut tlas = mgr.tlas_map.write().unwrap_or_else(|e| e.into_inner());
+                    if let Some(at) = mirror_find(&tlas, console_va)
+                        && tlas[at].1 == sig.gpu_va
+                    {
+                        tlas[at].2.sig = Some(sig);
+                    }
+                });
+            }
             STATS[13].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            rt_built(true, b.flags, b.flags & PERFORM_UPDATE_BIT != 0);
             let tlas_n = STATS[2].fetch_add(1, Ordering::Relaxed) + 1;
             // The card's counts are copied back at every TLAS build (32
             // bytes): the 5 s line reads its instances masked for a BLAS
@@ -6554,7 +8711,7 @@ impl HwRtManager {
                     tlas_prep_ms = STATS[13].load(Ordering::Relaxed) / 1000,
                     rehydrates = STATS[3].load(Ordering::Relaxed),
                     copies = STATS[4].load(Ordering::Relaxed),
-                    evictions = STATS[5].load(Ordering::Relaxed),
+                    freed_with_title_memory = STATS[5].load(Ordering::Relaxed),
                     tlas_hits = STATS[6].load(Ordering::Relaxed),
                     tlas_misses = STATS[7].load(Ordering::Relaxed),
                     q24_vbs = STATS[8].load(Ordering::Relaxed),
@@ -6699,7 +8856,10 @@ impl HwRtManager {
     /// compacted layout to offer, and the title never reads compacted bytes).
     /// VISUALIZE, SERIALIZE and DESERIALIZE give the destination a different
     /// layout: aliasing a structure into them would hand the title the wrong
-    /// bytes, so those copies are skipped and logged, not aliased.
+    /// bytes, so those copies are skipped and logged, not aliased. A source
+    /// the host never saw (no build or rehydrate mapped it) has no structure
+    /// to alias: the copy is dropped, counted and logged
+    /// ([`note_copy_unseen`]), as one whose build may run later is.
     fn execute_copy(&self, list: &HostList, dest: u64, src: u64, mode: u32) {
         if dest == 0 || src == 0 || dest == src {
             return;
@@ -6710,13 +8870,42 @@ impl HwRtManager {
         }
         let mut is_blas = false;
         let mut refreshed = None;
+        let mut replaced_mirror = None;
+        // The entry a copy replaces at `dest`, dropped past the map guard: a
+        // TLAS's `Drop` stages its buffer into the AS pool, so it is let go
+        // outside the lock, as `alloc_or_reuse_as` does (taken by the insert
+        // at `hwrt.rs:6321-6322`, retired past it at `hwrt.rs:6340-6342`).
+        let mut replaced = None;
         {
             let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = map.get(&src).cloned() {
+                // Only a source whose build will have run by the time the
+                // destination's readers do may be aliased: one submitted
+                // ([`HostAs::built`]), or one recorded earlier in this very
+                // list, whose commands run first ([`build_in_recording`]).
+                // A build recorded into another list that may be submitted
+                // after this one ([`refit_sources_built`]'s hazard,
+                // `hwrt.rs:277-296`) would hand `dest`'s readers a buffer no
+                // submitted build produced: the copy is skipped, counted and
+                // logged, and the destination keeps what it held.
+                let built = existing.built.load(Ordering::Acquire);
+                let recorded = build_in_recording(
+                    existing.build_in.load(Ordering::Acquire),
+                    &existing.build_token,
+                    std::ptr::from_ref(list) as usize,
+                    |key| list.first_use(key),
+                );
+                if !copy_may_alias(built, recorded) {
+                    note_copy_refused(dest, src);
+                    return;
+                }
                 is_blas = existing.kind == AsKind::Blas;
-                // Zero-overhead Arc copy; `alloc_or_reuse_as` checks `Arc::strong_count`
-                // so a future build/update at `src` allocates a fresh buffer without
-                // mutating `dest`!
+                // Aliased: `may_reuse_in_place` refuses to rebuild this buffer
+                // under either address's readers, so a future build/update at
+                // `src` or `dest` allocates a fresh buffer (`Arc::strong_count`
+                // alone would let a second worker's transient Arc defeat the
+                // reuse of a TLAS; Darner `353404b`).
+                existing.copied.store(true, Ordering::Release);
                 if is_blas {
                     self.show_copy(list, dest, src);
                 }
@@ -6724,11 +8913,35 @@ impl HwRtManager {
                 // heap slots that name it are pointed at the new structure:
                 // dropping it first would leave them naming a freed buffer.
                 let previous = map.insert(dest, existing.clone());
+                let previous_tlas = previous.as_ref().is_some_and(|old| old.kind == AsKind::Tlas);
+                // The alias is a top level at `dest` now ([`TlasSlot`]), its
+                // signature empty, so the first build there is no skip; a
+                // previous top level's mirror slot goes, retired below.
                 if existing.kind == AsKind::Tlas {
+                    let slot = TlasSlot { buffer: existing.buffer.clone(), sig: None };
+                    let mut tlas = self.tlas_map.write().unwrap_or_else(|e| e.into_inner());
+                    replaced_mirror = mirror_put(&mut tlas, dest, existing.gpu_va, slot);
+                    drop(tlas);
                     refreshed = Some((existing.gpu_va, existing.buffer.clone(), previous));
+                } else {
+                    if previous_tlas {
+                        let mut tlas = self.tlas_map.write().unwrap_or_else(|e| e.into_inner());
+                        replaced_mirror = mirror_remove(&mut tlas, dest);
+                    }
+                    replaced = previous;
                 }
                 STATS[4].fetch_add(1, Ordering::Relaxed);
+            } else {
+                note_copy_unseen(dest, src);
             }
+        }
+        // Past the guard: a replaced TLAS stages its buffer into the AS pool
+        // in `Drop` (`hwrt.rs:6308-6310`), never under `as_map`, as
+        // `alloc_or_reuse_as` retires its replaced entry past the guard
+        // (`hwrt.rs:6340-6342`).
+        drop(replaced);
+        if let Some(old) = replaced_mirror {
+            retire_resource(old.buffer);
         }
         if let Some((gpu_va, buffer, previous)) = refreshed {
             crate::descriptor::refresh_tlas_views(dest, gpu_va, &buffer);
@@ -6748,36 +8961,161 @@ fn copy_aliases(mode: u32) -> bool {
     matches!(mode, 0 | 1)
 }
 
-/// Logs the first copy of a mode with no host data path (VISUALIZE = 2,
-/// SERIALIZE = 3, DESERIALIZE = 4): those destinations have their own
-/// layouts, and the copy is skipped rather than filled with a structure.
+/// Whether the `n`th skipped copy of a kind is logged: the first eight, then
+/// every power of two — the cadence the refit and clamp warnings use — so a
+/// title that copies every frame cannot fill the log.
+const fn copy_skip_logged(n: u64) -> bool {
+    n <= 8 || n.is_power_of_two()
+}
+
+/// Copies skipped because their source's build was neither submitted nor
+/// recorded into the copying list ([`copy_may_alias`]): the destination keeps
+/// whatever it held rather than naming a structure no submitted build
+/// produced. Printed on the `hardware RT` report line.
+static COPY_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// Counts a copy skipped for an unbuilt source, logging the first eight and
+/// then every power of two (as [`source_built`] does for refits).
+fn note_copy_refused(dest: u64, src: u64) {
+    let n = COPY_REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
+    if copy_skip_logged(n) {
+        tracing::warn!(
+            n,
+            dest = format_args!("{dest:#x}"),
+            src = format_args!("{src:#x}"),
+            "hwrt: a copy's source build is in a list that may run after the copy: skipped rather than aliased unbuilt"
+        );
+    }
+}
+
+/// Copies whose source the host never saw (no build or rehydrate mapped the
+/// address): there is no structure to alias, so the destination keeps what it
+/// held. Printed on the `hardware RT` report line beside [`COPY_REFUSED`].
+static COPY_UNSEEN: AtomicU64 = AtomicU64::new(0);
+
+/// Counts a copy skipped because the host never saw its source, logging the
+/// first eight and then every power of two (as [`note_copy_refused`] does).
+fn note_copy_unseen(dest: u64, src: u64) {
+    let n = COPY_UNSEEN.fetch_add(1, Ordering::Relaxed) + 1;
+    if copy_skip_logged(n) {
+        tracing::warn!(
+            n,
+            dest = format_args!("{dest:#x}"),
+            src = format_args!("{src:#x}"),
+            "hwrt: a copy's source has no host structure (never built or rehydrated): skipped"
+        );
+    }
+}
+
+/// The [`COPY_SKIP_WARNED`] place of a copy mode with no host data path
+/// (VISUALIZE = 2, SERIALIZE = 3, DESERIALIZE = 4): one per real mode, and
+/// one for anything else (a title's garbage), so each warns once and no
+/// warning is repeated per copy. CLONE and COMPACT never reach here
+/// ([`copy_aliases`]).
+fn copy_skip_slot(mode: u32) -> usize {
+    match mode {
+        2..=4 => mode as usize - 2,
+        _ => 3,
+    }
+}
+
+/// Which copy modes have had their one warning ([`copy_skip_slot`]).
+static COPY_SKIP_WARNED: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
+
+/// Logs the first copy of a mode with no host data path: those destinations
+/// have their own layouts, and the copy is skipped rather than filled with a
+/// structure. A mode past D3D12's range shares one further warning with the
+/// others, so it too is logged once, not per copy.
 fn warn_copy_skipped(mode: u32) {
-    static WARNED: [AtomicBool; 5] = [const { AtomicBool::new(false) }; 5];
-    let first = usize::try_from(mode)
-        .ok()
-        .and_then(|mode| WARNED.get(mode))
-        .is_none_or(|warned| !warned.swap(true, Ordering::Relaxed));
-    if first {
+    if !COPY_SKIP_WARNED[copy_skip_slot(mode)].swap(true, Ordering::Relaxed) {
         tracing::warn!(mode, "hardware RT: acceleration-structure copy mode has no host data path; the copy is skipped");
     }
 }
 
+/// The first and the longest wait before [`manager`] tries again after a
+/// failure that may pass: the first call can come before the host is made
+/// (early startup), and a resource failure can be transient. The wait doubles
+/// up to the second, so a per-draw lookup ([`tlas_gpu_va`]) does not pay a
+/// feature query and a manager build on every draw while there is none.
+const MANAGER_RETRY_MS: u64 = 250;
+const MANAGER_RETRY_MOST_MS: u64 = 8_000;
+
+/// The manager, made on the first call the host can serve it. A failure that
+/// may pass (no host yet, a feature query that failed, a resource failure) is
+/// **not** cached for the run:
+/// the old `OnceLock<Option<_>>` made a transient absence at the first call
+/// indistinguishable from "the card cannot", and `LVINUX_HW_RT=1` then ran
+/// the whole session with no structures at all. Success is cached, and so is
+/// a card that lacks DXR 1.1: that verdict will not change under this host.
 fn manager() -> Option<&'static HwRtManager> {
     static MGR: OnceLock<Option<HwRtManager>> = OnceLock::new();
-    MGR.get_or_init(|| {
-        let host = host()?;
-        if !supported(&host.device) {
+    if let Some(known) = MGR.get() {
+        return known.as_ref();
+    }
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    static NOT_BEFORE: AtomicU64 = AtomicU64::new(0);
+    static WAIT: AtomicU64 = AtomicU64::new(MANAGER_RETRY_MS);
+    static ATTEMPT: Mutex<()> = Mutex::new(());
+    let start = START.get_or_init(std::time::Instant::now);
+    let now = || u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    // The fast path stays lock-free: while there is no manager, a call before
+    // the next attempt is answered from the clock alone.
+    if now() < NOT_BEFORE.load(Ordering::Acquire) {
+        return None;
+    }
+    let _one = ATTEMPT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(known) = MGR.get() {
+        return known.as_ref();
+    }
+    if now() < NOT_BEFORE.load(Ordering::Acquire) {
+        return None;
+    }
+    // Arrange the next attempt before this one: every path below that leaves
+    // the cell empty has then already set the wait, which doubles on failure.
+    let wait = WAIT.load(Ordering::Relaxed).max(MANAGER_RETRY_MS);
+    NOT_BEFORE.store(now().saturating_add(wait), Ordering::Release);
+    WAIT.store(wait.saturating_mul(2).min(MANAGER_RETRY_MOST_MS), Ordering::Relaxed);
+    let host = host()?;
+    let Some(tier) = queried_tier(&host.device) else {
+        // The query itself failed (a removed device, a driver mid-restart):
+        // that is not the card's verdict, so it is retried on the backoff
+        // set above, like a failed manager build, and never cached.
+        static FAILED: AtomicU64 = AtomicU64::new(0);
+        let n = FAILED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 8 || n.is_power_of_two() {
+            tracing::warn!(n, "hwrt: DXR tier query failed (retried)");
+        }
+        return None;
+    };
+    if tier.0 < D3D12_RAYTRACING_TIER_1_1.0 || host.device.cast::<ID3D12Device5>().is_err() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
             tracing::warn!(
-                tier = raytracing_tier(&host.device).0,
+                tier = tier.0,
                 "LVINUX_HW_RT=1 requested, but host GPU lacks DXR 1.1"
             );
-            return None;
+        });
+        // A successful query below 1.1, and the interfaces' absence, do not
+        // change under this host: the old cache, kept.
+        let _ = MGR.set(None);
+        return None;
+    }
+    match HwRtManager::new(&host.device) {
+        Ok(mgr) => {
+            let _ = MGR.set(Some(mgr));
+            MGR.get().and_then(Option::as_ref)
         }
-        HwRtManager::new(&host.device)
-            .inspect_err(|e| tracing::warn!(error = %e, "hwrt: failed to initialize DXR 1.1 manager"))
-            .ok()
-    })
-    .as_ref()
+        Err(e) => {
+            static FAILED: AtomicU64 = AtomicU64::new(0);
+            let n = FAILED.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                // Counted and logged as [`source_built`] logs refits: a
+                // failure that repeats must not warn on every call.
+                tracing::warn!(n, error = %e, "hwrt: failed to initialize DXR 1.1 manager (retried)");
+            }
+            None
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -6810,7 +9148,7 @@ pub fn prebuild_info(
     let host_inputs = if inp.kind == 0 {
         D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
             Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
-            Flags: pc_build_flags(inp.flags, false),
+            Flags: pc_build_flags_at(true, inp.flags, false),
             NumDescs: inp.num_descs,
             DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
             Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
@@ -6900,7 +9238,7 @@ pub fn prebuild_info(
         }
         D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
             Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
-            Flags: pc_build_flags(inp.flags, false),
+            Flags: pc_build_flags_at(false, inp.flags, false),
             NumDescs: host_geoms.len() as u32,
             DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
             Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
@@ -6962,16 +9300,23 @@ pub fn build_batched2(list: This, num_descs: u32, descs: *const XboxBatchedBuild
     if list.is_null() || descs.is_null() || num_descs == 0 {
         return;
     }
-    let mut builds = Vec::with_capacity(num_descs as usize);
-    for i in 0..num_descs as usize {
-        // SAFETY: title passed `num_descs` descriptors.
+    let n = capped_count(num_descs, descs as u64, size_of::<XboxBatchedBuildDesc2>(), "batched build descriptors");
+    let mut builds = Vec::with_capacity(n);
+    for i in 0..n {
+        // SAFETY: title passed `num_descs` descriptors (those past the bound
+        // are not read, as the sanitising copies do not read past theirs).
         let d = unsafe { descs.add(i).read_unaligned() };
         let is_tlas = d.desc.inputs.kind == 0;
         // SAFETY: valid geometry array when BLAS.
         let geometries = unsafe { read_geometries(&d.desc.inputs) };
         let mut postbuild = Vec::new();
         if d.num_postbuild_info_descs > 0 && !d.postbuild_info_descs.is_null() {
-            for j in 0..d.num_postbuild_info_descs as usize {
+            for j in 0..capped_count(
+                d.num_postbuild_info_descs,
+                d.postbuild_info_descs as u64,
+                size_of::<XboxPostbuildDesc>(),
+                "postbuild-info descriptors",
+            ) {
                 // SAFETY: title passed `num_postbuild_info_descs` descriptors.
                 let p = unsafe { d.postbuild_info_descs.add(j).read_unaligned() };
                 postbuild.push((p.dest_buffer, p.info_type));
@@ -7027,9 +9372,11 @@ pub fn rehydrate_batched2(
     if num_descs == 0 {
         return S_OK;
     }
-    let mut builds = Vec::with_capacity(num_descs as usize);
-    for i in 0..num_descs as usize {
-        // SAFETY: title passed `num_descs` descriptors.
+    let n = capped_count(num_descs, descs as u64, size_of::<XboxBuildDesc>(), "rehydrate descriptors");
+    let mut builds = Vec::with_capacity(n);
+    for i in 0..n {
+        // SAFETY: title passed `num_descs` descriptors (those past the bound
+        // are not read, as the sanitising copies do not read past theirs).
         let d = unsafe { descs.add(i).read_unaligned() };
         // SAFETY: rehydration descriptors contain full `D3D12_RAYTRACING_GEOMETRY_DESC` buffers!
         let geometries = unsafe { read_geometries(&d.inputs) };
@@ -7045,7 +9392,7 @@ pub fn rehydrate_batched2(
             postbuild: Vec::new(),
         });
     }
-    STATS[3].fetch_add(u64::from(num_descs), Ordering::Relaxed);
+    STATS[3].fetch_add(n as u64, Ordering::Relaxed);
     crate::list::record_hwrt(list, HwRtOp::Build(builds));
     S_OK
 }
@@ -7127,16 +9474,33 @@ pub(crate) fn execute_op(list: &HostList, op: HwRtOp) -> bool {
 /// alive on `list`), or the valid empty dummy TLAS if not built yet.
 pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64) -> u64 {
     let Some(mgr) = manager() else { return 0 };
+    let mut hit = None;
     if console_tlas_va != 0 {
-        let map = mgr.as_map.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = map.get(&console_tlas_va)
-            && entry.kind == AsKind::Tlas
-        {
+        // The mirror, not `as_map`: this is called for every draw of every
+        // list, and `as_map` is written by every BLAS build (ReTerry
+        // `cc56c98`; v0.9.0 `hwrt.rs:6236`).
+        let tlas = mgr.tlas_map.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = mirror_find(&tlas, console_tlas_va) {
             STATS[6].fetch_add(1, Ordering::Relaxed);
-            list.keep(&entry.buffer);
-            return entry.gpu_va;
+            let (_, gpu_va, slot) = &tlas[at];
+            // The clone (one AddRef) is taken so the guard can be dropped
+            // before `first_use`/`keep`: those take the list's deferred lock,
+            // which a submitting list holds while its `at_submit` signature
+            // install takes `tlas_map.write` — keeping the read guard across
+            // them would invert the two locks (a recorded draw against a
+            // list being submitted).
+            hit = Some((*gpu_va, slot.buffer.clone()));
+        } else {
+            STATS[7].fetch_add(1, Ordering::Relaxed);
         }
-        STATS[7].fetch_add(1, Ordering::Relaxed);
+    }
+    if let Some((gpu_va, buffer)) = hit {
+        // Kept once per list and buffer, not once per draw: the second draw
+        // naming the same top level pays a set lookup (and the clone above).
+        if list.first_use((1usize << 61) | (buffer.as_raw() as usize)) {
+            list.keep(&buffer);
+        }
+        return gpu_va;
     }
     list.keep(&mgr.empty_tlas.buffer);
     mgr.empty_tlas.gpu_va
@@ -7146,12 +9510,10 @@ pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64) -> u64 {
 pub(crate) fn tlas_for_descriptor(console_tlas_va: u64) -> Option<(u64, ID3D12Resource)> {
     let mgr = manager()?;
     if console_tlas_va != 0 {
-        let map = mgr.as_map.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = map.get(&console_tlas_va)
-            && entry.kind == AsKind::Tlas
-        {
+        let tlas = mgr.tlas_map.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = mirror_find(&tlas, console_tlas_va) {
             STATS[6].fetch_add(1, Ordering::Relaxed);
-            return Some((entry.gpu_va, entry.buffer.clone()));
+            return Some((tlas[at].1, tlas[at].2.buffer.clone()));
         }
         STATS[7].fetch_add(1, Ordering::Relaxed);
     }
@@ -7211,7 +9573,26 @@ pub(crate) fn title_memory_freed_many(ranges: &[(u64, u64)]) {
     let before = map.len();
     map.retain(|&va, _| !gone(va));
     let mut removed = before - map.len();
+    // The mirror's entries in those spans go with the map's, under the same
+    // lock; their buffers are retired past the fences below, so a lookup
+    // that raced the removal still names a live, built top level.
+    let retired: Vec<TlasSlot> = {
+        let mut tlas = mgr.tlas_map.write().unwrap_or_else(|e| e.into_inner());
+        let mut retired = Vec::new();
+        let mut i = 0;
+        while i < tlas.len() {
+            if gone(tlas[i].0) {
+                retired.push(tlas.swap_remove(i).2);
+            } else {
+                i += 1;
+            }
+        }
+        retired
+    };
     drop(map);
+    for slot in retired {
+        retire_resource(slot.buffer);
+    }
     mgr.hide(gone);
     // Requests waiting for a structure there go with it.
     removed += mgr.queue.lock().unwrap_or_else(|e| e.into_inner()).waiting.retain(|va| !gone(va));
@@ -7241,12 +9622,65 @@ pub(crate) fn title_memory_freed_many(ranges: &[(u64, u64)]) {
 
 #[cfg(test)]
 mod tests {
-    use super::{FAR_BITS, LEASE_MIN, LEASE_SPARE, LeasePool, NAN_BITS, SANITIZE_HLSL, lift_class, sane_position, sane_triangle};
-    use super::{Backlog, BlasJob, Budget, Caps, Remap, chunks, in_spans, joined_spans, remap_lookup, table_entries};
+    use super::{AsKind, FAR_BITS, LEASE_MIN, LEASE_SPARE, LeasePool, NAN_BITS, SANITIZE_HLSL, lift_class, may_reuse_in_place, sane_position, sane_triangle};
+    use super::{Backlog, BlasJob, Budget, Caps, Remap, chunks, in_spans, joined_spans, marked_active, remap_lookup, table_entries};
     use std::collections::HashSet;
     use lvinux_shader::emit::RayQueries;
 
     const SMALL: Caps = Caps { builds: 2, bytes: 100, refits: 3 };
+
+    /// Evaluated by `cargo xwin check --all-targets`: these lanes' tests
+    /// cannot run on a host without Windows, so a perturbed decision must
+    /// fail the build itself (the `indirect.rs` `direct_tests` technique).
+    /// Sabotage, each red at its own line below: `may_reuse_in_place`'s
+    /// `Tlas => !copied` answer `true`; `fast_remap` answer `stamp != 0`;
+    /// `caps_for` govern `report` too; `skip_applies` skip in `report`.
+    const _: () = assert!(super::may_reuse_in_place(super::AsKind::Tlas, false, 2));
+    const _: () = assert!(!super::may_reuse_in_place(super::AsKind::Tlas, true, 2));
+    const _: () = assert!(!super::may_reuse_in_place(super::AsKind::Blas, false, 2));
+    const _: () = assert!(super::fast_remap(0));
+    const _: () = assert!(!super::fast_remap(1));
+    const _: () = assert!(super::caps_for(super::ContentSkip::On).builds == 24);
+    const _: () = assert!(super::caps_for(super::ContentSkip::Report).builds == super::CAPS.builds);
+    const _: () = assert!(super::skip_applies(super::ContentSkip::On, super::TlasSkipDecision::Skip));
+    const _: () = assert!(!super::skip_applies(super::ContentSkip::Report, super::TlasSkipDecision::Skip));
+
+    /// `LVINUX_HW_RT_FEEDBACK_STRIDE` (off by default): unset, the period is
+    /// 1 and every TLAS build samples the card's BLAS marks, as before the
+    /// cadence; asked, every [`super::FEEDBACK_FRAME_STRIDE`]-th frame (30
+    /// samples inside the 120-frame keep window, ReTerry v0.9.0 `6161d06`).
+    /// Sabotage, red at its own line below: restore per-build sampling by
+    /// making `feedback_period` answer 1 in both cases.
+    const _: () = assert!(super::feedback_period(false) == 1);
+    const _: () = assert!(super::feedback_period(true) == super::FEEDBACK_FRAME_STRIDE);
+    const _: () = assert!(super::samples_feedback(0, false) && super::samples_feedback(1, false));
+    const _: () = assert!(super::samples_feedback(0, true));
+    const _: () = assert!(super::samples_feedback(4, true) && super::samples_feedback(120, true));
+    const _: () = assert!(!super::samples_feedback(1, true) && !super::samples_feedback(3, true));
+    const _: () = assert!(super::BLAS_KEEP_FRAMES / super::FEEDBACK_FRAME_STRIDE == 30);
+
+    /// ReTerry `7645e47`+`cf00bba`: the barrier form follows the list's
+    /// interface, the device's enhanced-barrier support and
+    /// `LVINUX_HW_RT_ENHANCED_BARRIERS`; with any absent the post-`cf00bba`
+    /// legacy shape is taken (targeted per-structure UAV barriers in a wave,
+    /// one untargeted before a batch) — in particular a list that exposes
+    /// `ID3D12GraphicsCommandList7` on a device that does not report
+    /// `EnhancedBarriersSupported` takes the legacy shape, where `Barrier`
+    /// would be illegal. Sabotage: drop the device term (or negate the
+    /// conjunction, or replace it with `||`) and the assertions below fail at
+    /// const-eval time (E0080). The emitted barrier ordering can only be
+    /// observed on the card — this host has no device.
+    const _: () = assert!(super::uses_enhanced_barriers(true, true, true));
+    const _: () = assert!(
+        !super::uses_enhanced_barriers(true, false, true),
+        "list7 without device support takes the legacy shape"
+    );
+    const _: () = assert!(!super::uses_enhanced_barriers(false, true, true));
+    const _: () = assert!(
+        !super::uses_enhanced_barriers(true, true, false),
+        "the switch off takes the legacy shape"
+    );
+    const _: () = assert!(!super::uses_enhanced_barriers(false, false, false));
 
     /// A structure copy aliases only where the destination is the source
     /// structure: CLONE and COMPACT. VISUALIZE, SERIALIZE and DESERIALIZE
@@ -7258,6 +9692,407 @@ mod tests {
         for mode in [2, 3, 4, 5, u32::MAX] {
             assert!(!super::copy_aliases(mode), "mode {mode}");
         }
+    }
+
+    /// NIT 3 (`freshreview-rt.md`): a copy mode with no host data path warns
+    /// once — the real modes at places of their own, a mode past D3D12's
+    /// range at one further place — and every mode a title can pass has a
+    /// place.
+    ///
+    /// Sabotage: make `copy_skip_slot`'s `_` arm `mode as usize`, and the
+    /// last loop fails (`5` and `u32::MAX` are past the array).
+    #[test]
+    fn a_copy_skip_is_warned_once_per_mode() {
+        use super::{COPY_SKIP_WARNED, copy_skip_slot};
+        assert_eq!(copy_skip_slot(2), 0, "VISUALIZE");
+        assert_eq!(copy_skip_slot(3), 1, "SERIALIZE");
+        assert_eq!(copy_skip_slot(4), 2, "DESERIALIZE");
+        for mode in [5, 6, u32::MAX] {
+            assert_eq!(copy_skip_slot(mode), 3, "mode {mode} shares the out-of-range place");
+        }
+        for mode in [0, 1, 2, 3, 4, 5, u32::MAX] {
+            assert!(
+                copy_skip_slot(mode) < COPY_SKIP_WARNED.len(),
+                "mode {mode} has a place: an out-of-range index would panic instead of warning once"
+            );
+        }
+    }
+
+    /// NIT 2 (`freshreview-rt.md`, round 4): a copy skipped for a source whose
+    /// build may not have run, or whose address the host never saw, is logged
+    /// for the first eight and then every power of two — the cadence the refit
+    /// and clamp warnings use — so a title that copies every frame cannot fill
+    /// the log.
+    ///
+    /// Sabotage: narrow the first-eight term to `n <= 4`, and the `n = 5`
+    /// assertion fails (8 alone cannot show it: 8 is a power of two anyway);
+    /// drop the power term, and `16` fails.
+    #[test]
+    fn a_copy_skip_is_logged_eight_then_powers_of_two() {
+        use super::copy_skip_logged;
+        for n in 1..=8 {
+            assert!(copy_skip_logged(n), "the first eight: {n}");
+        }
+        for n in [9, 10, 11, 12, 15, 17, 24, 63, 100, u64::MAX] {
+            assert!(!copy_skip_logged(n), "not a power of two past eight: {n}");
+        }
+        for n in [16, 32, 64, 1024, 1 << 40] {
+            assert!(copy_skip_logged(n), "a power of two: {n}");
+        }
+    }
+
+    /// NIT 2 (`freshreview-rt.md`, round 4): the `hardware RT` report line's
+    /// wording and counter order, the copy counters beside the gating that
+    /// counts them included. Every field carries a value of its own, so a
+    /// swapped pair or a moved segment changes the text.
+    ///
+    /// Sabotage: swap `copy_refused` and `copy_unseen` in `report_text`, and
+    /// the equality fails.
+    #[test]
+    fn the_hardware_rt_report_line_names_its_counters_in_order() {
+        use super::{ReportCounts, report_text};
+        let c = ReportCounts {
+            blas: 11,
+            tlas: 12,
+            built: 101,
+            refit: 102,
+            rebuilt: 103,
+            rehydrated: 104,
+            builds: 105,
+            tlas_found: 106,
+            tlas_missed: 107,
+            copies: 108,
+            copy_refused: 109,
+            copy_unseen: 110,
+            freed: 111,
+            quant24_vbs: 112,
+            meshlet_ibs: 113,
+            decoded_mb: 114,
+            cache_dropped: 115,
+            blas_prep_ms: 116,
+            tlas_prep_ms: 117,
+            skipped_unchanged: 118,
+            as_memory_mb: 119,
+        };
+        let expected = concat!(
+            "hardware RT: BLAS live 11 (built 101, refit 102, refit->rebuild 103, rehydrated 104), TLAS live 12 ",
+            "(builds 105), TLAS asked 106 found / 107 misses (console TLAS with no host one), copies 108 (109 ",
+            "refused unbuilt, 110 source unseen), freed with title memory 111, ",
+            "quant24 VB 112 / meshlet IB 113 decoded (114 MB), meshlet IB cache dropped 115, BLAS prep 116 ms, ",
+            "TLAS prep 117 ms, skipped unchanged 118, AS memory 119 MB",
+        );
+        assert_eq!(report_text(&c), expected);
+    }
+
+    /// NIT 4 (`freshreview-rt.md`), round-2 NIT 3: a title descriptor count is
+    /// capped at [`super::SANITIZE_MOST`] like the sanitising copies' vertex
+    /// and triangle counts, **and** at the pages readable at the array: a
+    /// corrupt count can neither size a host allocation of gigabytes nor walk
+    /// the title's array past its end (the count alone cannot know where the
+    /// array ends; a page that cannot be read can).
+    ///
+    /// Sabotage: make `capped_count` answer `count as usize` unbounded, and
+    /// the `SANITIZE_MOST + 1` and `u32::MAX` assertions fail; drop the
+    /// readable-page term (`want.min(readable)`), and `past the readable
+    /// pages` fails (it answers 64, walking the uncommitted page).
+    #[test]
+    fn a_title_descriptor_count_past_the_bound_is_clamped() {
+        use super::{SANITIZE_MOST, capped_count};
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        // Three pages reserved, the first two committed (as `readable_len`'s
+        // own test); the last 64 readable bytes hold eight 8-byte entries.
+        // SAFETY: plain allocation, freed below.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 3 << 12, MEM_RESERVE, PAGE_READWRITE) } as u64;
+        assert_ne!(base, 0);
+        // SAFETY: inside the reservation.
+        assert!(!unsafe { VirtualAlloc(base as _, 2 << 12, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        let inside = base + 64;
+        assert_eq!(capped_count(0, inside, 8, "test"), 0);
+        assert_eq!(capped_count(4, inside, 8, "test"), 4, "within the readable pages: kept");
+        let end = base + (2 << 12) - 64;
+        assert_eq!(capped_count(8, end, 8, "test"), 8, "the last readable entries: kept");
+        assert_eq!(
+            capped_count(64, end, 8, "test"),
+            8,
+            "past the readable pages: clamped, not walked into the uncommitted page"
+        );
+        assert_eq!(capped_count(64, 0, 8, "test"), 0, "no address: no entries");
+        // Past the module's bound, clamped even where every page is readable:
+        // a 4 MiB, one-byte-element array.
+        // SAFETY: plain allocation, freed below.
+        let big = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                SANITIZE_MOST as usize + 64,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        } as u64;
+        assert_ne!(big, 0);
+        assert_eq!(capped_count(SANITIZE_MOST, big, 1, "test"), SANITIZE_MOST as usize, "at the bound: kept");
+        assert_eq!(capped_count(SANITIZE_MOST + 1, big, 1, "test"), SANITIZE_MOST as usize, "past it: clamped");
+        assert_eq!(capped_count(u32::MAX, big, 1, "test"), SANITIZE_MOST as usize);
+        // SAFETY: our reservations.
+        unsafe {
+            VirtualFree(big as _, 0, MEM_RELEASE);
+            VirtualFree(base as _, 0, MEM_RELEASE);
+        };
+    }
+
+    /// RISK 1 (`freshreview-rt.md`): a copy aliases only a source whose build
+    /// will have run by the time the destination's readers do: the build was
+    /// submitted, or it was recorded into the copying recording (its commands
+    /// run first). A build recorded into another list that may be submitted
+    /// after the copy's is not aliased.
+    ///
+    /// Sabotage: make `copy_may_alias` answer `false` (or `built` only), and
+    /// the "recorded into this recording" assertion fails.
+    #[test]
+    fn a_copy_aliases_only_a_source_whose_build_will_have_run() {
+        use super::copy_may_alias;
+        assert!(!copy_may_alias(false, false), "a build in another list that may submit later: skipped");
+        assert!(copy_may_alias(true, false), "a submitted build: aliased");
+        assert!(copy_may_alias(false, true), "recorded into this recording: its commands run first");
+        assert!(copy_may_alias(true, true));
+    }
+
+    /// The probe behind [`super::copy_may_alias`] inserts the token it tests
+    /// ([`super::HostList::first_use`]), so a token it did not find is moved to
+    /// one no recording holds: a later copy must not read the probe's own
+    /// insert as a build of the source into this recording. A copy in another
+    /// list is answered from the recorded host list alone and never probes —
+    /// it cannot disturb the recording that took the build.
+    ///
+    /// Sabotage: drop the `compare_exchange` rotation in
+    /// [`super::build_in_recording`], and `the refused probe's own insert` fails
+    /// (the second probe finds the first probe's insert).
+    #[test]
+    fn a_build_probe_does_not_leave_its_own_insert_read_as_a_build() {
+        use super::{build_in_recording, build_token_key, next_build_token};
+        use std::collections::HashSet;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        // The per-recording set `HostList::first_use` keeps (`insert` answers
+        // as `first_use` does: true when it was not there).
+        let mut recording = HashSet::new();
+        let at = AtomicU64::new(0);
+        let this_list = 0x1_0000usize;
+        assert!(!build_in_recording(0, &at, this_list, |key| recording.insert(key)), "no build recorded: not this recording");
+        // A build into this recording: its token in the set and on the
+        // structure ([`super::note_build_recorded`]).
+        let here = next_build_token();
+        recording.insert(build_token_key(here));
+        at.store(here, Ordering::Release);
+        assert!(
+            build_in_recording(this_list, &at, this_list, |key| recording.insert(key)),
+            "recorded here: the copy may alias"
+        );
+        // A copy in another list: refused from the recorded host list, whose
+        // recording's set is not even probed.
+        assert!(
+            !build_in_recording(this_list, &at, 0x2_0000, |_| panic!("another list's set was probed")),
+            "another list: refused"
+        );
+        // A build of an earlier recording of this same host list (reset
+        // since): its token is not in the set now.
+        let stale = next_build_token();
+        at.store(stale, Ordering::Release);
+        assert!(
+            !build_in_recording(this_list, &at, this_list, |key| recording.insert(key)),
+            "an earlier recording of this list: refused"
+        );
+        assert!(
+            !build_in_recording(this_list, &at, this_list, |key| recording.insert(key)),
+            "the refused probe's own insert is not read as a build"
+        );
+    }
+
+    /// Darner `353404b`: a TLAS is reused in place for a second holder (two
+    /// `LVINUX_THIN` workers in the same build), but never once a copy aliases
+    /// its buffer; a BLAS still needs its `Arc` to be the only one.
+    ///
+    /// Sabotage: make `AsKind::Tlas => !copied` say `true`, and the second
+    /// and third assertions fail; make `AsKind::Blas => holders == 1` say
+    /// `true`, and the last two fail.
+    #[test]
+    fn a_copied_tlas_is_never_reused_in_place_and_a_shared_blas_is_not_either() {
+        assert!(may_reuse_in_place(AsKind::Tlas, false, 2), "a second worker's Arc does not stop a TLAS reuse");
+        assert!(!may_reuse_in_place(AsKind::Tlas, true, 1), "an aliased TLAS buffer is never rebuilt in place");
+        assert!(
+            !may_reuse_in_place(AsKind::Tlas, true, 2),
+            "the copied flag alone refuses, whatever the holder count"
+        );
+        assert!(may_reuse_in_place(AsKind::Blas, false, 1));
+        assert!(!may_reuse_in_place(AsKind::Blas, false, 2), "a copy or a table in flight holds the BLAS");
+        assert!(!may_reuse_in_place(AsKind::Blas, true, 2));
+    }
+
+    /// A frame that writes no `g_used` mark (with
+    /// `LVINUX_HW_RT_FEEDBACK_STRIDE=1`, three of four) binds `REMAP_HLSL`'s
+    /// `remap_fast`: a second entry with the same remap, no mark store and no
+    /// `g_stats` atomics. Sabotage: make `fast_remap` answer `stamp != 0`,
+    /// and the first three assertions fail; put a mark or a count in
+    /// `remap_fast` and its text assertions fail.
+    #[test]
+    fn a_build_with_no_mark_uses_the_zero_lds_remap_entry() {
+        assert!(super::fast_remap(0));
+        assert!(!super::fast_remap(1));
+        assert!(!super::fast_remap(u32::MAX));
+        let fast = super::REMAP_HLSL
+            .split("void remap_fast")
+            .nth(1)
+            .expect("remap_fast is a second entry of REMAP_HLSL");
+        assert!(!fast.contains("g_used"), "no mark is written");
+        assert!(!fast.contains("g_stats"), "no count is recorded");
+        assert!(!fast.contains("WaveActiveCountBits"));
+        assert!(fast.contains("d3.x &= 0x00FFFFFFu"), "a miss still masks the instance");
+        let code = crate::host::compile(
+            super::REMAP_HLSL,
+            windows::core::s!("remap_fast"),
+            windows::core::s!("cs_6_0"),
+        );
+        assert!(code.is_ok_and(|c| !c.is_empty()), "remap_fast compiles");
+    }
+
+    /// The TLAS mirror keeps one entry per console address, gives the replaced
+    /// payload back (its buffer is retired by the caller rather than dropped
+    /// under a reader), and removes by address. Sabotage: make `mirror_put`
+    /// push without looking for the address, and the "one entry, the old
+    /// payload back" assertions fail.
+    #[test]
+    fn the_tlas_mirror_keeps_one_entry_per_console_address() {
+        let mut mirror: Vec<(u64, u64, u64)> = Vec::new();
+        assert_eq!(super::mirror_put(&mut mirror, 0x100, 0xA000, 1), None);
+        assert_eq!(super::mirror_put(&mut mirror, 0x200, 0xB000, 2), None);
+        assert_eq!(mirror.len(), 2);
+        assert_eq!(super::mirror_find(&mirror, 0x200), Some(1));
+        assert_eq!(super::mirror_find(&mirror, 0x300), None);
+        assert_eq!(super::mirror_put(&mut mirror, 0x100, 0xA100, 3), Some(1));
+        assert_eq!(mirror.len(), 2, "one entry per console address");
+        assert_eq!(mirror[super::mirror_find(&mirror, 0x100).unwrap()], (0x100, 0xA100, 3));
+        assert_eq!(super::mirror_remove(&mut mirror, 0x100), Some(3));
+        assert_eq!(mirror.len(), 1);
+        assert_eq!(super::mirror_remove(&mut mirror, 0x100), None);
+        assert_eq!(super::mirror_find(&mirror, 0x200), Some(0));
+    }
+
+    /// A top level is left in place only when every part of its recorded
+    /// content is the same: the switch on, the same host buffer, the instance
+    /// copy readable at the recorded revision, the BLAS table at the recorded
+    /// generation, the same count and flags. `report` never applies a skip.
+    /// Sabotage: flip the last comparison to `sig.stamps == stamps`, and the
+    /// `Skip` case reads `ContentChanged`; make `skip_applies` accept
+    /// `report`, and its assertion fails.
+    #[test]
+    fn a_tlas_is_skipped_only_when_its_content_and_the_blas_table_are_unchanged() {
+        use super::{ContentSkip, TlasSig, TlasSkipDecision, skip_applies, tlas_skip_decision};
+        let sig = TlasSig { gpu_va: 0xA000, count: 3, flags: 0x5, version: 7, stamps: vec![11] };
+        let stamps = [11u64];
+        let d = |mode: ContentSkip,
+                 sig: Option<&TlasSig>,
+                 gpu_va: u64,
+                 count: u32,
+                 flags: u32,
+                 version: u64,
+                 stamps: Option<&[u64]>| {
+            tlas_skip_decision(mode, sig, gpu_va, count, flags, version, stamps)
+        };
+        assert_eq!(d(ContentSkip::Off, Some(&sig), 0xA000, 3, 0x5, 7, Some(&stamps)), TlasSkipDecision::Disabled);
+        assert_eq!(d(ContentSkip::On, None, 0xA000, 3, 0x5, 7, Some(&stamps)), TlasSkipDecision::NoPriorBuild);
+        assert_eq!(d(ContentSkip::On, Some(&sig), 0xB000, 3, 0x5, 7, Some(&stamps)), TlasSkipDecision::BufferChanged);
+        assert_eq!(d(ContentSkip::On, Some(&sig), 0xA000, 3, 0x5, 7, None), TlasSkipDecision::ContentUnknown);
+        assert_eq!(d(ContentSkip::On, Some(&sig), 0xA000, 3, 0x5, 8, Some(&stamps)), TlasSkipDecision::TableChanged);
+        assert_eq!(d(ContentSkip::On, Some(&sig), 0xA000, 4, 0x5, 7, Some(&stamps)), TlasSkipDecision::CountChanged);
+        assert_eq!(d(ContentSkip::On, Some(&sig), 0xA000, 3, 0x4, 7, Some(&stamps)), TlasSkipDecision::FlagsChanged);
+        let other = [12u64];
+        assert_eq!(d(ContentSkip::On, Some(&sig), 0xA000, 3, 0x5, 7, Some(&other)), TlasSkipDecision::ContentChanged);
+        let skip = d(ContentSkip::On, Some(&sig), 0xA000, 3, 0x5, 7, Some(&stamps));
+        assert_eq!(skip, TlasSkipDecision::Skip);
+        assert!(skip_applies(ContentSkip::On, skip));
+        assert!(!skip_applies(ContentSkip::Report, skip), "report counts what it would skip; it never skips");
+        assert!(!skip_applies(ContentSkip::On, TlasSkipDecision::ContentChanged));
+    }
+
+    /// `LVINUX_HW_RT_CONTENT_SKIP=1` arms AMD-4K `d663734`'s governor: 24
+    /// builds+rehydrates a frame, and none of the byte or refit caps move.
+    /// Off and report keep today's 256 (`CAPS`). Sabotage: make `caps_for`
+    /// answer `CAPS` for `On`, and the first two assertions fail; drop the
+    /// `builds < caps.builds` test in `Budget::admit`, and the 25th is given.
+    #[test]
+    fn the_content_skip_switch_caps_builds_at_the_amd_governors_twenty_four() {
+        use super::{CAPS, ContentSkip, caps_for};
+        let on = caps_for(ContentSkip::On);
+        assert_eq!(on.builds, super::GOVERNED_BUILDS_PER_FRAME);
+        assert_eq!(on.builds, 24);
+        assert_eq!((on.bytes, on.refits), (CAPS.bytes, CAPS.refits), "only the count is governed");
+        for mode in [ContentSkip::Off, ContentSkip::Report] {
+            let caps = caps_for(mode);
+            assert_eq!((caps.builds, caps.bytes, caps.refits), (CAPS.builds, CAPS.bytes, CAPS.refits), "{mode:?}");
+        }
+        let mut budget = Budget::new(on);
+        budget.roll(1);
+        for n in 0..super::GOVERNED_BUILDS_PER_FRAME {
+            assert!(budget.admit(BlasJob::Build, 0), "build {} of the cap fits", n + 1);
+        }
+        assert!(!budget.admit(BlasJob::Build, 0), "the 25th waits for the next frame");
+    }
+
+    /// Mode 1 replaces `PREFER_FAST_BUILD` with `PREFER_FAST_TRACE` on top
+    /// levels and on bottom levels built without `ALLOW_UPDATE`; `all` on
+    /// every build; `report` changes nothing, so its changed count is 0. Every
+    /// other bit stays as the title asked, and an update never counts as
+    /// changed (it keeps the flags of the build it updates). Sabotage: drop
+    /// the `|| flags & ALLOW_UPDATE == 0` in mode 1, and the bottom
+    /// never-refitted case reads unchanged; make report replace, and its
+    /// assertions fail.
+    #[test]
+    fn fast_trace_replaces_fast_build_only_where_the_switch_says() {
+        use super::{ALLOW_UPDATE_BIT, FastTrace, PREFER_FAST_BUILD_BIT, PREFER_FAST_TRACE_BIT, fast_trace_flags, rt_build_kind, rt_flags_changed};
+        // Bits only this test needs (the title's flags carry them through
+        // untouched; the switch never looks at them).
+        const ALLOW_COMPACTION_BIT: u32 = 0x2;
+        const MINIMIZE_MEMORY_BIT: u32 = 0x10;
+        let build = PREFER_FAST_BUILD_BIT;
+        let refittable = ALLOW_UPDATE_BIT | PREFER_FAST_BUILD_BIT;
+        assert_eq!(fast_trace_flags(FastTrace::Mode1, true, build), PREFER_FAST_TRACE_BIT, "top: replaced");
+        assert_eq!(
+            fast_trace_flags(FastTrace::Mode1, true, ALLOW_COMPACTION_BIT | MINIMIZE_MEMORY_BIT | build),
+            ALLOW_COMPACTION_BIT | MINIMIZE_MEMORY_BIT | PREFER_FAST_TRACE_BIT,
+            "every other bit stays"
+        );
+        assert_eq!(fast_trace_flags(FastTrace::Mode1, false, build), PREFER_FAST_TRACE_BIT, "bottom, never refitted: replaced");
+        assert_eq!(
+            fast_trace_flags(FastTrace::Mode1, false, refittable),
+            refittable,
+            "bottom, ALLOW_UPDATE: kept (it can be refitted)"
+        );
+        assert_eq!(
+            fast_trace_flags(FastTrace::All, false, refittable),
+            ALLOW_UPDATE_BIT | PREFER_FAST_TRACE_BIT,
+            "all: replaced too"
+        );
+        assert_eq!(
+            fast_trace_flags(FastTrace::Mode1, true, PREFER_FAST_TRACE_BIT),
+            PREFER_FAST_TRACE_BIT,
+            "already tracing: unchanged"
+        );
+        for top in [false, true] {
+            for flags in [0, build, refittable, ALLOW_COMPACTION_BIT | MINIMIZE_MEMORY_BIT] {
+                assert_eq!(fast_trace_flags(FastTrace::Report, top, flags), flags, "report changes nothing");
+                assert!(!rt_flags_changed(FastTrace::Report, top, flags, false), "so its changed count is 0");
+            }
+        }
+        assert!(rt_flags_changed(FastTrace::Mode1, true, 0, false), "a top level with neither bit gains FAST_TRACE");
+        assert!(rt_flags_changed(FastTrace::Mode1, false, build, false));
+        assert!(!rt_flags_changed(FastTrace::Mode1, false, refittable, false));
+        assert!(!rt_flags_changed(FastTrace::Mode1, false, build, true), "an update keeps its build's flags");
+        // The kinds, gimmzy/larp's mapping.
+        assert_eq!(rt_build_kind(true, false, false), 0);
+        assert_eq!(rt_build_kind(true, true, true), 1);
+        assert_eq!(rt_build_kind(false, false, true), 2);
+        assert_eq!(rt_build_kind(false, false, false), 3);
+        assert_eq!(rt_build_kind(false, true, false), 4);
     }
 
     /// #3706: every size the title is told, at prebuild and after a build,
@@ -7389,8 +10224,38 @@ mod tests {
         assert!(super::REMAP_HLSL.contains("WaveActiveCountBits(found)"));
         assert!(!super::REMAP_HLSL.contains("gs_matched"));
         assert!(!super::REMAP_HLSL.contains("GroupMemoryBarrierWithGroupSync"));
+        // ReTerry v0.9.0 `6161d06`: a non-sampled frame (`stamp == 0`) never
+        // writes the dummy u2 (the 256-byte stats buffer on those builds).
+        assert!(super::REMAP_HLSL.contains("if (stamp != 0)"));
+        assert!(super::REMAP_HLSL.contains("g_used.Store(at * 4, stamp);"));
         let code = crate::host::compile(super::REMAP_HLSL, windows::core::s!("remap"), windows::core::s!("cs_6_0"));
         assert!(code.is_ok_and(|c| !c.is_empty()), "REMAP_HLSL compiles");
+    }
+
+    /// The two constants that make the sampled-feedback cadence safe: 4
+    /// frames between samples, and 120 / 4 = 30 samples inside the LRU's keep
+    /// window. Sabotage: give `FEEDBACK_FRAME_STRIDE` any value whose division
+    /// into `BLAS_KEEP_FRAMES` is not 30, and the last assertion fails.
+    #[test]
+    fn feedback_is_sampled_every_fourth_frame_and_the_keep_window_holds_thirty() {
+        assert_eq!(super::FEEDBACK_FRAME_STRIDE, 4);
+        assert_eq!(super::BLAS_KEEP_FRAMES / super::FEEDBACK_FRAME_STRIDE, 30);
+    }
+
+    /// [`marked_active`] reads only the populated `(slot, key)` pairs, and
+    /// answers what a scan of every slot would (ReTerry v0.9.0 `6161d06`).
+    /// Sabotage: flip its comparison to `!= Some(stamp)`, and every positive
+    /// assertion fails.
+    #[test]
+    fn a_feedback_scan_reads_only_populated_slots_and_agrees_with_a_full_scan() {
+        let slots = [0u64, 0x2000, 0, 0x1000, 0];
+        let marks = [0u32, 7, 7, 7, 7];
+        let active: Vec<(u32, u64)> = vec![(1, 0x2000), (3, 0x1000)];
+        assert_eq!(marked_active(&marks, 7, &active), [0x2000, 0x1000]);
+        assert_eq!(marked_active(&marks, 7, &active), marked(&marks, 7, &slots));
+        assert!(marked_active(&marks, 6, &active).is_empty(), "another build's mark names nothing");
+        // A slot past the copied words is not read (a short readback).
+        assert_eq!(marked_active(&marks[..2], 7, &active), [0x2000]);
     }
 
     #[test]
@@ -7452,10 +10317,32 @@ mod tests {
         assert!(SANITIZE_HLSL.contains("0x501502F9u"), "copy_vb compares FAR_BITS");
         assert!(SANITIZE_HLSL.contains("0x7FC00000u"), "copy_vb writes NAN_BITS");
         assert!(SANITIZE_HLSL.contains("tri.x >= limit || tri.y >= limit || tri.z >= limit"));
+        // ReTerry `7645e47`: one vector load per triangle (three indices) and
+        // per position (two or three components), not one scalar load each.
+        assert!(!SANITIZE_HLSL.contains("index_at"), "the scalar index helper is gone");
+        assert!(SANITIZE_HLSL.contains("g_src.Load3(src_bias + t * 12)"), "32-bit indices: one Load3");
+        assert!(SANITIZE_HLSL.contains("g_src.Load2(at & ~3u)"), "16-bit indices: one Load2");
+        assert!(SANITIZE_HLSL.contains("mode >= 3 ? g_src.Load3(at) : uint3(g_src.Load2(at), 0u)"));
         for entry in [windows::core::s!("clamp_ib"), windows::core::s!("copy_vb")] {
             let code = crate::host::compile(SANITIZE_HLSL, entry, windows::core::s!("cs_5_1"));
             assert!(code.is_ok_and(|c| !c.is_empty()), "SANITIZE_HLSL compiles");
         }
+    }
+
+    /// ReTerry `cf00bba` (`6161d06`, `hwrt.rs:788`): a full meshlet recheck
+    /// every 64 frames still lands inside the 120-frame BLAS keep window (at
+    /// least one check; at most two), while the header is checked every frame.
+    /// Sabotage: set the cadence to 128 and both assertions fail.
+    #[test]
+    fn a_full_meshlet_recheck_still_lands_inside_the_blas_keep_window() {
+        assert_eq!(super::MESHLET_FULL_RECHECK_FRAMES, 64);
+        // 120 / 64 = 1.875: one whole check per keep window, the second
+        // depending on where the window starts.
+        assert_eq!(
+            super::BLAS_KEEP_FRAMES / super::MESHLET_FULL_RECHECK_FRAMES,
+            1,
+            "at least one full check per keep window (120 / 64 = 1.875)"
+        );
     }
 
     #[test]
@@ -7576,8 +10463,8 @@ mod tests {
     // --- BLAS budget, least recently used out (#3706) ---
 
     use super::{
-        BlasLru, BlasMemory, Ledger, LiveBlas, OwnedBuild, OwnedGeometry, blas_budget, marked, request_keyable,
-        same_request, unchanged_stamps,
+        BlasKey, BlasLru, BlasMemory, Ledger, LiveBlas, LruKey, OwnedBuild, OwnedGeometry, apply_key, blas_budget,
+        marked, request_keyable, same_request, unchanged_stamps,
     };
 
     fn blas(dest: u64, flags: u32) -> OwnedBuild {
@@ -7631,6 +10518,43 @@ mod tests {
         b = a.clone();
         b.geometries.push(OwnedGeometry::Aabbs { flags: 0, count: 1, start_address: 0x2000, stride: 24 });
         assert!(!same_request(&a, &b), "one more geometry");
+    }
+
+    /// `LVINUX_SKIP_UNCHANGED_BLAS=1`: a build applies its reuse key only as
+    /// its list is submitted, and only while the lookup table still names the
+    /// very structure the build was recorded into. A key carried by a
+    /// recording the title resets is never applied, and one for a buffer
+    /// another recording has since replaced at the address is not either.
+    #[test]
+    fn a_reuse_key_is_applied_by_submission_and_only_to_its_own_buffer() {
+        let key = |dest: u64, stamp: u64| BlasKey {
+            request: blas(dest, 0),
+            ranges: vec![(0x1000, 24)],
+            stamps: vec![stamp],
+        };
+        let mut lru = BlasLru::new(120);
+        // Recorded into a list the title resets: its submission never runs,
+        // and nothing was applied.
+        assert!(lru.built.is_empty(), "a recording alone installs no key");
+        // Submitted with the lookup table still naming the build's buffer:
+        // the key is installed.
+        apply_key(&mut lru, 0xA, true, LruKey::Set(key(0xA, 7)));
+        assert_eq!(lru.built.get(&0xA).map(|k| k.stamps.as_slice()), Some(&[7u64][..]));
+        // Another recording allocated a new buffer at the address before
+        // this build submitted: this build wrote a buffer that no longer
+        // lives there, so its key (`Clear` here) must not touch the entry's
+        // key.
+        apply_key(&mut lru, 0xA, true, LruKey::Set(key(0xA, 8)));
+        apply_key(&mut lru, 0xA, false, LruKey::Clear);
+        assert_eq!(lru.built.get(&0xA).map(|k| k.stamps.as_slice()), Some(&[8u64][..]), "another buffer's key stays");
+        // Its own submission, with the table naming it, removes the key an
+        // earlier build left (an unkeyable request).
+        apply_key(&mut lru, 0xA, true, LruKey::Clear);
+        assert!(!lru.built.contains_key(&0xA));
+        // The switch off: nothing is applied.
+        apply_key(&mut lru, 0xA, true, LruKey::Set(key(0xA, 9)));
+        apply_key(&mut lru, 0xA, true, LruKey::Off);
+        assert_eq!(lru.built.get(&0xA).map(|k| k.stamps.as_slice()), Some(&[9u64][..]), "the off action leaves the key");
     }
 
     #[test]
@@ -7814,28 +10738,28 @@ mod tests {
 
     /// `LVINUX_HW_RT_TLAS_FRESH` / `LVINUX_HW_RT_BLAS_FRESH`: with either on,
     /// every build of that kind of address makes a buffer of its own; with
-    /// both off the second rebuilds the first in place.
+    /// both off the second rebuilds the first in place. The caller passes the
+    /// one its kind names as `fresh`; [`reuse_in_place`] treats them alike.
     #[test]
     fn a_fresh_build_of_either_kind_gets_a_buffer_of_its_own() {
-        use super::{AsKind, reuse_in_place};
-        // Two builds of one address of `kind`: each may take the buffer
-        // already there only when `reuse_in_place` says so; each that may not
-        // makes a new buffer (a distinct address).
-        let buffers = |fresh: bool, kind: AsKind, builds: usize| {
+        use super::reuse_in_place;
+        // Two builds of one address: each may take the buffer already there
+        // only when `reuse_in_place` says so; each that may not makes a new
+        // buffer (a distinct address).
+        let buffers = |fresh: bool, builds: usize| {
             let mut made = Vec::new();
             for build in 0..builds {
-                if build == 0 || !reuse_in_place(false, kind, fresh) {
+                if build == 0 || !reuse_in_place(false, fresh) {
                     made.push(build as u64);
                 }
             }
             made
         };
-        assert_eq!(buffers(true, AsKind::Tlas, 2), vec![0, 1], "two TLAS builds, two buffers");
-        assert_eq!(buffers(true, AsKind::Blas, 2), vec![0, 1], "two BLAS builds, two buffers");
-        assert_eq!(buffers(false, AsKind::Tlas, 2), vec![0], "the second rebuilds in place");
-        assert_eq!(buffers(false, AsKind::Blas, 2), vec![0], "the second rebuilds in place");
-        assert!(!reuse_in_place(true, AsKind::Tlas, false), "a request that must be new is");
-        assert!(!reuse_in_place(true, AsKind::Blas, false), "for either kind");
+        // The caller picks `fresh` by kind ([`tlas_fresh`]/[`blas_fresh`]);
+        // the reuse rule itself is the same for both.
+        assert_eq!(buffers(true, 2), vec![0, 1], "two fresh builds (either kind), two buffers");
+        assert_eq!(buffers(false, 2), vec![0], "the second rebuilds in place (either kind)");
+        assert!(!reuse_in_place(true, false), "a request that must be new is");
     }
 
     /// `LVINUX_HW_RT_REFIT_BUILT`: a refit may read only a source whose build
@@ -7898,6 +10822,92 @@ mod tests {
         let mut l2 = live(&[0xE]);
         l2[0].keys.push(0xC);
         assert!(lru.victims(100, &l2, 1000, 8, |_| false).is_empty(), "0xE has no request");
+    }
+
+    /// `LVINUX_HW_RT_CONTENT_SKIP=1`: a top level left in place uploads no
+    /// table and reads back no marks, so it names the BLASes of its last
+    /// table again every frame — as a completed pass would — and they do not
+    /// age out of the LRU while every frame still traces them.
+    #[test]
+    fn a_top_level_left_in_place_keeps_naming_its_blases() {
+        let mut lru = BlasLru::new(10);
+        lru.asked(&blas(0xA, 0), 50);
+        let l = live(&[0xA]);
+        // Ten frames on with no marks: past the keep window.
+        assert_eq!(keys_of(&l, lru.victims(61, &l, 1, 8, |_| false)), vec![0xA]);
+        // The same structure, left in place, names it at 90: still in use at
+        // the horizon of 99.
+        lru.named(90, [0xA]);
+        assert!(lru.victims(99, &l, 1, 8, |_| false).is_empty(), "named again at 90");
+        assert_eq!(keys_of(&l, lru.victims(101, &l, 1, 8, |_| false)), vec![0xA], "and only until 100");
+        // One evicted and then named by a kept top level is queued to be
+        // built again, as a completed pass queues it.
+        let mut lru = BlasLru::new(10);
+        lru.asked(&blas(0xB, 0), 5);
+        lru.evict(0xB);
+        lru.named(20, [0xB, 0]);
+        let wanted = lru.take_wanted();
+        assert_eq!(wanted.len(), 1, "named and evicted: one to build again (and 0 is no key)");
+        assert_eq!(wanted[0].0, 0xB);
+    }
+
+    /// `LVINUX_HW_RT_CONTENT_SKIP=1` with `LVINUX_HW_RT_FEEDBACK_STRIDE=1`: a
+    /// frame that samples no feedback (three of four) still submits a table
+    /// that knows the keys its instances resolve through, and a top level left
+    /// in place names those at every freeze. The test above calls
+    /// [`BlasLru::named`] itself, so it cannot see a freeze naming the empty
+    /// `active_slots` of an unsampled table.
+    ///
+    /// Sabotage: name from `refs.active_slots` (the pre-fix source) instead of
+    /// `refs.keys`, and the freeze's assertion fails with `[]` against the
+    /// three submit keys.
+    #[test]
+    fn a_freeze_on_an_unsampled_build_names_the_submit_keys() {
+        // The shape `fill_blas_table(want_feedback = false)` uploads: ready
+        // entries only, no `[c_va, 0]` dummies, no slots for `Feedback` (no
+        // mark is written) — and, as submitted, the keys it names.
+        let submit = [(0x8u64, 0x1000u64), (0x9, 0x2000), (0xA, 0x3000)];
+        let (entries, named) = table_entries(4096, &submit, &HashSet::new());
+        let refs = super::BlasRefs {
+            held: Vec::new(),
+            memory: Vec::new(),
+            cap: entries.len(),
+            active_slots: Vec::new(),
+            keys: named.iter().map(|&i| submit[i].0).collect(),
+        };
+        assert!(refs.active_slots.is_empty(), "an unsampled table writes no marks: no slots");
+        assert_eq!(refs.keys, vec![0x8, 0x9, 0xA], "the submit-time table names every live key");
+
+        // Those keys were last named at 0; by 20 they are past the keep
+        // window on their own.
+        let mut lru = BlasLru::new(10);
+        for &key in &[0x8u64, 0x9, 0xA] {
+            lru.asked(&blas(key, 0), 0);
+        }
+        let l = live(&[0x8, 0x9, 0xA]);
+        assert_eq!(
+            keys_of(&l, lru.victims(20, &l, u64::MAX, 8, |_| false)).len(),
+            3,
+            "unnamed since 0: all past the window"
+        );
+        // The structure left in place at 100 names them again, as a completed
+        // feedback pass would.
+        super::name_kept_top_level(&mut lru, 100, &refs);
+        let mut named_at_100: Vec<u64> = Vec::new();
+        for (&key, &frame) in lru.last.iter() {
+            if frame == 100 {
+                named_at_100.push(key);
+            }
+        }
+        named_at_100.sort_unstable();
+        assert_eq!(named_at_100, vec![0x8, 0x9, 0xA], "the freeze names the submit keys, not an empty set");
+        // Protected through the window, evictable past it.
+        assert!(lru.victims(109, &l, u64::MAX, 8, |_| false).is_empty(), "named at 100: kept through 110");
+        assert_eq!(
+            keys_of(&l, lru.victims(111, &l, u64::MAX, 8, |_| false)).len(),
+            3,
+            "past it they go, as any unnamed entry does"
+        );
     }
 
     /// Bytes stay counted (pinned) while the lookup table, a TLAS or a list
@@ -8679,5 +11689,261 @@ mod tests {
         assert!(!as_pool_admits(Some([8000 << 20, 8000 << 20, 0, 0])), "at it: empty");
         assert!(!as_pool_admits(Some([8000 << 20, 8001 << 20, 0, 0])), "over it: empty");
         assert!(!as_pool_admits(None), "no answer (no host, or a removed device): empty");
+    }
+
+    // --- Rehydrated structures kept by their full inputs ---
+
+    /// This lane's tests compile for a Windows target and cannot run where
+    /// the build runs: the verifier and the key arithmetic are checked at
+    /// const-eval, so a sabotage of either fails the build itself. Sabotage
+    /// `material_same` to answer `true` (or drop a byte comparison) and be
+    /// red here with E0080.
+    const _: () = assert!(super::material_same(b"same", b"same"));
+    const _: () = assert!(!super::material_same(b"same", b"samf"));
+    const _: () = assert!(!super::material_same(b"same", b"same "));
+    const _: () = assert!(!super::material_same(b"", b"x"));
+    const _: () = assert!(super::material_same(b"", b""));
+    const _: () = assert!(super::REHYDRATE_FULL_BYTES == 64 << 20);
+    const _: () = assert!(super::REHYDRATE_FULL_MATERIAL < super::REHYDRATE_FULL_BYTES);
+    const _: () = assert!(!super::REHYDRATE_MAGIC.is_empty());
+    const _: () = assert!(core::mem::size_of::<blake3::Hash>() == 32);
+    // `Option`'s equality is not const on this toolchain: ask its arms.
+    const fn is_some(v: Option<u64>, want: u64) -> bool {
+        match v {
+            Some(got) => got == want,
+            None => false,
+        }
+    }
+    // A quant24 read: the 32-byte header, then (vcount - 1) * stride + 8.
+    const _: () = assert!(is_some(super::quant24_read(4, 8), 64));
+    const _: () = assert!(is_some(super::quant24_read(1, 8), 40));
+    const _: () = assert!(is_some(super::quant24_read(4, 0x8008), 64), "the winding bit is not stride");
+    const _: () = assert!(super::quant24_read(0, 8).is_none());
+    // A meshlet body: 12 + meshlets * 16 + tris * 4; the vertex indices
+    // begin past every packed triangle.
+    const fn used_end(icount: u32, w0: u32, w1: u32) -> Option<u64> {
+        match super::meshlet_spans(icount, w0, w1) {
+            Some(spans) => Some(spans.used_end),
+            None => None,
+        }
+    }
+    const fn vi_off(icount: u32, w0: u32, w1: u32) -> Option<u64> {
+        match super::meshlet_spans(icount, w0, w1) {
+            Some(spans) => Some(spans.vertex_indices),
+            None => None,
+        }
+    }
+    const _: () = assert!(is_some(used_end(6, 1, 3), 36));
+    const _: () = assert!(is_some(vi_off(6, 1, 3), 40));
+    const _: () = assert!(used_end(0, 1, 3).is_none(), "no triangle");
+    const _: () = assert!(used_end(6, 0, 3).is_none(), "no meshlet");
+    const _: () = assert!(is_some(vi_off(6, 3, 0xFFFF_FFFF), 12 + 48 + 0xFFFF_FFFFu64 * 4));
+    // The meshlet reach scan, pinned on a body built here: 2 meshlets, 2
+    // packed triangles. Meshlet 0's base_vi is 5; meshlet 1's is 0x10007
+    // (m0 0x4000 sets bit 16, m1 7 the low bits). Triangle 0 names meshlet 1
+    // with local indices 0, 1, 2: reach 0x10007 + 2 + 1 = 65546. Triangle 1
+    // names meshlet 3, which the header lacks: its 7-bit indices must be
+    // ignored (a scan that took them would read a header past the packed
+    // triangles). Four bytes of slack past `used_end` (a stamping copy reads
+    // on to the vertex indices): a scan that shifts its base stays in bounds
+    // and fails on the value, not on an index panic.
+    const MESHLET_BODY: [u8; 56] = {
+        let mut b = [0u8; 56];
+        b[16] = 5; // meshlet 0 header: m1 = 5
+        b[29] = 0x40; // meshlet 1 header: m0 = 0x4000
+        b[32] = 7; // meshlet 1 header: m1 = 7
+        // packed triangle 0 at [44..48]: (1 << 21) | (2 << 14) | (1 << 7)
+        b[44] = 0x80;
+        b[45] = 0x80;
+        b[46] = 0x20;
+        // packed triangle 1 at [48..52]: (3 << 21) | (127 << 14) | (127 << 7) | 127
+        b[48] = 0xFF;
+        b[49] = 0xFF;
+        b[50] = 0x7F;
+        b
+    };
+    const MESHLET_SPANS: super::MeshletSpans =
+        super::MeshletSpans { used_end: 52, vertex_indices: 52, tris: 2, meshlets: 2 };
+    const _: () = assert!(super::meshlet_reach(&MESHLET_BODY, MESHLET_SPANS) == 65546);
+    // The counter slots the report line names stay inside the array.
+    const _: () = assert!(super::RH_UNSENT < super::RH_CHANGED);
+    const _: () = assert!(super::RH_CHANGED < super::RH_SLOTS);
+
+    /// The shared meshlet scan agrees with the loop the read in place makes
+    /// (`decode_title_meshlet_ib_in_place`) over deterministic bodies,
+    /// including packed triangles that name a meshlet the header lacks.
+    /// Sabotage: shift the packed-triangle base by a byte (a dropped index
+    /// byte) and the scan and the loop disagree; [`MESHLET_BODY`]'s pin then
+    /// fails at const eval too.
+    #[test]
+    fn the_meshlet_reach_scan_agrees_with_the_read_in_places_loop() {
+        use super::{MeshletSpans, meshlet_reach};
+        fn reference_reach(body: &[u8], spans: MeshletSpans) -> u32 {
+            let packed_off = spans.used_end as usize - spans.tris as usize * 4;
+            let mut reach = 0u32;
+            for t in 0..spans.tris as usize {
+                let at = packed_off + t * 4;
+                let packed = u32::from_le_bytes(body[at..at + 4].try_into().unwrap());
+                let meshlet_id = (packed >> 21) & 0x7FF;
+                if meshlet_id < spans.meshlets {
+                    let h = 12 + meshlet_id as usize * 16;
+                    let m0 = u32::from_le_bytes(body[h..h + 4].try_into().unwrap());
+                    let m1 = u32::from_le_bytes(body[h + 4..h + 8].try_into().unwrap());
+                    let base = ((m0 << 2) & 0x1_0000) | (m1 & 0xFFFF);
+                    let max_loc = (packed & 0x7F).max((packed >> 7) & 0x7F).max((packed >> 14) & 0x7F);
+                    reach = reach.max(base + max_loc + 1);
+                }
+            }
+            reach
+        }
+        let mut seed = 0x9E37_79B9u32;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for case in 0..512u32 {
+            let meshlets = 1 + case % 4;
+            let tris = 1 + (case / 4) % 6;
+            let packed_off = 12 + meshlets as usize * 16;
+            let used_end = packed_off + tris as usize * 4;
+            let mut body = vec![0u8; used_end];
+            for m in 0..meshlets as usize {
+                let at = 12 + m * 16;
+                body[at..at + 4].copy_from_slice(&next().to_le_bytes());
+                body[at + 4..at + 8].copy_from_slice(&next().to_le_bytes());
+            }
+            for t in 0..tris as usize {
+                // Every third triangle names a meshlet the header lacks.
+                let id = if t % 3 == 2 { meshlets + (next() & 0x7) } else { next() % meshlets };
+                let locs = next() & 0x1F_FFFF;
+                let packed = (id << 21) | locs;
+                let at = packed_off + t * 4;
+                body[at..at + 4].copy_from_slice(&packed.to_le_bytes());
+            }
+            let spans = MeshletSpans {
+                used_end: used_end as u64,
+                vertex_indices: used_end as u64,
+                tris,
+                meshlets,
+            };
+            assert_eq!(meshlet_reach(&body, spans), reference_reach(&body, spans), "case {case}");
+        }
+        assert_eq!(meshlet_reach(&MESHLET_BODY, MESHLET_SPANS), 65546);
+    }
+
+    /// A key that matches is still not a hit when the bytes differ — the
+    /// sampled-key design this replaces could not tell two inputs apart
+    /// (`target/nogo-audit.md` N6(i)).
+    #[test]
+    fn a_kept_rehydrate_is_served_only_while_its_material_is_identical() {
+        use super::{RehydrateCache, RehydrateLook, material_same};
+        assert!(material_same(b"same", b"same"));
+        assert!(!material_same(b"same", b"samf"));
+        assert!(!material_same(b"same", b"same "), "a longer material is not the same");
+        let mut cache = RehydrateCache::new(64 << 20);
+        let key = blake3::hash(b"same");
+        assert!(matches!(cache.look(&key, b"same"), RehydrateLook::Miss), "nothing kept yet");
+        let mut evicted = 0;
+        assert!(cache.store(key, b"same".to_vec(), 7u32, 1, &mut evicted).is_empty());
+        assert_eq!(evicted, 0);
+        assert_eq!(cache.kept(), (1, 5), "the material and the structure's bytes");
+        match cache.look(&key, b"same") {
+            RehydrateLook::Hit(kept) => assert_eq!(kept, 7, "the kept structure"),
+            _ => panic!("the same bytes under the same key are a hit"),
+        }
+        // The same key, other bytes: never served; the build replaces it.
+        assert!(matches!(cache.look(&key, b"diff"), RehydrateLook::OtherInputs));
+        assert!(matches!(cache.look(&key, b"same!"), RehydrateLook::OtherInputs));
+        let mut evicted = 0;
+        let gone = cache.store(key, b"diff".to_vec(), 9u32, 1, &mut evicted);
+        assert_eq!(gone, vec![7], "the stale entry comes back to be dropped");
+        assert_eq!(evicted, 0, "a replacement is not an eviction");
+        assert_eq!(cache.kept(), (1, 5));
+        match cache.look(&key, b"diff") {
+            RehydrateLook::Hit(kept) => assert_eq!(kept, 9, "the rebuilt entry"),
+            _ => panic!("the replacement is what the key names now"),
+        }
+    }
+
+    /// The bound evicts the least recently used entry first, and a look is a
+    /// use. Sabotage: rank by insertion alone and `b` (used before `a`) goes.
+    #[test]
+    fn the_rehydrate_cache_evicts_the_least_recently_used_first() {
+        use super::{RehydrateCache, RehydrateLook};
+        // Four 10-byte entries in a 30-byte cache: the least recently used
+        // of the three goes when the fourth arrives.
+        let mut cache = RehydrateCache::new(30);
+        let mut evicted = 0;
+        for (material, kept) in [(b"a", 1u32), (b"b", 2), (b"c", 3)] {
+            assert!(
+                cache.store(blake3::hash(material), material.to_vec(), kept, 9, &mut evicted).is_empty()
+            );
+        }
+        assert_eq!(cache.kept(), (3, 30));
+        // Use `a`: `b` is now the least recently used.
+        assert!(matches!(cache.look(&blake3::hash(b"a"), b"a"), RehydrateLook::Hit(1)));
+        let gone = cache.store(blake3::hash(b"d"), b"d".to_vec(), 4, 9, &mut evicted);
+        assert_eq!(gone, vec![2], "the least recently used (b), not the oldest (a)");
+        assert_eq!(evicted, 1);
+        assert_eq!(cache.kept(), (3, 30));
+        assert!(matches!(cache.look(&blake3::hash(b"a"), b"a"), RehydrateLook::Hit(1)), "a was used: kept");
+        assert!(matches!(cache.look(&blake3::hash(b"b"), b"b"), RehydrateLook::Miss));
+        assert!(matches!(cache.look(&blake3::hash(b"c"), b"c"), RehydrateLook::Hit(3)));
+        assert!(matches!(cache.look(&blake3::hash(b"d"), b"d"), RehydrateLook::Hit(4)));
+        // An entry heavier than the whole bound is not kept at all.
+        let mut cache = RehydrateCache::new(30);
+        let mut evicted = 0;
+        assert!(cache.store(blake3::hash(b"big"), b"big".to_vec(), 5u32, 100, &mut evicted).is_empty());
+        assert!(matches!(cache.look(&blake3::hash(b"big"), b"big"), RehydrateLook::Miss));
+        assert_eq!(cache.kept(), (0, 0));
+    }
+
+    /// `LVINUX_HW_RT_REHYDRATE_FULL` keys only what the CPU decodes from
+    /// title memory at translation: the quant24 vertex buffer with a meshlet
+    /// index buffer (or the non-indexed form). A plain-format buffer, a
+    /// transform and an AABB geometry read bytes this key cannot compare.
+    #[test]
+    fn a_rehydrate_is_keyed_only_for_the_cpu_decoded_geometry_forms() {
+        use super::{Unkeyed, rehydrate_shape};
+        let build = |vertex_format: u32, index_format: u32, index_count: u32| OwnedBuild {
+            dest_va: 0xA000,
+            source_va: 0xB000,
+            is_tlas: false,
+            is_rehydrate: true,
+            flags: 0,
+            num_descs: 1,
+            instance_descs_va: 0,
+            geometries: vec![OwnedGeometry::Triangles {
+                flags: 0,
+                transform3x4: 0,
+                index_format,
+                vertex_format,
+                index_count,
+                vertex_count: 12,
+                index_buffer: 0x10_0000,
+                vertex_buffer: 0x20_0000,
+                vertex_stride: 8,
+            }],
+            postbuild: Vec::new(),
+        };
+        assert_eq!(rehydrate_shape(&build(16, 53, 9)), Ok(()), "quant24 vertices, meshlet indices");
+        assert_eq!(rehydrate_shape(&build(16, 0, 0)), Ok(()), "quant24 vertices, not indexed");
+        assert_eq!(rehydrate_shape(&build(1, 53, 9)), Err(Unkeyed::PlainInput), "a plain vertex format");
+        assert_eq!(rehydrate_shape(&build(16, 39, 9)), Err(Unkeyed::PlainInput), "a plain index format");
+        assert_eq!(rehydrate_shape(&build(16, 53, 2)), Err(Unkeyed::BadShape), "no triangle decoded");
+        let mut with_tx = build(16, 53, 9);
+        if let OwnedGeometry::Triangles { transform3x4, .. } = &mut with_tx.geometries[0] {
+            *transform3x4 = 0x30_0000;
+        }
+        assert_eq!(rehydrate_shape(&with_tx), Err(Unkeyed::Transform), "a transform reads a shadow copy");
+        let mut procedural = build(16, 53, 9);
+        procedural.geometries =
+            vec![OwnedGeometry::Aabbs { flags: 0, count: 1, start_address: 0x1000, stride: 24 }];
+        assert_eq!(rehydrate_shape(&procedural), Err(Unkeyed::Procedural));
+        let mut postbuild = build(16, 53, 9);
+        postbuild.postbuild = vec![(0x2000, 0)];
+        assert_eq!(rehydrate_shape(&postbuild), Err(Unkeyed::Postbuild));
     }
 }

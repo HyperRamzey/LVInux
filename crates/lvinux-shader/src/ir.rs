@@ -772,6 +772,96 @@ pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
     Some(rename(blocks, p.wave64, p.vgprs))
 }
 
+/// A pixel program without the early-outs of its kills. The console's compiler
+/// kills pixels as `s_andn2 live, live, exec` (`live`: the lanes still to be
+/// written, entry EXEC saved before `s_wqm`) and leaves the program at once
+/// (`s_cbranch_scc0` to the null export) only when no lane of the wave is
+/// left; otherwise it goes on in whole-quad mode from what is left (`s_wqm`
+/// of `live`, ANDed into EXEC), so that the helper lanes of the live lanes'
+/// quads, and the killed lanes among them, keep running for the derivatives.
+/// Taken lane by lane, that branch sent every lane whose own `live` bit was
+/// clear, every helper lane above all, out of the program there: the quads
+/// along triangle edges then sampled with derivatives from lanes that were
+/// gone, at a wrong mip, which drew the edges of every triangle (the wireframe
+/// on windshields, `PS_Textured_Eight_78e99e6a_Wrapped` c5d4ff74b695d1f2;
+/// longroad `84f08fb`, 2026-12-03). Left out, every lane goes on with EXEC as
+/// the console's code makes it (clear in whole quads that are killed), and a
+/// lane that is not live reaches the end without its final export, which
+/// discards it. Only where the way on starts whole-quad mode from that very
+/// `live` value, so that nothing runs as if the lanes were all there. `None`
+/// if the program has no such kill.
+pub(crate) fn without_kill_outs(p: &Program) -> Option<Program> {
+    // The way a kill leaves: the null export and scalar code, ending the program.
+    let kill_end = |b: usize| {
+        let block = &p.blocks[b];
+        block.exit == Exit::End
+            && block.insts.iter().any(|i| matches!(i.fields, crate::gfx10::Fields::Exp { target: 9, .. }))
+            && block.insts.iter().all(|i| match &i.fields {
+                crate::gfx10::Fields::Sop { .. } | crate::gfx10::Fields::Sopp { .. } => true,
+                crate::gfx10::Fields::Exp { target, src, .. } => {
+                    *target == 9 && src.iter().all(Option::is_none)
+                }
+                _ => false,
+            })
+    };
+    let mut blocks = p.blocks.clone();
+    let mut any = false;
+    for block in &mut blocks {
+        let Exit::Branch { taken, not_taken } = block.exit else {
+            continue;
+        };
+        let [.., kill, branch] = block.insts.as_slice() else {
+            continue;
+        };
+        if branch.name() != "s_cbranch_scc0"
+            || !matches!(kill.name(), "s_andn2_b32" | "s_andn2_b64")
+            || !kill_end(taken)
+        {
+            continue;
+        }
+        // `live = live & ~exec`, whose SCC (some lane left) the branch reads.
+        let crate::gfx10::Fields::Sop { dst: Some(Operand::Scalar { code: d, .. }), src, .. } = &kill.fields
+        else {
+            continue;
+        };
+        let [Operand::Scalar { code: a, .. }, Operand::Scalar { code: EXEC, .. }] = src.as_slice() else {
+            continue;
+        };
+        let Some(live) = kill.write(Reg::S(*d)) else {
+            continue;
+        };
+        if a != d || branch.read(Reg::Scc).is_none() || branch.read(Reg::Scc) != kill.write(Reg::Scc) {
+            continue;
+        }
+        // The way on: whole-quad mode from that `live`.
+        let wqm = p.blocks[not_taken].insts.first();
+        if !wqm.is_some_and(|i| {
+            matches!(i.name(), "s_wqm_b32" | "s_wqm_b64") && i.read(Reg::S(*d)) == Some(live)
+        }) {
+            continue;
+        }
+        block.insts.pop();
+        block.exit = Exit::Jump(not_taken);
+        any = true;
+    }
+    if !any {
+        return None;
+    }
+    for block in &mut blocks {
+        block.phis.clear();
+    }
+    link(&mut blocks);
+    // A way out that no branch takes any more is left empty: renaming has
+    // nothing to give the registers it reads.
+    for b in 1..blocks.len() {
+        if blocks[b].preds.is_empty() && kill_end(b) {
+            blocks[b].insts.clear();
+        }
+    }
+    split_irreducible(&mut blocks).ok()?;
+    Some(rename(blocks, p.wave64, p.vgprs))
+}
+
 /// As [`without_early_outs`], and also without the branches that only skip a
 /// region when no lane is left for it: an `s_cbranch_execz` whose target is
 /// where the skipped code ends up anyway (`if (c) { ... }` with nothing
@@ -1989,6 +2079,163 @@ mod tests {
     fn build_words(words: &[u32], wave64: bool) -> Program {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         build(&code, wave64, 256).unwrap()
+    }
+
+    /// A pixel kill as the console's compiler writes it (`PS_Textured_Eight`):
+    /// the way on starts whole-quad mode from `live` (`wqm_src`) and the
+    /// early-out ends at the null export.
+    fn kill(wqm_src: u32) -> Vec<u32> {
+        vec![
+            0xBE86_037E,           // 0:  s_mov_b32 s6, exec_lo            (live)
+            0xBEFE_097E,           // 4:  s_wqm_b32 exec_lo, exec_lo
+            0x7C28_10F2,           // 8:  v_cmpx_gt_f32 exec_lo, 1.0, v8   (the lanes to kill)
+            0x8A86_7E06,           // 12: s_andn2_b64 s[6:7], s[6:7], exec
+            0xBF84_0003,           // 16: s_cbranch_scc0 -> 32             (no lane left)
+            0xBE81_0900 | wqm_src, // 20: s_wqm_b32 s1, s<wqm_src>
+            0x877E_017E,           // 24: s_and_b32 exec_lo, exec_lo, s1
+            S_ENDPGM,              // 28
+            0xBEFE_0306,           // 32: s_mov_b32 exec_lo, s6
+            0xF800_1890,
+            0x0000_0000, // 36: exp null off, off, off, off done vm
+            S_ENDPGM,    // 44
+        ]
+    }
+
+    #[test]
+    fn a_kill_goes_on_in_whole_quad_mode() {
+        let p = build_words(&kill(6), false);
+        let q = without_kill_outs(&p).expect("the kill's early-out");
+        assert!(q.blocks.iter().flat_map(|b| &b.insts).all(|i| i.name() != "s_cbranch_scc0"));
+        assert!(matches!(q.blocks[0].exit, Exit::Jump(_)), "{:?}", q.blocks[0].exit);
+        // Not where the way on does not start whole-quad mode from that `live`.
+        assert!(without_kill_outs(&build_words(&kill(7), false)).is_none());
+    }
+
+    /// The kill transform only takes the early-out away: the exports keep the
+    /// EXEC the words leave them. The documented way on (`kill`) computes
+    /// `EXEC & s_wqm(live)` for the shading — with a mixed kill that is the
+    /// *killed* lanes of the live quads, not `live` — so a program that exports
+    /// the lanes the kills left restores EXEC to `live` first. The fixture is
+    /// that program; the second half removes the restore and checks the guard
+    /// follows the words to `K & wqm(live)`, which is the shape a fixture must
+    /// not mistake for the live mask.
+    #[test]
+    fn a_kill_exports_under_the_live_mask_the_words_restore() {
+        // 0:  s_mov_b32 s6, exec_lo                  (live)
+        // 4:  s_wqm_b32 exec_lo, exec_lo
+        // 8:  v_cmpx_gt_f32 exec_lo, 1.0, v8         (EXEC = the lanes to kill, K)
+        // 12: s_andn2_b64 s[6:7], s[6:7], exec       (live = L)
+        // 16: s_cbranch_scc0 -> 52                   (no lane left)
+        // 20: s_wqm_b32 s1, s6                       (wqm(L))
+        // 24: s_and_b32 exec_lo, exec_lo, s1         (EXEC = K & wqm(L), shading)
+        // 28: s_mov_b32 exec_lo, s6                  (EXEC = L, before the exports)
+        // 32: exp mrt0, v3, v3, v3, v3
+        // 40: exp mrt1, v3, v3, v3, v3 done vm
+        // 48: s_endpgm
+        // 52: s_mov_b32 exec_lo, s6, exp null, s_endpgm (the early-out)
+        let restored: [u32; 17] = [
+            0xBE86_037E,
+            0xBEFE_097E,
+            0x7C28_10F2,
+            0x8A86_7E06,
+            0xBF84_0008,
+            0xBE81_0906,
+            0x877E_017E,
+            0xBEFE_0306,
+            0xF800_100F,
+            0x0303_0303,
+            0xF800_181F,
+            0x0303_0303,
+            0xBF81_0000,
+            0xBEFE_0306,
+            0xF800_1890,
+            0x0000_0000,
+            0xBF81_0000,
+        ];
+        // The same without the restore, so the export block's EXEC is the
+        // shading's `K & wqm(L)`.
+        let unrestored: [u32; 16] = [
+            0xBE86_037E,
+            0xBEFE_097E,
+            0x7C28_10F2,
+            0x8A86_7E06,
+            0xBF84_0007,
+            0xBE81_0906,
+            0x877E_017E,
+            0xF800_100F,
+            0x0303_0303,
+            0xF800_181F,
+            0x0303_0303,
+            0xBF81_0000,
+            0xBEFE_0306,
+            0xF800_1890,
+            0x0000_0000,
+            0xBF81_0000,
+        ];
+        let check = |words: &[u32], restore: bool| {
+            let p = build_words(words, false);
+            let q = without_kill_outs(&p).expect("the kill's early-out");
+            let st = crate::structure::structure(&q).unwrap();
+            let (b, i) = q
+                .blocks
+                .iter()
+                .enumerate()
+                .find_map(|(b, block)| {
+                    block
+                        .insts
+                        .iter()
+                        .position(|inst| {
+                            matches!(inst.fields, crate::gfx10::Fields::Exp { target, .. } if target != 9)
+                        })
+                        .map(|i| (b, i))
+                })
+                .expect("a colour export");
+            let guard = st.guards[b][i].expect("the export's EXEC");
+            let atoms = st.bools.support(guard);
+            let value = |name: &str, reg: Reg| {
+                q.blocks
+                    .iter()
+                    .flat_map(|block| &block.insts)
+                    .find(|inst| inst.name() == name && inst.write(reg).is_some())
+                    .and_then(|inst| inst.write(reg))
+                    .unwrap_or_else(|| panic!("no {name} writes {reg:?}"))
+            };
+            let live = value("s_andn2_b64", Reg::S(6));
+            let kill = value("v_cmpx_gt_f32", Reg::S(EXEC));
+            let wqm = value("s_wqm_b32", Reg::S(1));
+            let put_back = restore.then(|| value("s_mov_b32", Reg::S(EXEC)));
+            (atoms, live, kill, wqm, put_back)
+        };
+        let same = |atoms: &[crate::structure::Atom], v: Value| {
+            atoms.iter().any(|a| {
+                matches!(a, crate::structure::Atom::Lane(x) | crate::structure::Atom::Opaque(x) if *x == v)
+            })
+        };
+        let lane = |atoms: &[crate::structure::Atom], v: Value| {
+            atoms
+                .iter()
+                .any(|a| matches!(a, crate::structure::Atom::Lane(x) if *x == v))
+        };
+        let quad = |atoms: &[crate::structure::Atom], v: Value| {
+            atoms
+                .iter()
+                .any(|a| matches!(a, crate::structure::Atom::Quad(x) if *x == v))
+        };
+        let (atoms, live, kill, wqm, put_back) = check(&restored, true);
+        let put_back = put_back.expect("the restore's EXEC write");
+        assert!(
+            same(&atoms, live) || same(&atoms, put_back),
+            "the guard is not the restored live mask: atoms {atoms:?}, live {live:?}, restored {put_back:?}"
+        );
+        assert!(
+            !lane(&atoms, kill) && !quad(&atoms, wqm),
+            "the guard is the way-on's K & wqm(L), not the restored live mask: {atoms:?}"
+        );
+        let (atoms, _, kill, wqm, _) = check(&unrestored, false);
+        assert!(
+            lane(&atoms, kill) && quad(&atoms, wqm),
+            "without the restore the guard is not the way-on's K & wqm(L): {atoms:?}"
+        );
     }
 
     /// A scalar destination field of 128 or more (a constant's code, not a

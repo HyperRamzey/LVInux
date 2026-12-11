@@ -13,7 +13,7 @@ pub(crate) fn switch_arg(text: &str) -> std::result::Result<String, String> {
     if name.is_empty() || !name.starts_with("LVINUX_") {
         return Err(format!("{name:?} is not a switch name (LVINUX_...): --set NAME=VALUE"));
     }
-    Ok(text.to_owned())
+    Ok(text.trim().to_owned())
 }
 
 #[cfg(test)]
@@ -24,7 +24,8 @@ mod tests {
     /// variable: an empty name panics `set_var`.
     #[test]
     fn set_switches_are_named_lvinux_pairs() {
-        assert!(switch_arg("LVINUX_X=1").is_ok());
+        assert_eq!(switch_arg("LVINUX_X=1").unwrap(), "LVINUX_X=1");
+        assert_eq!(switch_arg("  LVINUX_X=1  ").unwrap(), "LVINUX_X=1", "trimmed like the name check");
         assert!(switch_arg("LVINUX_X=").is_ok());
         assert!(switch_arg("=1").is_err());
         assert!(switch_arg("PATH=/bin").is_err());

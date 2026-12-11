@@ -38,8 +38,7 @@
 //! primes them.
 
 use std::collections::HashSet;
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -49,6 +48,13 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 /// The list, beside the pipeline library.
 const FILE: &str = "static-samplers.txt";
+/// The list written whole, then renamed over [`FILE`].
+const TEMP: &str = "static-samplers.txt.new";
+/// The lock that makes one process at a time read the list, make what it
+/// names and write it back. It is a file of its own: the list is never held
+/// open for writing, so a reader (`order`, another process's warm) sees the
+/// last complete list and is not blocked by a writer.
+const LOCK: &str = "static-samplers.lock";
 
 /// A sampler as the host is given it: filter, the three address modes, the
 /// LOD bias (bits), the anisotropy, the comparison, the border, the least
@@ -62,6 +68,9 @@ static SEEN: RwLock<Option<HashSet<Words>>> = RwLock::new(None);
 
 struct Made {
     known: HashSet<Words>,
+    /// The words the driver took (`root_with` succeeded): what the list's
+    /// file keeps across [`sync`] calls.
+    taken: HashSet<Words>,
     /// The root signatures that hold them: kept, so that the driver keeps
     /// their places.
     kept: Vec<ID3D12RootSignature>,
@@ -95,8 +104,8 @@ pub(crate) fn order() -> Vec<u8> {
     // (The text names the scheme: changed when the samplers came to be made
     // first of all, before Streamline has the device.)
     let mut bytes = b"static samplers in one order, made first\n".to_vec();
-    if let Some(listed) = DIR.get().and_then(|d| std::fs::read(d.join(FILE)).ok()) {
-        bytes.extend(listed);
+    if let Some(listed) = DIR.get().and_then(|d| read_list(d)) {
+        bytes.extend_from_slice(listed.as_bytes());
     }
     bytes
 }
@@ -193,9 +202,12 @@ pub(crate) fn know_own(device: &ID3D12Device, blob: &[u8]) {
     sync(device, &words);
 }
 
+/// A sampler as the host is given it. The LOD bias is clamped by
+/// [`host_words`], so the list's line and the priming key hold the value the
+/// root signature is given, not the console's raw one.
 fn words(s: &StaticSampler, aniso_point_mip_supported: bool) -> Words {
     let [u, v, w] = s.address;
-    [
+    host_words([
         s.filter_for_host(aniso_point_mip_supported),
         u,
         v,
@@ -206,7 +218,56 @@ fn words(s: &StaticSampler, aniso_point_mip_supported: bool) -> Words {
         s.border,
         s.min_lod.to_bits(),
         s.max_lod.to_bits(),
-    ]
+    ])
+}
+
+/// The words as the host is given them: the LOD bias clamped to D3D12's
+/// static-sampler range by the same rule the pipeline's own root signature
+/// uses (`StaticSampler::mip_lod_bias_for_host`, `pipeline/host.rs:709`).
+/// The console's signed 14-bit 6.8 field spans `[-32.0, +31.996]`, and
+/// `D3D12SerializeVersionedRootSignature` refuses a static sampler outside
+/// `[-16.0, 15.99]`; keyed raw, such a sampler was written to the list but
+/// never made, warned about on every start, and kept its pipelines out of the
+/// library. Reading a line through this also heals a list an older build
+/// poisoned with the raw value.
+fn host_words(w: Words) -> Words {
+    let mut host = w;
+    let bias = StaticSampler {
+        filter: 0,
+        address: [0; 3],
+        mip_lod_bias: f32::from_bits(w[4]),
+        max_anisotropy: 0,
+        comparison: 0,
+        border: 0,
+        min_lod: 0.0,
+        max_lod: 0.0,
+    };
+    host[4] = bias.mip_lod_bias_for_host().to_bits();
+    host
+}
+
+/// What the list's file holds after [`sync`]: the words the driver has taken
+/// (`taken`, in this process) that `listed` holds, in the list's order and
+/// with their raw forms healed to the clamped ones, then the words taken for
+/// the first time this call (`fresh`). A word the driver refused is dropped,
+/// so its warning is not repeated on every start; a word taken before stays,
+/// whatever call took it.
+fn kept_lines(listed: &str, taken: &HashSet<Words>, fresh: &[Words]) -> String {
+    let mut wanted = String::new();
+    let mut written = HashSet::new();
+    for w in listed.lines().filter_map(parse).map(host_words) {
+        if taken.contains(&w) && written.insert(w) {
+            wanted.push_str(&line(&w));
+            wanted.push('\n');
+        }
+    }
+    for w in fresh {
+        if written.insert(*w) {
+            wanted.push_str(&line(w));
+            wanted.push('\n');
+        }
+    }
+    wanted
 }
 
 fn line(w: &Words) -> String {
@@ -222,15 +283,15 @@ fn parse(line: &str) -> Option<Words> {
     given.next().is_none().then_some(words)
 }
 
-/// The list's file, open for this process alone (others wait in their own
-/// call of this), or `None` without a folder or after ten seconds.
-fn open_alone() -> Option<std::fs::File> {
+/// The list's lock, open for this process alone (others wait in their own
+/// call of this), or `None` after ten seconds. The list itself is never held
+/// open for writing: a reader must see the last complete list.
+fn open_alone(dir: &Path) -> Option<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
-    let dir = DIR.get()?;
     let _ = std::fs::create_dir_all(dir);
     let began = Instant::now();
     loop {
-        match std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).share_mode(0).open(dir.join(FILE)) {
+        match std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).share_mode(0).open(dir.join(LOCK)) {
             Ok(file) => return Some(file),
             Err(e) if began.elapsed() < Duration::from_secs(10) => {
                 // (32: another process has it open.)
@@ -238,11 +299,34 @@ fn open_alone() -> Option<std::fs::File> {
                 std::thread::sleep(Duration::from_millis(5));
             }
             Err(e) => {
-                tracing::warn!(error = %e, "the list of static samplers could not be opened; their order is this process's own");
+                tracing::warn!(error = %e, "the list of static samplers could not be locked; their order is this process's own");
                 return None;
             }
         }
     }
+}
+
+/// The list's file as it is: the last complete one (a writer publishes it by
+/// rename), empty when there is none yet, and `None` when it cannot be read.
+fn read_list(dir: &Path) -> Option<String> {
+    match std::fs::read_to_string(dir.join(FILE)) {
+        Ok(listed) => Some(listed),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(String::new()),
+        Err(_) => None,
+    }
+}
+
+/// Publishes `wanted` as the list: written whole to a file of its own, then
+/// renamed over the list. A reader sees the last complete list, never one
+/// half written, and a crash between the write and the rename leaves the old
+/// list whole. The caller holds [`open_alone`]'s lock, so one process at a
+/// time publishes.
+fn write_list(dir: &Path, wanted: &str) -> std::io::Result<()> {
+    let temp = dir.join(TEMP);
+    std::fs::write(&temp, wanted.as_bytes())?;
+    std::fs::rename(&temp, dir.join(FILE)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&temp);
+    })
 }
 
 /// Makes what the list holds and this process has not made yet, in the
@@ -250,50 +334,63 @@ fn open_alone() -> Option<std::fs::File> {
 /// process has made in all, and those of this call the driver took, in order.
 fn sync(device: &ID3D12Device, mine: &[Words]) -> (usize, Vec<Words>) {
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
-    let made = made.get_or_insert_with(|| Made { known: HashSet::new(), kept: Vec::new() });
-    let mut file = open_alone();
+    let made = made.get_or_insert_with(|| Made { known: HashSet::new(), taken: HashSet::new(), kept: Vec::new() });
+    // The lock is held from before the list is read to after it is published:
+    // one process at a time adds to it, and its order is every process's.
+    let dir = DIR.get();
+    let mut lock = None;
     let mut listed = String::new();
-    if let Some(file) = &mut file {
-        let _ = file.read_to_string(&mut listed);
+    let mut read = false;
+    if let Some(dir) = dir
+        && let Some(file) = open_alone(dir)
+    {
+        lock = Some(file);
+        if let Some(text) = read_list(dir) {
+            listed = text;
+            read = true;
+        }
     }
     let mut new = Vec::new();
-    for w in listed.lines().filter_map(parse) {
+    for w in listed.lines().filter_map(parse).map(host_words) {
         if made.known.insert(w) {
             new.push(w);
         }
     }
-    let mut added = String::new();
-    for w in mine {
-        if made.known.insert(*w) {
-            new.push(*w);
-            added.push_str(&line(w));
-            added.push('\n');
+    for w in mine.iter().map(|w| host_words(*w)) {
+        if made.known.insert(w) {
+            new.push(w);
         }
     }
-    let mut taken = Vec::with_capacity(new.len());
+    let mut fresh = Vec::with_capacity(new.len());
     for w in &new {
         match root_with(device, w) {
             Ok(root) => {
                 made.kept.push(root);
-                taken.push(*w);
+                made.taken.insert(*w);
+                fresh.push(*w);
             }
             Err(e) => tracing::warn!(error = %e, sampler = line(w), "a static sampler of the list was refused"),
         }
     }
-    if let Some(file) = &mut file
-        && !added.is_empty()
+    // The file keeps every word the driver has taken, in the list's order: a
+    // refused word is dropped rather than warned about on every start, and a
+    // raw LOD bias an older build wrote is healed to the clamped word read
+    // above. (A word taken by an earlier call is not in `fresh` and stays
+    // through `made.taken`.)
+    if read
+        && let Some(dir) = dir
     {
-        if !listed.is_empty() && !listed.ends_with('\n') {
-            added.insert(0, '\n');
-        }
-        if let Err(e) = file.seek(SeekFrom::End(0)).and_then(|_| file.write_all(added.as_bytes())) {
+        let wanted = kept_lines(&listed, &made.taken, &fresh);
+        if wanted != listed
+            && let Err(e) = write_list(dir, &wanted)
+        {
             tracing::warn!(error = %e, "the list of static samplers was not written");
         }
     }
-    drop(file);
+    drop(lock);
     let mut seen = SEEN.write().unwrap_or_else(|e| e.into_inner());
     seen.get_or_insert_default().extend(new);
-    (made.known.len(), taken)
+    (made.known.len(), fresh)
 }
 
 /// A root signature with the one static sampler `w`.
@@ -345,5 +442,106 @@ mod tests {
         assert_eq!(parse("15 3 3"), None);
         assert_eq!(parse("15 3 3 3 0 1 1 0 0 41400000 7"), None);
         assert_eq!(parse(""), None);
+    }
+
+    /// The list's line and the priming key hold the LOD bias the pipeline's
+    /// own root signature is given (`mip_lod_bias_for_host`), never the
+    /// console's raw 6.8 value: `0x1800` (+24.0) and `0x1FFF` (+31.996) are
+    /// outside D3D12's `[-16.0, 15.99]` and are refused when serialized raw.
+    #[test]
+    fn the_list_keeps_the_lod_bias_the_root_signature_uses() {
+        for raw in [0x2000u32, 0x2800, 0x3000, 0x0080, 0x0FFD, 0x0FFE, 0x1800, 0x1FFF] {
+            // Word 2 of the console's sampler holds the signed 6.8 bias.
+            let s = StaticSampler::from_words([0, 0, raw, 0]);
+            let w = words(&s, false);
+            assert_eq!(w[4], s.mip_lod_bias_for_host().to_bits(), "raw bias {raw:#x}");
+            assert_eq!(
+                host_words(parse(&line(&w)).unwrap()),
+                w,
+                "the line reads back as the word the driver is given"
+            );
+        }
+        let nan = StaticSampler {
+            mip_lod_bias: f32::NAN,
+            ..StaticSampler::from_words([0; 4])
+        };
+        assert_eq!(words(&nan, false)[4], 0, "a NaN bias is the host's zero");
+    }
+
+    /// A line an older build wrote with the raw bias is read as the clamped
+    /// word, so it is made instead of being refused on every start; the file
+    /// then keeps the healed line, and drops a word the driver refused.
+    #[test]
+    fn a_poisoned_line_is_healed_on_read() {
+        use std::collections::HashSet;
+        let raw: Words = [0x15, 3, 3, 3, 24.0f32.to_bits(), 1, 1, 0, 0, 0x4140_0000];
+        assert_ne!(raw[4], 15.99f32.to_bits(), "the raw word the old build wrote");
+        let healed = host_words(raw);
+        assert_eq!(healed[4], 15.99f32.to_bits());
+        assert_eq!(host_words(parse(&line(&raw)).unwrap()), healed);
+        let taken: HashSet<Words> = [healed].into_iter().collect();
+        let listed = format!("{}\n", line(&raw));
+        assert_eq!(kept_lines(&listed, &taken, &[]), format!("{}\n", line(&healed)));
+        assert_ne!(kept_lines(&listed, &taken, &[]), listed, "the raw line is not kept");
+        assert_eq!(kept_lines(&listed, &HashSet::new(), &[]), "", "a refused word is dropped");
+        // A word an earlier sync took stays when a later one rewrites the
+        // file, in its order; the words taken now are appended after it.
+        let earlier: Words = [0x15, 3, 3, 3, 0.5f32.to_bits(), 1, 1, 0, 0, 0x4140_0000];
+        let listed = format!("{}\n{}\n", line(&healed), line(&earlier));
+        let taken: HashSet<Words> = [healed, earlier].into_iter().collect();
+        let latest: Words = [0x15, 3, 3, 3, (-1.0f32).to_bits(), 2, 1, 0, 0, 0x4140_0000];
+        assert_eq!(
+            kept_lines(&listed, &taken, &[latest]),
+            format!("{}\n{}\n{}\n", line(&healed), line(&earlier), line(&latest)),
+            "earlier words stay in their order"
+        );
+    }
+
+    fn scratch() -> std::path::PathBuf {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir().join(format!("lvinux-samplers-{}-{n}", std::process::id()))
+    }
+
+    /// A reader of the list (another process's `order`, `lvinux warm` while a
+    /// run makes pipelines) is never blocked by a writer and never sees a
+    /// half-written list: with the lock held, it reads the last complete one.
+    /// While the lock was the list itself, opening it for writing made this
+    /// read fail (a sharing violation) and the fingerprint lost the order.
+    #[test]
+    fn a_reader_sees_the_last_complete_list_while_the_writer_holds_the_lock() {
+        let dir = scratch();
+        std::fs::create_dir_all(&dir).unwrap();
+        let w: Words = [0x15, 3, 3, 3, 0, 1, 1, 0, 0, 0x4140_0000];
+        let listed = format!("{}\n", line(&w));
+        write_list(&dir, &listed).unwrap();
+        // A writer inside `sync`: the lock is held, the list being made again.
+        let lock = open_alone(&dir).expect("the lock");
+        assert_eq!(read_list(&dir).as_deref(), Some(listed.as_str()), "the reader sees the last complete list");
+        assert_eq!(
+            read_list(&dir).and_then(|l| l.lines().filter_map(parse).next()),
+            Some(w),
+            "and reads it as its sampler"
+        );
+        drop(lock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A write that cannot be published leaves the last complete list as it
+    /// was: the new list is made in a file of its own and only a successful
+    /// one is renamed over the list. The in-place rewrite truncated the list
+    /// before writing it, so a crash or a full disk there lost every line.
+    #[test]
+    fn a_failed_publish_leaves_the_last_complete_list() {
+        let dir = scratch();
+        std::fs::create_dir_all(&dir).unwrap();
+        let w: Words = [0x15, 3, 3, 3, 0, 1, 1, 0, 0, 0x4140_0000];
+        let listed = format!("{}\n", line(&w));
+        write_list(&dir, &listed).unwrap();
+        // The temporary name is taken by a directory: making the new list fails.
+        std::fs::create_dir(dir.join(TEMP)).unwrap();
+        assert!(write_list(&dir, "").is_err(), "the publish fails");
+        assert_eq!(read_list(&dir).as_deref(), Some(listed.as_str()), "the old list is whole");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

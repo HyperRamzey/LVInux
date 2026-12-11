@@ -101,14 +101,6 @@ pub struct HeapEvents {
     /// handle with the frame counter, bound or not; a handle not stamped
     /// since it was written is bound for the first time. Once per draw.
     pub material_bind: Function,
-    /// `sub_144EE0570(geometry, record, ..)` (six arguments): writes one
-    /// 116-byte ray-tracing hit record at `record`; `*geometry` is the
-    /// material, and the record's dword at `hit_table_at` is not 0 when it
-    /// names the material's texture-index table. Not installed by the heap
-    /// verifier: it is the diagnostics-only eighteenth hook in larp, and
-    /// this tree has no table-slot tracker to feed.
-    pub hit_record: Function,
-    pub hit_table_at: usize,
     /// `gpupool_record48_rebuild_q(set) -> u64`: writes one 48-byte record
     /// of the record pool (R3) when the set's word at `rebuild_at` is
     /// negative at entry; returns the record's index in its low bits.
@@ -361,8 +353,6 @@ pub const EVENTS: HeapEvents = HeapEvents {
     material_rebuild_textures: Function { rva: 0x249_A790, entry: &[0x55, 0x41, 0x57, 0x41, 0x56], rip_relative: &[] },
     // push r15, r14, r13.
     material_bind: Function { rva: 0x4DA_8BD0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
-    hit_record: Function { rva: 0x4EE_0570, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
-    hit_table_at: 64,
     // push r14, rsi, rdi, rbx.
     record_rebuild: Function { rva: 0x4F3_F640, entry: &[0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
     // push r15, r14, r13.

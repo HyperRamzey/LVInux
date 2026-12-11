@@ -9,7 +9,7 @@
 //!
 //! The frame decoder follows FFmpeg's `wmaprodec.c` (LGPL-2.1-or-later, used
 //! under GPL-3.0-or-later) restricted to what XMA needs: at most two
-//! channels, four subframe sizes (512 down to 128), no LFE channel.
+//! channels, three subframe sizes (512, 256 and 128), no LFE channel.
 
 mod tables;
 
@@ -844,13 +844,17 @@ impl Decoder {
         if carry.samples.len() != FRAME_SAMPLES / 2 * self.channels {
             return false;
         }
-        self.reset();
+        // Validate before touching the decoder: a refused carry leaves it as
+        // it was.
         for c in 0..self.channels {
             let len = usize::from(carry.block_len[c]);
             if !(MIN_SUBFRAME..=FRAME_SAMPLES).contains(&len) || !len.is_power_of_two() {
                 return false;
             }
-            self.ch[c].prev_block_len = len;
+        }
+        self.reset();
+        for c in 0..self.channels {
+            self.ch[c].prev_block_len = usize::from(carry.block_len[c]);
             for i in 0..FRAME_SAMPLES / 2 {
                 self.ch[c].out[i] = f32::from(carry.samples[i * self.channels + c]) / 32768.0;
             }
@@ -896,7 +900,13 @@ impl Decoder {
         while !self.parsed_all_subframes {
             self.subframe(b)?;
         }
-        // FFmpeg flags `len != consumed + 2` but keeps the samples; so do we.
+        // FFmpeg requires exactly `consumed + 2` bits left (a skip bit and
+        // the trailer bit), keeps the samples it has already copied when
+        // that fails, and has a FIXME over whether the mismatch is always an
+        // error. We only refuse a read past the declared length, and
+        // `decode` zeroes the samples of a frame that fails: a frame with
+        // slack decodes here where FFmpeg reports packet loss.
+        // shortcut: the length check is one-sided.
         if b.overread() || b.consumed() > len {
             return Err(Error("frame overread"));
         }
@@ -907,7 +917,8 @@ impl Decoder {
         if offset == FRAME_SAMPLES - MIN_SUBFRAME {
             return Ok(MIN_SUBFRAME);
         }
-        // Four subframe sizes: a 1-bit "not maximal", then 1 bit of shift.
+        // Three subframe sizes: a 1-bit "not maximal", then 1 bit of shift
+        // (512, 256 or 128).
         let shift = if b.bit() { 1 + b.read(1) } else { 0 };
         let len = FRAME_SAMPLES >> shift;
         if len < MIN_SUBFRAME {
@@ -1397,6 +1408,30 @@ mod tests {
         assert!(!Decoder::new(1, 48_000).resume(&carry), "another channel count");
         let bad = Carry { block_len: [100, 256], ..carry };
         assert!(!Decoder::new(2, 48_000).resume(&bad), "not a block length");
+    }
+
+    /// A carry refused for one channel's block length leaves the decoder as
+    /// it was: the other channel's samples are not half-applied and its
+    /// state is not reset.
+    #[test]
+    fn a_refused_carry_does_not_touch_the_decoder() {
+        let mut decoder = Decoder::new(2, 48_000);
+        decoder.ch[0].prev_block_len = 128;
+        decoder.ch[0].out[0] = 0.25;
+        // Channel 0 is valid, channel 1 is not.
+        let mut samples = vec![0i16; FRAME_SAMPLES];
+        for i in 0..FRAME_SAMPLES / 2 {
+            samples[2 * i] = 16_384;
+        }
+        let bad = Carry {
+            block_len: [256, 100],
+            samples,
+        };
+
+        assert!(!decoder.resume(&bad));
+
+        assert_eq!(decoder.ch[0].prev_block_len, 128, "not reset, not replaced");
+        assert_eq!(decoder.ch[0].out[0], 0.25, "channel 0 not half-applied");
     }
 
     /// Writes `value` as `n` bits, MSB first, at bit `pos`.

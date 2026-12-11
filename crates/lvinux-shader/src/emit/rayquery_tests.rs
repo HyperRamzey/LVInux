@@ -240,6 +240,102 @@ fn a_ray_query_program_declares_inline_ray_tracing() {
     assert_ne!(features & 0x10_0000, 0, "SFI0 declares Raytracing_Tier_1_1");
 }
 
+/// The DXR 1.1 `Proceed` iteration cap: a lifted query counts its `Proceed`
+/// iterations at the loop latch and, on the iteration that would reach
+/// `RAY_QUERY_PROCEED_CAP` (512, the fork's value), calls `rayQuery_Abort` on
+/// the way back to the header. `Abort` finalizes the query, so the next
+/// `Proceed()` returns `false` and `Committed*()` reads the closest hit
+/// committed so far, keeping a wave-divergent `FORCE_NON_OPAQUE` query out of
+/// the ~2 s Windows GPU TDR. The loop is the shape `emit_ray_query` emits,
+/// wired through the emitter's own `wire_proceed_cap`: removing the cap (the
+/// constant, the at-cap branch or the abort call) fails this test.
+#[test]
+fn a_lifted_proceed_loop_aborts_at_its_512th_iteration() {
+    let mut s = Shader::new(false);
+    s.threads = Some([32, 1, 1]);
+    let entry = s.entry;
+    let rq = s.allocate_ray_query(entry, 0);
+    let (head, latch, done) = (s.m.new_block(), s.m.new_block(), s.m.new_block());
+    let i32t = s.t.i32;
+    s.m.terminate(entry, Term::Br(head));
+    let iter_phi = s.m.phi(head, i32t);
+    let more = s.ray_query_proceed(head, rq);
+    s.m.terminate(head, Term::CondBr(more, latch, done));
+    let cap = super::lower::rayquery::wire_proceed_cap(&mut s, entry, head, latch, rq, iter_phi);
+
+    // The header's counter PHI is seeded 0 from the entry and comes back from
+    // `back`, the only block that returns to the header.
+    let zero = s.m.i32(0);
+    let incoming = s.m.phi_incoming(iter_phi).expect("the header's counter PHI");
+    assert_eq!(incoming, &[(zero, entry), (cap.iter_next, cap.back)][..]);
+
+    // The latch increments the header's counter PHI and compares it `>= 512`,
+    // both in the latch so they dominate its branch.
+    let (op, a, b) = s
+        .m
+        .bin_operands(cap.iter_next)
+        .expect("the counter's next value is an add");
+    assert_eq!(op, super::bitcode::Bin::Add);
+    assert_eq!(a, iter_phi, "the counter PHI of the header is what is incremented");
+    assert_eq!(s.m.int_value(b), Some(1), "one iteration at a time");
+    assert_eq!(s.m.int_value(cap.k_cap), Some(512), "the fork's cap, not a wider one");
+    assert!(s.m.cmp_preds().contains(&pred::IUGE), "an unsigned `>=` against the cap");
+    let (which, lhs, rhs) = s.m.cmp_operands(cap.at_cap).expect("the cap compare");
+    assert_eq!(which, pred::IUGE);
+    assert_eq!(lhs, cap.iter_next, "the counter's next value, not the header PHI");
+    assert_eq!(rhs, cap.k_cap, "compared against the 512 constant");
+    assert_eq!(s.m.defining_block(cap.iter_next), Some(latch), "the add is in the latch");
+    assert_eq!(s.m.defining_block(cap.at_cap), Some(latch), "the compare is in the latch");
+
+    // The latch's own terminator branches on the cap, so it dominates both
+    // edges; the abort block aborts and falls into `back`; `back` is the
+    // loop's only edge into the header.
+    let terms = s.m.block_terms();
+    let Some(Term::CondBr(cond, abort, back)) = terms[latch] else {
+        panic!("the latch must branch on the cap: {:?}", terms[latch]);
+    };
+    assert_eq!(cond, cap.at_cap, "the latch branches on the cap compare");
+    assert_eq!(back, cap.back, "and falls through to the block the caller names");
+    assert!(matches!(terms[abort], Some(Term::Br(b)) if b == back), "the abort continues to `back`");
+    assert!(matches!(terms[back], Some(Term::Br(h)) if h == head), "`back` is the loop's back edge");
+
+    // The abort is `dx.op.rayQuery_Abort` on this query, with its DXIL opcode,
+    // and it is defined in `abort`, the at-cap target of the latch's branch --
+    // not on the unconditional way back (`back`), where it would abort on
+    // every iteration and defeat the cap.
+    let aborts: Vec<_> = s.m.call_args("dx.op.rayQuery_Abort").collect();
+    assert_eq!(aborts.len(), 1, "one abort, at the cap");
+    assert_eq!(s.m.int_value(aborts[0][0]), Some(i64::from(rq_op::ABORT)));
+    assert_eq!(aborts[0][1], rq, "the abort names the query");
+    let calls = s.m.block_calls(abort);
+    assert_eq!(calls.len(), 1, "the abort block holds exactly one call");
+    assert_eq!(calls[0].0, "dx.op.rayQuery_Abort");
+    assert_eq!(s.m.int_value(calls[0].1[0]), Some(i64::from(rq_op::ABORT)));
+    assert_eq!(calls[0].1[1], rq, "the abort block's call names the query");
+
+    // `Shader::finish` runs the clean-up passes over this module before it
+    // writes it, and DEAD drops a call that reads and writes nothing (a void
+    // result is never read). Run the module passes here -- `MODULE` by name,
+    // not through `shader_opt`, so the check is the same whatever
+    // `LVINUX_SHADER_OPT` says -- and assert again, on the optimised IR the
+    // container is written from: declaring `rayQuery_Abort` `ReadNone` instead
+    // of `NoUnwind` empties `abort` here, and only this assertion sees it.
+    s.m.optimise(super::bitcode::opt::MODULE);
+    let calls = s.m.block_calls(abort);
+    assert_eq!(calls.len(), 1, "the abort call survives the clean-up passes");
+    assert_eq!(calls[0].0, "dx.op.rayQuery_Abort");
+    assert_eq!(s.m.int_value(calls[0].1[0]), Some(i64::from(rq_op::ABORT)));
+    assert_eq!(calls[0].1[1], rq, "the surviving call still names the query");
+
+    // The program still writes as the emitter's DXIL does, declaring DXR 1.1.
+    s.m.terminate(done, Term::Ret);
+    let dxil = s.finish();
+    let c = crate::dxbc::Container::parse(&dxil).expect("a container");
+    let sfi0 = c.part(crate::dxbc::FourCC(*b"SFI0")).expect("SFI0");
+    let features = u64::from_le_bytes(sfi0.data[..8].try_into().expect("8 bytes"));
+    assert_ne!(features & 0x10_0000, 0, "SFI0 declares Raytracing_Tier_1_1");
+}
+
 #[test]
 #[ignore = "needs dxil.dll and a WARP device with DXR 1.1"]
 fn a_ray_query_program_validates_and_makes_a_pipeline_on_warp() {

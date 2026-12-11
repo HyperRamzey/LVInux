@@ -51,8 +51,8 @@ use super::{
 };
 
 /// Google's vendor id and the Stadia controller's product id.
-const GOOGLE: u16 = 0x18d1;
-const STADIA: u16 = 0x9400;
+pub(super) const GOOGLE: u16 = 0x18d1;
+pub(super) const STADIA: u16 = 0x9400;
 
 /// The simulation controls page and its accelerator and brake usages (the
 /// right and left triggers of a standard Bluetooth gamepad).
@@ -192,7 +192,7 @@ fn read_reports(pad: &Pad, until: Option<std::time::Instant>) {
 
 /// Whether a HID device is a Stadia controller: by its ids, or by its name
 /// (a Bluetooth pairing may report other ids).
-fn is_stadia(handle: HANDLE, attributes: &HIDD_ATTRIBUTES) -> bool {
+pub(super) fn is_stadia(handle: HANDLE, attributes: &HIDD_ATTRIBUTES) -> bool {
     if attributes.VendorID == GOOGLE && attributes.ProductID == STADIA {
         return true;
     }

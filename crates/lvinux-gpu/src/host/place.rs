@@ -530,6 +530,20 @@ impl HostList {
             None => return false,
         };
         let at = to.offset(dst as u64);
+        // A copy within one buffer goes through a buffer between
+        // ([`between`]): take it before anything is recorded. The narrow
+        // pre-barriers below take `to.buffer` to a copy access state that
+        // every success path closes, so a pool that cannot supply the buffer
+        // (memory pressure) must leave the tracked access states untouched
+        // for the caller's CPU copy (`crate::list`).
+        let between = if own.as_ref().is_some_and(|from| from.buffer.as_raw() == to.buffer.as_raw()) {
+            match self.between(host, len as u64) {
+                Some(between) => Some(between),
+                None => return false,
+            }
+        } else {
+            None
+        };
         // What the title's CPU wrote around and under it so far goes first.
         to.refresh(self, dst as u64, len as u64);
         let narrow = narrow_place() && enhanced_barriers(host);
@@ -584,15 +598,16 @@ impl HostList {
                 from.refresh(self, src as u64, len as u64);
                 let offset = from.offset(src as u64);
                 if from.buffer.as_raw() == to.buffer.as_raw() {
-                    let Some(between) = self.between(host, len as u64) else {
+                    // Taken above, before any barrier was recorded.
+                    let Some(between) = &between else {
                         return false;
                     };
                     unsafe {
-                        self.list.CopyBufferRegion(&between, 0, &from.buffer, offset, len as u64);
+                        self.list.CopyBufferRegion(between, 0, &from.buffer, offset, len as u64);
                         if narrow {
                             let mut mid = [
                                 buf_barrier(
-                                    &between,
+                                    between,
                                     D3D12_BARRIER_SYNC_COPY,
                                     D3D12_BARRIER_SYNC_COPY,
                                     D3D12_BARRIER_ACCESS_COPY_DEST,
@@ -610,17 +625,17 @@ impl HostList {
                             drop_buf_barriers(&mut mid);
                             if !ok {
                                 crate::barstat::rb(&self.list, &[transition(
-                                    &between,
+                                    between,
                                     D3D12_RESOURCE_STATE_COPY_DEST,
                                     D3D12_RESOURCE_STATE_COPY_SOURCE,
                                 )]);
                                 wait_for_all(host, self);
                             }
                         } else {
-                            crate::barstat::rb(&self.list, &[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                            crate::barstat::rb(&self.list, &[transition(between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                             wait_for_all(host, self);
                         }
-                        self.list.CopyBufferRegion(&to.buffer, at, &between, 0, len as u64);
+                        self.list.CopyBufferRegion(&to.buffer, at, between, 0, len as u64);
                     }
                 } else {
                     unsafe { self.list.CopyBufferRegion(&to.buffer, at, &from.buffer, offset, len as u64) };

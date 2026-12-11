@@ -1010,13 +1010,27 @@ const OP_GET_RESULT: u32 = 2;
 const OP_CANCEL: u32 = 3;
 const OP_CLEANUP: u32 = 4;
 
+/// A call's outcome and how far it has been released, under one lock.
+#[derive(Default)]
+struct Done {
+    /// The outcome: recorded before its cleanup for a failed call, and
+    /// after the status and size words are published for a successful one.
+    result: Option<HRESULT>,
+    /// Whether this call's size and status words carry `result`.
+    published: bool,
+    /// The thread completing a failed call, while its cleanup runs: the
+    /// publish follows the cleanup, so a status wait from the cleanup
+    /// itself must not wait for what only it can publish.
+    publishing: Option<std::thread::ThreadId>,
+}
+
 /// One call in flight, until its result is taken or it fails.
 struct Call {
     provider: Provider,
     context: usize,
     identity: usize,
-    /// The published status of this call, even if the block is later reused.
-    done: Mutex<Option<HRESULT>>,
+    /// This call's result and release, even if the block is later reused.
+    done: Mutex<Done>,
     finished: Condvar,
     /// Provider operations under way, and whether the call was released:
     /// its cleanup then waits for the last of them to return.
@@ -1096,7 +1110,7 @@ fn call(block: *mut AsyncBlock) -> Option<Arc<Call>> {
 
 /// Cleanup keeps the call visible to waiters, but its provider can no longer do work.
 fn pending_call(block: *mut AsyncBlock) -> Option<Arc<Call>> {
-    call(block).filter(|call| lock(&call.done).is_none())
+    call(block).filter(|call| lock(&call.done).result.is_none())
 }
 
 /// The block's status and result-size words.
@@ -1147,7 +1161,7 @@ pub fn XAsyncBegin(
         // behind never reads zero (it holds the result's size). So this is
         // a new block, and the call left behind ends here. A call in flight
         // keeps its address, and a block still holding a result is in use.
-        let over = lock(&left.done).is_some();
+        let over = lock(&left.done).result.is_some();
         if !(over && zeroed(block)) {
             return E_INVALIDARG;
         }
@@ -1160,7 +1174,7 @@ pub fn XAsyncBegin(
         provider,
         context: context as usize,
         identity: identity as usize,
-        done: Mutex::new(None),
+        done: Mutex::new(Done::default()),
         finished: Condvar::new(),
         busy: Mutex::default(),
         logged: log::begun(block, identity, identity_name, provider),
@@ -1248,36 +1262,53 @@ fn complete_call(call: &Call, block: *mut AsyncBlock, result: HRESULT, required_
     // the block.
     // SAFETY: a block in flight is valid.
     let (handle, routine) = unsafe { ((*block).queue, (*block).callback) };
-    let publish = || {
+    let publish = |done: &mut Done| {
         let (status, size) = words(block);
         size.store(required_size, Ordering::Release);
         status.store(result as u32 as usize, Ordering::Release);
+        done.published = true;
+        done.publishing = None;
     };
     // The first completion wins. Upstream guards this with the `done` lock
     // rather than a claimed flag, so the guard below reads `is_some()`.
     let mut done = lock(&call.done);
-    if done.is_some() {
+    if done.result.is_some() {
         return;
     }
     if result < 0 || required_size == 0 {
         // Record the result before cleanup, so a second completion is
-        // refused and waiters get the result while cleanup still runs.
-        // Cleanup may reenter or join another completing thread: keep the
-        // call registered throughout cleanup and hold no lock while the
-        // provider runs, then publish and remove it under the registry lock.
-        *done = Some(result);
+        // refused and a waiter can tell what happened; its release waits
+        // for the status and size words, which are published after cleanup
+        // (see `XAsyncGetStatus`). Cleanup may reenter or join another
+        // completing thread: keep the call registered throughout cleanup
+        // and hold no lock while the provider runs, then publish and remove
+        // it under the registry lock.
+        done.result = Some(result);
+        // The publish comes after the cleanup, which may ask for this
+        // call's status: that wait would be for this thread's own publish.
+        // Record the publisher so `XAsyncGetStatus` releases it.
+        done.publishing = Some(std::thread::current().id());
         drop(done);
         // Now, or when a `DoWork` or `Cancel` under way returns (44dfab53).
         call.cleanup(block);
         let mut calls = lock(&CALLS);
-        publish();
+        // Re-acquired here: a waiter that saw the result above while the
+        // status still read `E_PENDING` is about to wait, and a wake-up sent
+        // with the lock free could slip between that check and the wait and
+        // be lost, leaving `XAsyncGetStatus(wait)` blocked forever. Sent
+        // under this lock, as the success branch's result and words are, it
+        // cannot. The registry lock is still held so a new call at this
+        // block's address cannot begin between the publish and the removal.
+        let mut done = lock(&call.done);
+        publish(&mut done);
         calls.remove(&(block as usize));
+        call.finished.notify_all();
     } else {
-        publish();
-        *done = Some(result);
+        publish(&mut done);
+        done.result = Some(result);
         drop(done);
+        call.finished.notify_all();
     }
-    call.finished.notify_all();
     log::completed(call.logged, block, handle, result, routine.is_some());
     if routine.is_some() {
         let task = Task::new(block.cast(), complete);
@@ -1294,12 +1325,24 @@ pub fn XAsyncGetStatus(block: *mut AsyncBlock, wait: bool) -> HRESULT {
         return E_INVALIDARG;
     }
     if wait && let Some(call) = call(block) {
+        let me = std::thread::current().id();
         let mut done = lock(&call.done);
-        #[cfg(test)]
-        tests::resume_cleanup_if_waiting();
         loop {
-            if let Some(result) = *done {
-                return result;
+            if let Some(result) = done.result {
+                // Released by this call's own record, never by the block's
+                // status word: a completion routine may have begun the next
+                // call on the block between the publish and this wake-up,
+                // leaving `E_PENDING` in the word. The words themselves are
+                // what a failed call publishes after its cleanup runs (so a
+                // second completion is refused and a waiter can tell what
+                // happened); `published` says they carry this result, and
+                // returning on the record alone would let the title's
+                // `GetResult` read `E_PENDING`. The exception is the thread
+                // that does the publishing: a cleanup asking for its own
+                // call's status cannot wait for the publish it precedes.
+                if done.published || done.publishing == Some(me) {
+                    return result;
+                }
             }
             done = call.finished.wait(done).unwrap_or_else(|e| e.into_inner());
         }
@@ -1325,7 +1368,7 @@ pub fn XAsyncGetResultSize(block: *mut AsyncBlock, out: *mut usize) -> HRESULT {
 /// provider completed it first. A completed call is left alone.
 pub fn XAsyncCancel(block: *mut AsyncBlock) {
     if let Some(call) = call(block) {
-        if lock(&call.done).is_some() {
+        if lock(&call.done).result.is_some() {
             return;
         }
         call.run(OP_CANCEL, block, 0, std::ptr::null_mut());
@@ -2212,6 +2255,143 @@ mod tests {
         XTaskQueueCloseHandle(q);
     }
 
+    /// A completion routine re-begins a block between a failed call's
+    /// publish and its waiter's wake, as `begin_next` does: the block's
+    /// status word says `E_PENDING` by the time the waiter looks, so only
+    /// the call's own recorded result can release it.
+    #[test]
+    fn a_waiter_returns_the_failed_calls_result_after_the_block_is_re_begun() {
+        #[derive(Default)]
+        struct Seen {
+            call: Mutex<Option<Arc<Call>>>,
+        }
+        extern "system" fn captures(op: u32, data: *const ProviderData) -> HRESULT {
+            // SAFETY: the runtime passes valid provider data; the context is
+            // the test's `Seen`, alive until the call is over.
+            let data = unsafe { &*data };
+            if op == OP_CLEANUP {
+                // SAFETY: as above; the call is still registered while its
+                // cleanup runs.
+                if let Some(call) = call(data.block) {
+                    // SAFETY: as above.
+                    let seen = unsafe { &*data.context.cast::<Seen>() };
+                    *lock(&seen.call) = Some(call);
+                }
+            }
+            S_OK
+        }
+        /// Never completes by itself.
+        extern "system" fn idle(_: u32, _: *const ProviderData) -> HRESULT {
+            S_OK
+        }
+
+        let seen = Seen::default();
+        // SAFETY: leaked so the waiter's pointer stays valid even if the
+        // sabotaged release condition leaves it waiting.
+        let block: &'static mut AsyncBlock = Box::leak(Box::new(AsyncBlock {
+            queue: std::ptr::null(),
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        }));
+        let block = block as *mut AsyncBlock;
+        let none = std::ptr::null();
+        let context = std::ptr::from_ref(&seen).cast_mut().cast();
+        assert_eq!(
+            XAsyncBegin(block, context, none, none.cast(), Some(captures)),
+            S_OK
+        );
+        // Fail it from outside the call: its cleanup runs before the
+        // publish, and the wait below finds the call's own record.
+        XAsyncComplete(block, E_ABORT, 0);
+        assert_eq!(XAsyncGetStatus(block, false), E_ABORT, "the failed call's words");
+        let first = lock(&seen.call).take().expect("the cleanup saw the call");
+
+        // The completion routine's `XAsyncBegin`: the block now holds
+        // another call, and its status word says `E_PENDING`.
+        assert_eq!(
+            XAsyncBegin(block, std::ptr::null_mut(), none, none.cast(), Some(idle)),
+            S_OK
+        );
+        assert_eq!(XAsyncGetStatus(block, false), E_PENDING, "the block re-begun");
+
+        // The waiter looked the call up before that: put it back where the
+        // lookup found it, with the block's word no longer carrying its
+        // result. (The second call's registry entry is dropped; the test
+        // ends with this block.)
+        lock(&CALLS).insert(block as usize, first.clone());
+        let addr = block as usize;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let block = addr as *mut AsyncBlock;
+            let _ = tx.send(XAsyncGetStatus(block, true));
+        });
+        assert_eq!(
+            rx.recv_timeout(LONG).expect(
+                "the waiter returned the call's own result, not the block's re-begun status word",
+            ),
+            E_ABORT
+        );
+        waiter.join().unwrap();
+        lock(&CALLS).remove(&addr);
+    }
+
+    /// A provider's cleanup asks for its own failed call's status: the
+    /// publish comes after the cleanup, so waiting for it would wait on the
+    /// thread that must make it. The call's recorded result releases it.
+    #[test]
+    fn a_status_wait_from_a_failed_calls_cleanup_returns_its_result() {
+        struct Seen(std::sync::mpsc::Sender<HRESULT>);
+        extern "system" fn waits_in_cleanup(op: u32, data: *const ProviderData) -> HRESULT {
+            // SAFETY: the runtime passes valid provider data; the context is
+            // the test's `Seen`, alive until the call is over.
+            let data = unsafe { &*data };
+            if op == OP_CLEANUP {
+                // SAFETY: as above.
+                let seen = unsafe { &*data.context.cast::<Seen>() };
+                let _ = seen.0.send(XAsyncGetStatus(data.block, true));
+            }
+            S_OK
+        }
+
+        // SAFETY: leaked so the spawned thread's pointer stays valid even
+        // if the sabotaged release condition leaves it waiting.
+        let block: &'static mut AsyncBlock = Box::leak(Box::new(AsyncBlock {
+            queue: std::ptr::null(),
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        }));
+        let block = block as *mut AsyncBlock as usize;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let seen = Seen(tx);
+        let thread = std::thread::spawn(move || {
+            let block = block as *mut AsyncBlock;
+            let context = std::ptr::from_ref(&seen).cast_mut().cast();
+            assert_eq!(
+                XAsyncBegin(
+                    block,
+                    context,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    Some(waits_in_cleanup)
+                ),
+                S_OK
+            );
+            // Completing from outside the call runs its cleanup here,
+            // before the publish.
+            XAsyncComplete(block, E_ABORT, 0);
+            assert_eq!(XAsyncGetStatus(block, false), E_ABORT);
+        });
+        assert_eq!(
+            rx.recv_timeout(LONG).expect(
+                "the cleanup was released by its own call's result, not left waiting for its publish",
+            ),
+            E_ABORT
+        );
+        thread.join().unwrap();
+    }
+
     /// A waiter's callback is submitted to its port when its handle is
     /// signaled, once; an unregistered waiter submits nothing.
     #[cfg(windows)]
@@ -2494,55 +2674,160 @@ mod tests {
         assert_eq!(out, [7, 8, 9]);
     }
 
-    // Only the regression test's waiter has a paused cleanup to release.
-    thread_local! {
-        static RESUME_CLEANUP: std::cell::Cell<Option<Arc<std::sync::Barrier>>> =
-            const { std::cell::Cell::new(None) };
-    }
-
-    pub(super) fn resume_cleanup_if_waiting() {
-        if let Some(resume) = RESUME_CLEANUP.take() {
-            resume.wait();
-        }
-    }
-
+    /// A failed completion records its result before cleanup runs and
+    /// publishes the block's words after it. A waiter must not be released
+    /// on the recorded result alone: the title's `GetResult` right after a
+    /// wait reads the block, which would still say `E_PENDING`.
     #[test]
-    fn status_waits_for_cleanup_to_publish_the_result() {
-        use std::sync::Barrier;
+    fn a_waiter_is_not_released_before_the_block_is_published() {
+        use std::sync::mpsc;
+
+        /// The provider's cleanup says it began, then waits for release.
+        struct Gate {
+            entered: mpsc::Sender<()>,
+            release: mpsc::Receiver<()>,
+        }
 
         extern "system" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
             if op == OP_CLEANUP {
-                // SAFETY: the test keeps the barrier alive until this thread joins.
-                let gate = unsafe { &*(*data).context.cast::<Barrier>() };
-                gate.wait(); // Tell the waiter cleanup has started.
-                gate.wait(); // Wait for permission to finish cleanup.
+                // SAFETY: the test keeps the gate alive until this thread joins.
+                let gate = unsafe { &*(*data).context.cast::<Gate>() };
+                let _ = gate.entered.send(());
+                let _ = gate.release.recv();
             }
             S_OK
         }
 
-        let gate = Arc::new(Barrier::new(2));
-        let context = Arc::as_ptr(&gate).cast_mut().cast();
+        let (entered_tx, entered) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel();
+        let gate = Gate {
+            entered: entered_tx,
+            release: release_rx,
+        };
         let mut block = AsyncBlock {
             queue: std::ptr::null(),
             context: std::ptr::null_mut(),
             callback: None,
             internal: [0; 4],
         };
-        assert_eq!(begin(&raw mut block, context, provider), S_OK);
+        assert_eq!(
+            begin(
+                &raw mut block,
+                (&raw const gate).cast_mut().cast(),
+                provider
+            ),
+            S_OK
+        );
         let address = (&raw mut block) as usize;
-        let (poll, waited) = std::thread::scope(|scope| {
-            scope.spawn(move || XAsyncComplete(address as *mut AsyncBlock, E_ABORT, 0));
-            gate.wait();
-            let poll = XAsyncGetStatus(address as *mut AsyncBlock, false);
-            // Release cleanup once this thread has found the call to wait on.
-            // If it misses, hold cleanup until after it reads the block's status.
-            RESUME_CLEANUP.set(Some(gate.clone()));
-            let result = XAsyncGetStatus(address as *mut AsyncBlock, true);
-            resume_cleanup_if_waiting();
-            (poll, result)
+        std::thread::scope(|scope| {
+            let completer = scope.spawn(move || {
+                XAsyncComplete(address as *mut AsyncBlock, E_ABORT, 0);
+            });
+            // Cleanup has started and is blocked; the block still says E_PENDING.
+            entered
+                .recv_timeout(Duration::from_secs(5))
+                .expect("cleanup began");
+            assert_eq!(XAsyncGetStatus(address as *mut AsyncBlock, false), E_PENDING);
+            let (result_tx, result) = mpsc::channel();
+            let waiter = scope.spawn(move || {
+                let _ = result_tx.send(XAsyncGetStatus(address as *mut AsyncBlock, true));
+            });
+            // The waiter must stay blocked while the result is unpublished.
+            let early = result.recv_timeout(Duration::from_millis(150));
+            release.send(()).expect("cleanup is listening");
+            assert!(
+                early.is_err(),
+                "the waiter was released before the block was published"
+            );
+            assert_eq!(
+                result
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("the waiter returned"),
+                E_ABORT
+            );
+            waiter.join().unwrap();
+            completer.join().unwrap();
+            assert_eq!(XAsyncGetStatus(address as *mut AsyncBlock, false), E_ABORT);
         });
-        assert_eq!(poll, E_PENDING);
-        assert_eq!(waited, E_ABORT);
+    }
+
+    /// The wake-up that ends a failed call is sent under the `done` lock. A
+    /// waiter can see the recorded result while the block still reads
+    /// `E_PENDING` and be about to wait: a wake-up sent with the lock free
+    /// can slip between that check and the wait, be lost, and leave
+    /// `XAsyncGetStatus(wait)` blocked forever.
+    #[test]
+    fn a_failed_completion_wakes_waiters_under_the_result_lock() {
+        use std::sync::mpsc;
+
+        /// The provider's cleanup says it began, then waits for release.
+        struct Gate {
+            entered: mpsc::Sender<()>,
+            release: mpsc::Receiver<()>,
+        }
+
+        extern "system" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
+            if op == OP_CLEANUP {
+                // SAFETY: the test keeps the gate alive until this thread joins.
+                let gate = unsafe { &*(*data).context.cast::<Gate>() };
+                let _ = gate.entered.send(());
+                let _ = gate.release.recv();
+            }
+            S_OK
+        }
+
+        let (entered_tx, entered) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel();
+        let gate = Gate {
+            entered: entered_tx,
+            release: release_rx,
+        };
+        let mut block = AsyncBlock {
+            queue: std::ptr::null(),
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        };
+        assert_eq!(
+            begin(&raw mut block, (&raw const gate).cast_mut().cast(), provider),
+            S_OK
+        );
+        let address = (&raw mut block) as usize;
+        let inflight = call(address as *mut AsyncBlock).expect("the call in flight");
+        std::thread::scope(|scope| {
+            let (completed_tx, completed) = mpsc::channel();
+            scope.spawn(move || {
+                XAsyncComplete(address as *mut AsyncBlock, E_ABORT, 0);
+                let _ = completed_tx.send(());
+            });
+            entered
+                .recv_timeout(Duration::from_secs(5))
+                .expect("cleanup began");
+            // Stand where a waiter that saw the result stands: holding the
+            // result lock, with the block's words still unpublished.
+            let mut done = lock(&inflight.done);
+            assert_eq!(done.result, Some(E_ABORT));
+            assert_eq!(status(address as *mut AsyncBlock), E_PENDING);
+            release.send(()).expect("cleanup is listening");
+            // The completion cannot return while the result lock is held: it
+            // publishes and wakes under it. Sent with the lock free, the
+            // wake-up would be gone before the wait below begins.
+            assert!(
+                completed.recv_timeout(Duration::from_millis(500)).is_err(),
+                "the completion published and woke waiters with their lock free"
+            );
+            let (guard, timed_out) = inflight
+                .finished
+                .wait_timeout(done, Duration::from_secs(5))
+                .unwrap_or_else(|e| e.into_inner());
+            done = guard;
+            assert!(
+                !timed_out.timed_out(),
+                "the wake-up was sent before the wait and lost"
+            );
+            assert_eq!(status(address as *mut AsyncBlock), E_ABORT);
+            assert_eq!(done.result, Some(E_ABORT));
+        });
     }
 
     #[test]

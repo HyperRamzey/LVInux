@@ -20,7 +20,7 @@
 
 use std::ffi::{CStr, c_void};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::HWND;
@@ -45,6 +45,7 @@ const FRAMEGEN: &str = "amd_fidelityfx_framegeneration_dx12.dll";
 const CREATE_BACKEND_DX12: u64 = 0x0000_0002;
 const CREATE_FRAMEGENERATION: u64 = 0x0002_0001;
 const CONFIGURE_FRAMEGENERATION: u64 = 0x0002_0002;
+const DISPATCH_FRAMEGENERATION: u64 = 0x0002_0003;
 const DISPATCH_PREPARE_V2: u64 = 0x0002_000c;
 const CREATE_FRAMEGENERATION_VERSION: u64 = 0x0002_000e;
 /// `ffxCreateContextDescFrameGenerationHudless` (a header and one format, laid
@@ -63,6 +64,11 @@ const FG_MV_JITTER_CANCELLATION: u32 = 1 << 2;
 const FG_DEPTH_INVERTED: u32 = 1 << 3;
 const FG_DEPTH_INFINITE: u32 = 1 << 4;
 const FG_HIGH_DYNAMIC_RANGE: u32 = 1 << 5;
+
+// `FfxApiBackbufferTransferFunction`.
+const TRANSFER_SRGB: u32 = 0;
+const TRANSFER_PQ: u32 = 1;
+const TRANSFER_SCRGB: u32 = 2;
 /// Dispatch flag: draws the tear and pacing lines (`LVINUX_FSR_FRAMEGEN_DEBUG=1`).
 const FG_DRAW_DEBUG_TEAR_LINES: u32 = 1 << 0;
 const FG_DRAW_DEBUG_PACING_LINES: u32 = 1 << 4;
@@ -262,6 +268,30 @@ struct ConfigureFrameGeneration {
     frame_id: u64,
 }
 
+/// `ffxDispatchDescFrameGeneration`, the description FidelityFX's swap chain
+/// hands [`generate`]. Only its transfer fields are written by us; the layout
+/// and the offset are pinned against the SDK header as Tapin copies it
+/// (`fsr_fg.rs:272`, size 312).
+#[repr(C)]
+struct Generate {
+    header: Header,
+    list: *mut c_void,
+    present_color: Resource,
+    outputs: [Resource; 4],
+    generated: u32,
+    reset: bool,
+    transfer: u32,
+    luminance: [f32; 2],
+    rect: Rect,
+    frame_id: u64,
+}
+
+const _: () = {
+    assert!(size_of::<Resource>() == 48);
+    assert!(std::mem::offset_of!(Generate, transfer) == 272);
+    assert!(size_of::<Generate>() == 312);
+};
+
 #[repr(C)]
 struct PrepareV2 {
     header: Header,
@@ -307,6 +337,10 @@ static FFX: OnceLock<Ffx> = OnceLock::new();
 /// Our swap chain is FidelityFX's frame interpolation swap chain.
 static SWAP_CHAIN: AtomicBool = AtomicBool::new(false);
 static ML_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// The back buffer's transfer function and luminance range, put into the
+/// swap chain's generation dispatch by [`generate`].
+static TRANSFER: AtomicU32 = AtomicU32::new(TRANSFER_SRGB);
+static LUMINANCE: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 static GENERATED_DISPATCHES: AtomicU64 = AtomicU64::new(0);
 /// Frame generation ran on the last present.
 static ON: AtomicBool = AtomicBool::new(false);
@@ -511,6 +545,23 @@ pub(crate) fn shown_per_frame() -> Option<u32> {
     (SWAP_CHAIN.load(Relaxed) && ON.load(Relaxed)).then_some(2)
 }
 
+/// The swap-chain formats FSR 4 frame generation runs on: the SDR
+/// `R8G8B8A8_UNORM` chain and the HDR10 `R10G10B10A2_UNORM` one. The SDK puts
+/// no format limit here: `ffxCreateContextDescFrameGeneration.backBufferFormat`
+/// takes any `FfxApiSurfaceFormat` (R10G10B10A2_UNORM is 17), and the dispatch
+/// carries the transfer function and luminance range per frame
+/// (`backbufferTransferFunction` = PQ, `minMaxLuminance` = [0, 10000] on the
+/// HDR10 chain; FidelityFX SDK `ffx_framegen.h`). The open-source 3.x
+/// interpolation swap chain likewise forwards `CheckColorSpaceSupport` and maps
+/// G2084/P2020 to the PQ transfer in `SetColorSpace1`
+/// (`FrameInterpolationSwapchainDX12.cpp`, IDXGISwapChain3). So this is our
+/// selection: SDR and HDR10, with every other format (float scRGB, BGRA, sRGB
+/// views) falling back to ordinary presents until a device run shows the ML
+/// provider accepts it.
+fn ml_format_supported(format: DXGI_FORMAT) -> bool {
+    matches!(format, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R10G10B10A2_UNORM)
+}
+
 /// Our swap chain, made by FidelityFX for `hwnd` on `queue` (the frame
 /// interpolation swap chain); `None` to make it as before (FSR 3 frame
 /// generation not asked or not loaded, DLSS Frame Generation has it, or it
@@ -538,8 +589,11 @@ pub(crate) fn swap_chain(
             tracing::warn!("FSR 4 frame generation: the adapter does not expose both the 4.0.2 generator and 4.0.0 swap chain; using ordinary presents");
             return None;
         };
-        if desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM {
-            tracing::warn!(format = desc.Format.0, "FSR 4 frame generation: only the donor's SDR swap-chain format is supported; using ordinary presents");
+        if !ml_format_supported(desc.Format) {
+            tracing::warn!(
+                format = desc.Format.0,
+                "FSR 4 frame generation: the swap-chain format is neither R8G8B8A8_UNORM (SDR) nor R10G10B10A2_UNORM (HDR10); using ordinary presents"
+            );
             return None;
         }
         Some(selected)
@@ -652,10 +706,15 @@ pub(crate) fn resizing() {
     camera::clear();
     let Some(ffx) = FFX.get() else { return };
     let mut live = live();
-    if let Some(live) = live.as_mut()
-        && retire(ffx, live)
-    {
-        tracing::info!("FSR 3 frame generation: its context goes with the swap chain's buffers");
+    if let Some(live) = live.as_mut() {
+        let retired = retire(ffx, live);
+        if released(retired) {
+            tracing::info!("FSR 3 frame generation: its context goes with the swap chain's buffers");
+            // The copies kept while a list might still use them were taken
+            // for the old buffers, whose size is gone: keeping them holds
+            // every size the window had.
+            live.bars.release();
+        }
     }
 }
 
@@ -663,20 +722,52 @@ pub(crate) fn resizing() {
 /// owns the interpolation swap chain and before Streamline shuts down.
 pub(crate) fn drop_swap_chain() {
     let Some(ffx) = FFX.get() else { return };
-    let Some(mut live) = live().take() else { return };
-    retire(ffx, &mut live);
+    let Some(mut state) = live().take() else { return };
+    let retired = retire(ffx, &mut state);
+    if keeps_the_swap_chain(retired) {
+        // The frame generation context would not drain: the proxy may still
+        // call it, so neither it nor the swap chain context can be destroyed.
+        // Both stay, as they do at a resize, and the next present retries.
+        tracing::warn!("FSR 3 frame generation: the context would not drain; its swap chain context is kept");
+        *live() = Some(state);
+        return;
+    }
     // SAFETY: all presents have settled, and frame generation has retired.
-    let code = unsafe { (ffx.destroy)(&mut *live.swap_chain_context, std::ptr::null()) };
+    let code = unsafe { (ffx.destroy)(&mut *state.swap_chain_context, std::ptr::null()) };
     tracing::info!(code, "FSR 3 frame generation: destroyed the diagnostic's swap chain context");
     SWAP_CHAIN.store(false, Release);
 }
 
+/// What [`retire`] did (or could not do).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Retired {
+    /// There was no frame generation context to retire.
+    Nothing,
+    /// The context was told to stop, its presents drained, and it was destroyed.
+    Drained,
+    /// FidelityFX would neither disable generation nor drain its presents: the
+    /// context is still called by the swap chain, so it (and `Live`) must stay.
+    Refused,
+}
+
+/// Whether a retire gave the old context's read-back buffers back: only once
+/// it is gone and everything it had queued has run.
+fn released(retired: Retired) -> bool {
+    retired == Retired::Drained
+}
+
+/// Whether the swap chain context must be kept: a refused retire leaves the
+/// proxy calling the frame generation context that would not drain.
+fn keeps_the_swap_chain(retired: Retired) -> bool {
+    retired == Retired::Refused
+}
+
 /// The frame generation context goes: the swap chain is told to stop calling
-/// it and its presents in flight are waited for first. Whether there was one.
-fn retire(ffx: &Ffx, live: &mut Live) -> bool {
+/// it and its presents in flight are waited for first.
+fn retire(ffx: &Ffx, live: &mut Live) -> Retired {
     live.reset_history = true;
     live.first_present_count = None;
-    let Some((context, ..)) = live.framegen.as_mut() else { return false };
+    let Some((context, ..)) = live.framegen.as_mut() else { return Retired::Nothing };
     live.frame_id += 1;
     let off = ConfigureFrameGeneration {
         header: Header::new(CONFIGURE_FRAMEGENERATION),
@@ -702,25 +793,36 @@ fn retire(ffx: &Ffx, live: &mut Live) -> bool {
     };
     if disabled != OK || drained != OK {
         tracing::warn!(disabled, drained, "FidelityFX could not drain generation; keeping its context alive");
-        return false;
+        return Retired::Refused;
     }
     // SAFETY: the proxy has disabled generation and drained every queued present.
     unsafe { (ffx.destroy)(&mut **context, std::ptr::null()) };
     live.framegen = None;
     live.refused = None;
     ON.store(false, Relaxed);
-    true
+    Retired::Drained
 }
 
 unsafe extern "C" fn generate(params: *mut Header, user: *mut c_void) -> u32 {
     let Some(ffx) = FFX.get() else { return 1 };
     // SAFETY: `user` is the boxed frame generation context the configuration
-    // named; `params` the swap chain's dispatch description.
-    let code = unsafe { (ffx.dispatch)(user.cast(), params) };
-    if code == OK && ml_active() {
-        GENERATED_DISPATCHES.fetch_add(1, Relaxed);
+    // named; `params` the swap chain's dispatch description. Its kind is read
+    // before the cast: any other description is forwarded untouched.
+    unsafe {
+        if !params.is_null() && (*params).kind == DISPATCH_FRAMEGENERATION {
+            let generate = params.cast::<Generate>();
+            (*generate).transfer = TRANSFER.load(Relaxed);
+            (*generate).luminance = [
+                f32::from_bits(LUMINANCE[0].load(Relaxed)),
+                f32::from_bits(LUMINANCE[1].load(Relaxed)),
+            ];
+        }
+        let code = (ffx.dispatch)(user.cast(), params);
+        if code == OK && ml_active() {
+            GENERATED_DISPATCHES.fetch_add(1, Relaxed);
+        }
+        code
     }
-    code
 }
 
 /// Into `list` (the last list before our Present, on the same queue): with a
@@ -755,6 +857,11 @@ pub(crate) fn before_present(
     if !SWAP_CHAIN.load(Acquire) {
         return;
     }
+    // The present lane set this frame's swap-chain colour space before it
+    // called here: `hdr_paper` is Some exactly when it is PQ HDR10 (a float
+    // back buffer is scRGB either way; a plain 10-bit one is SDR).
+    let pq = crate::host::hdr_paper().is_some();
+    note_transfer(format, pq);
     let Some(ffx) = FFX.get() else { return };
     // (Taken at every present: the copies of a texture not presented go.)
     let hudless: Option<(ID3D12Resource, u32)> = if two_planes {
@@ -786,8 +893,9 @@ pub(crate) fn before_present(
         // stop calling the old context; the first movie frame is then shown
         // without a generated frame from the game frame before it.
         crate::host::settle_now(crate::host::WHY_SYNC);
-        if retire(ffx, live) {
+        if released(retire(ffx, live)) {
             tracing::info!(frame_id = live.frame_id, "FSR 3 frame generation: its context was retired for a movie present");
+            live.bars.release();
         }
     }
     // The textures' states are those the submissions before this present
@@ -825,7 +933,9 @@ pub(crate) fn before_present(
     if let Some(inputs) = &fresh {
         let render = inputs.camera.render;
         let made_for = live.framegen.as_ref().map(|(_, s, r, f, flags, h)| (*s, *r, *f, *flags, *h));
-        let flags = create_flags(&inputs.camera, format);
+        // (`pq` is this frame's, from the present lane; a context made again
+        // for another colour space is detected through `flags` below.)
+        let flags = create_flags(&inputs.camera, format, pq);
         // (A frame without its copy keeps the context as it is.)
         let stale = made_for.is_some_and(|(s, r, f, fl, h)| {
             s != size || r[0] < render[0] || r[1] < render[1] || f != format || fl != flags || (hudless_format != DXGI_FORMAT_UNKNOWN && h != hudless_format)
@@ -834,9 +944,11 @@ pub(crate) fn before_present(
             // (Everything sent so far is waited for: what was recorded with
             // the old context has run.)
             crate::host::settle_now(crate::host::WHY_SYNC);
-            if !retire(ffx, live) {
+            if !released(retire(ffx, live)) {
                 return;
             }
+            // The read-back copies were made for the old context and its size.
+            live.bars.release();
             tracing::info!(display = ?size, max_render = ?render, "FSR 3 frame generation: its context is made again for other sizes");
         }
         if live.framegen.is_none() && live.refused != Some((size, render)) {
@@ -1074,9 +1186,46 @@ fn view_scale(scale: f32) -> f32 {
     if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
 }
 
+/// Frame generation's high-dynamic-range flag: a float back buffer is scRGB
+/// whatever the present says; an R10G10B10A2 one only when the present lane
+/// has decided it is PQ HDR10 (`pq`, from `host::hdr_paper()`; plain SDR
+/// 10-bit is not high dynamic range).
+fn hdr_flag(format: DXGI_FORMAT, pq: bool) -> u32 {
+    if format == DXGI_FORMAT_R16G16B16A16_FLOAT
+        || (pq && format == DXGI_FORMAT_R10G10B10A2_UNORM)
+    {
+        FG_HIGH_DYNAMIC_RANGE
+    } else {
+        0
+    }
+}
+
+/// The transfer function and luminance range FidelityFX's generation needs
+/// for a back buffer: PQ covers 0 to 10,000 nits, scRGB's 1.0 is 80 nits,
+/// and SDR givens have no range (LARP `fsrfg.rs:384-385`, minivi
+/// `fsrfg.rs:362-368`).
+fn transfer_for(format: DXGI_FORMAT, pq: bool) -> (u32, [f32; 2]) {
+    if pq && format == DXGI_FORMAT_R10G10B10A2_UNORM {
+        (TRANSFER_PQ, [0.0, 10000.0])
+    } else if format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+        (TRANSFER_SCRGB, [0.0, 80.0])
+    } else {
+        (TRANSFER_SRGB, [0.0, 0.0])
+    }
+}
+
+/// Records what [`generate`] puts into the swap chain's dispatch. Called per
+/// present: the format can change with the swap chain's buffers.
+fn note_transfer(format: DXGI_FORMAT, pq: bool) {
+    let (transfer, [min, max]) = transfer_for(format, pq);
+    TRANSFER.store(transfer, Relaxed);
+    LUMINANCE[0].store(min.to_bits(), Relaxed);
+    LUMINANCE[1].store(max.to_bits(), Relaxed);
+}
+
 /// The frame generation context's flags from the title's upscaler's (the
 /// same meanings, other bits) and our back buffer.
-fn create_flags(camera: &plan::Camera, format: DXGI_FORMAT) -> u32 {
+fn create_flags(camera: &plan::Camera, format: DXGI_FORMAT, pq: bool) -> u32 {
     let mut flags = 0;
     if camera.flags & plan::FFX_DISPLAY_RESOLUTION_MOTION_VECTORS != 0 {
         flags |= FG_DISPLAY_RESOLUTION_MV;
@@ -1090,11 +1239,7 @@ fn create_flags(camera: &plan::Camera, format: DXGI_FORMAT) -> u32 {
     if camera.flags & plan::FFX_DEPTH_INFINITE != 0 {
         flags |= FG_DEPTH_INFINITE;
     }
-    // (The title's upscaler takes the scene before its tone mapping; what we
-    // present is after it: high dynamic range only for a float back buffer.)
-    if format == DXGI_FORMAT_R16G16B16A16_FLOAT {
-        flags |= FG_HIGH_DYNAMIC_RANGE;
-    }
+    flags |= hdr_flag(format, pq);
     flags
 }
 
@@ -1247,6 +1392,34 @@ mod tests {
         assert_eq!(view_scale(0.01), 0.01);
     }
 
+    /// The HDR flag and the transfer function follow the back buffer: float
+    /// is scRGB; 10-bit only when the present says it is PQ; SDR 10-bit stays
+    /// off, so an SDR 10-bit chain is not told it is high dynamic range.
+    #[test]
+    fn the_hdr_flag_and_transfer_follow_the_back_buffer() {
+        assert_eq!(hdr_flag(DXGI_FORMAT_R16G16B16A16_FLOAT, false), FG_HIGH_DYNAMIC_RANGE);
+        assert_eq!(hdr_flag(DXGI_FORMAT_R10G10B10A2_UNORM, false), 0);
+        assert_eq!(hdr_flag(DXGI_FORMAT_R10G10B10A2_UNORM, true), FG_HIGH_DYNAMIC_RANGE);
+        assert_eq!(hdr_flag(DXGI_FORMAT_R8G8B8A8_UNORM, true), 0);
+        assert_eq!(transfer_for(DXGI_FORMAT_R10G10B10A2_UNORM, true), (TRANSFER_PQ, [0.0, 10000.0]));
+        assert_eq!(transfer_for(DXGI_FORMAT_R10G10B10A2_UNORM, false), (TRANSFER_SRGB, [0.0, 0.0]));
+        assert_eq!(transfer_for(DXGI_FORMAT_R16G16B16A16_FLOAT, false), (TRANSFER_SCRGB, [0.0, 80.0]));
+        assert_eq!(transfer_for(DXGI_FORMAT_R8G8B8A8_UNORM, false), (TRANSFER_SRGB, [0.0, 0.0]));
+    }
+
+    /// The ML gate before the provider is asked for a swap chain: SDR and
+    /// HDR10 chains run, the float scRGB chain and every other format fall
+    /// back to ordinary presents.
+    #[test]
+    fn fsr4_runs_on_the_sdr_and_hdr10_swap_chain_formats_only() {
+        assert!(ml_format_supported(DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert!(ml_format_supported(DXGI_FORMAT_R10G10B10A2_UNORM));
+        assert!(!ml_format_supported(DXGI_FORMAT_R16G16B16A16_FLOAT));
+        assert!(!ml_format_supported(DXGI_FORMAT_B8G8R8A8_UNORM));
+        assert!(!ml_format_supported(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB));
+        assert!(!ml_format_supported(DXGI_FORMAT_UNKNOWN));
+    }
+
     #[test]
     fn the_prepare_grace_tolerates_two_misses_and_drops_the_third() {
         // One present without its prepare dispatch keeps generation on, two in
@@ -1304,7 +1477,7 @@ mod tests {
             dlss_fg_supported,
             mfg_loaded: false,
             fsr_asked: true,
-            fsr_loaded,
+            fsr_loaded: std::sync::atomic::AtomicBool::new(fsr_loaded),
             fsr_needs_dlss: !dlss,
         }
     }
@@ -1406,17 +1579,33 @@ mod tests {
             let mut queried = false;
             let got = dlssg_generated_frames(false, wanted, || {
                 queried = true;
-                1
+                Some(1)
             });
             assert_eq!(got, (1, None), "off with wanted={wanted}");
             assert!(!queried, "turning off must not query get_state");
         }
         assert_eq!(dlssg_generated_frames(true, 2, || panic!("2x does not need get_state")), (1, None));
-        assert_eq!(dlssg_generated_frames(true, 4, || 1), (1, Some(3)));
-        assert_eq!(dlssg_generated_frames(true, 6, || 1), (1, Some(5)));
-        assert_eq!(dlssg_generated_frames(true, 4, || 3), (3, None));
-        assert_eq!(dlssg_generated_frames(true, 6, || 3), (3, Some(5)));
-        assert_eq!(dlssg_generated_frames(true, 3, || 0), (1, Some(2)));
+        assert_eq!(dlssg_generated_frames(true, 4, || Some(1)), (1, Some(3)));
+        assert_eq!(dlssg_generated_frames(true, 6, || Some(1)), (1, Some(5)));
+        assert_eq!(dlssg_generated_frames(true, 4, || Some(3)), (3, None));
+        assert_eq!(dlssg_generated_frames(true, 6, || Some(3)), (3, Some(5)));
+        assert_eq!(dlssg_generated_frames(true, 3, || Some(0)), (1, Some(2)));
+    }
+
+    /// A retire that FidelityFX would not drain leaves the context alive, so
+    /// the swap chain context must stay with it: the proxy may still call it.
+    /// (The old `retire` returned a bool that `drop_swap_chain` ignored, and
+    /// the context was destroyed under a swap chain still calling it.)
+    #[test]
+    fn a_refused_retire_keeps_the_swap_chain_context() {
+        assert!(keeps_the_swap_chain(Retired::Refused));
+        assert!(!keeps_the_swap_chain(Retired::Drained));
+        assert!(!keeps_the_swap_chain(Retired::Nothing));
+        // The old context's read-back buffers are given back only once it is
+        // gone and its presents have drained.
+        assert!(released(Retired::Drained));
+        assert!(!released(Retired::Refused));
+        assert!(!released(Retired::Nothing));
     }
 
     #[test]

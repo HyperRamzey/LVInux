@@ -516,6 +516,19 @@ pub fn layer_wrote(at: usize, len: usize) {
     }
 }
 
+/// The flip's comparison: the whole heap, less the transient pool when the
+/// title has one. A pool that is absent or empty (a pair with no bytes
+/// between its ends) is no range to skip, and the whole heap is compared:
+/// the module doc's whole-heap check holds at every flip, with or without a
+/// transient pool.
+fn at_flip(model: &Model, read: &mut impl FnMut(usize, &mut [u8]) -> bool) -> Diff {
+    if model.transient.0 < model.transient.1 {
+        model.compare(&[(model.start, model.end)], &[model.transient], read)
+    } else {
+        model.compare(&[(model.start, model.end)], &[], read)
+    }
+}
+
 /// The title's frame heaps flipped, after the flip's own announcements:
 /// title memory is compared with the model over the heap but the transient
 /// pool, under the feed's lock. One line when something differs: the bytes,
@@ -527,10 +540,7 @@ pub fn flipped() {
     }
     let feed = feed();
     let Some(model) = &feed.model else { return };
-    if model.transient.0 >= model.transient.1 {
-        return;
-    }
-    let diff = model.compare(&[(model.start, model.end)], &[model.transient], &mut read_title);
+    let diff = at_flip(model, &mut read_title);
     let (parts, first) = (diff.parts(&model.regions), diff.first_words());
     drop(feed);
     for (c, v) in CHECKED.iter().zip([1, diff.bytes, diff.pages, diff.unread]) {
@@ -742,6 +752,21 @@ pub(crate) fn room_for(rooms: &mut [Room], len: u64, done: u64, room: u64) -> Pl
     Place::Want(if len > room { len } else { room })
 }
 
+/// The room bytes a refused copy had taken go back: [`room_for`] advanced
+/// `used` before the copy was tried, and a refused copy queues no run whose
+/// completion would reset the room ([`room_for`] frees only a room whose run
+/// has completed). Called under the feed's lock, before another copy can
+/// take the room.
+#[cfg(any(test, all(windows, feature = "diagnostics")))]
+pub(crate) fn refused(rooms: &mut [Room], room: usize, offset: u64) {
+    let Some(held) = rooms.get_mut(room) else { return };
+    // A room a prepared run holds ([`RESERVED`]) is not to be touched: its
+    // bytes are reset when that run's fence is reached.
+    if held.after == 0 {
+        held.used = offset;
+    }
+}
+
 /// The title range `[address, address + len)` cut to the fed buffer that
 /// starts at `start` and is `span` bytes long: the offset in the buffer and
 /// the bytes, or None if nothing of it lies in the buffer. A range that
@@ -845,6 +870,30 @@ mod tests {
         assert_eq!(diff.bytes, 1);
         model.note(BASE + 0x3000, 0x10, &mut title.read());
         let diff = model.compare(&[(BASE + 0x3000, BASE + 0x3010)], &[], &mut title.read());
+        assert!(!diff.differing());
+    }
+
+    /// A flip with no transient pool compares the whole heap: a write no
+    /// announcement carried is reported, not skipped. (A pair with no bytes
+    /// is not a range to leave out; only a pool that is there is skipped.)
+    #[test]
+    fn a_flip_without_a_transient_pool_checks_the_whole_heap() {
+        let mut title = Title::new(BASE, 0x4000);
+        let (mut model, unread) = Model::seed(BASE, BASE + 0x4000, &mut title.read());
+        assert_eq!(unread, 0);
+        // The seed leaves the transient pool absent.
+        assert_eq!(model.transient, (0, 0));
+        title.write(BASE + 0x1234, &[0x5A]);
+        let diff = at_flip(&model, &mut title.read());
+        assert_eq!(diff.bytes, 1);
+        assert_eq!(diff.first, vec![(BASE + 0x1234, 0, 0x5A)]);
+        // Announced (taken into the model), so only the pool's write is left.
+        let unread = model.note(BASE + 0x1234, 1, &mut title.read());
+        assert_eq!(unread, 0);
+        // A transient pool that is there is still left out of the flip.
+        model.transient = (BASE + 0x3000, BASE + 0x4000);
+        title.write(BASE + 0x3008, &[7]);
+        let diff = at_flip(&model, &mut title.read());
         assert!(!diff.differing());
     }
 
@@ -969,6 +1018,32 @@ mod tests {
         assert_eq!(rooms[0].used, 0x100);
         // A copy larger than a room asks for one of its own, its own size.
         assert!(matches!(room_for(&mut rooms, 0x2000, 0, 0x1000), Place::Want(size) if size == 0x2000));
+    }
+
+    /// A copy the transport refuses gives its room bytes back: `room_for`
+    /// took them and no run comes to reset the room, so without `refused`
+    /// they stay used for the rest of the session (and a room the copy alone
+    /// fills is never taken again).
+    ///
+    /// Sabotage: make `refused` leave `used` alone and the next copy takes
+    /// the bytes after the refused copy's (`0x140`), not its own (`0x100`).
+    #[test]
+    fn a_refused_copy_gives_its_room_bytes_back() {
+        let mut rooms = [Room { size: 0x1000, used: 0x100, after: 0 }];
+        let Place::At(room, offset) = room_for(&mut rooms, 0x40, 0, 0x1000) else {
+            panic!("a room with room takes the copy");
+        };
+        assert_eq!((room, offset), (0, 0x100));
+        assert_eq!(rooms[0].used, 0x140, "the bytes are taken before the copy is tried");
+        refused(&mut rooms, room, offset);
+        assert_eq!(rooms[0].used, 0x100, "and go back when it is refused");
+        assert!(matches!(room_for(&mut rooms, 0x40, 0, 0x1000), Place::At(0, 0x100)), "the next copy takes the same place");
+        // Without a refusal the bytes stay taken: the next copy goes after them.
+        assert!(matches!(room_for(&mut rooms, 0x40, 0, 0x1000), Place::At(0, 0x140)));
+        // A room a prepared run holds is not given back under it.
+        rooms[0].after = RESERVED;
+        refused(&mut rooms, 0, 0x100);
+        assert_eq!(rooms[0].used, 0x180, "a reserved room keeps its bytes");
     }
 
     /// The fill's pieces cover the whole heap once, in order, none empty:

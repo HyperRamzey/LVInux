@@ -149,7 +149,10 @@ fn independent_synthetic_goldens() {
                 assert_ne!(
                     digest,
                     case.hash,
-                    "{} now matches its stale golden; re-derive and remove it from STALE_BC6_BASE_ORDER",
+                    "{} now matches its stale golden: the decoder has regressed to the old \
+                     ascending BC6H mode 13/14 base-bit order, which must not be re-blessed. \
+                     See `bc6_modes_13_and_14_pack_high_base_bits_most_significant_first` \
+                     (crates/lvinux-formats/src/bcpack.rs:3870) for the corrected order.",
                     case.name
                 );
                 continue;
@@ -169,6 +172,67 @@ fn independent_synthetic_goldens() {
             }
         }
     }
-    assert_eq!(count, 1076);
+    // One case per (endpoint, index) pair: the duplicates the generator emitted
+    // twice are gone.
+    assert_eq!(count, 1062);
     assert_eq!(stale, STALE_BC6_BASE_ORDER.len());
+}
+
+/// The AVX2 fused lane rounds and the scalar lanes decode the whole golden
+/// corpus identically: same outcome and same bytes on every case, whole and
+/// cut in half. The AVX2 loop must actually have run; a machine without AVX2
+/// says why it skipped, so a silent pass cannot stand in for a comparison.
+#[test]
+fn avx2_and_scalar_agree_on_the_whole_corpus() {
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        eprintln!("skipping: not an x86-64 build, so there is no AVX2 path to compare");
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if !std::is_x86_feature_detected!("avx2") {
+            eprintln!("skipping: this CPU does not report AVX2, so there is no AVX2 path to compare");
+            return;
+        }
+        let tables = Tables::builtin().unwrap();
+        let groups: [&[Case]; 7] = [
+            include!("bcpack_goldens/bc1.rs"),
+            include!("bcpack_goldens/bc2.rs"),
+            include!("bcpack_goldens/bc3.rs"),
+            include!("bcpack_goldens/bc4.rs"),
+            include!("bcpack_goldens/bc5.rs"),
+            include!("bcpack_goldens/bc6.rs"),
+            include!("bcpack_goldens/bc7.rs"),
+        ];
+        let (mut decodes, mut rounds) = (0, 0);
+        for (bc, cases) in (1..=7u8).zip(groups) {
+            for case in cases {
+                let packed = hex(case.name, case.packed);
+                for input in [&packed[..], &packed[..packed.len() / 2]] {
+                    let mut scalar = vec![0u8; case.size];
+                    let mut vector = vec![0u8; case.size];
+                    let before = avx2::fused_rounds_run();
+                    let rs = decode_with(bc, input, &mut scalar, &tables, false);
+                    let rv = decode_with(bc, input, &mut vector, &tables, true);
+                    rounds += avx2::fused_rounds_run() - before;
+                    assert_eq!(
+                        rs.is_ok(),
+                        rv.is_ok(),
+                        "{}: scalar and AVX2 disagree on the outcome",
+                        case.name
+                    );
+                    // A failed decode's partially written destination is not
+                    // part of the contract; every whole golden stream is valid.
+                    if rs.is_ok() {
+                        assert_eq!(scalar, vector, "{}: decoded bytes", case.name);
+                    }
+                    decodes += 1;
+                }
+            }
+        }
+        eprintln!("AVX2 and scalar agree on {decodes} decodes; {rounds} AVX2 fused rounds");
+        assert_eq!(decodes, 2 * 1062, "the corpus size");
+        assert!(rounds > 0, "the AVX2 fused lane loop never ran");
+    }
 }

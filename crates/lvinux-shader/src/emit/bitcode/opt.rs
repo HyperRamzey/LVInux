@@ -129,6 +129,8 @@ pub(crate) struct Usage {
     pub rovs: bool,
     /// A 64-bit integer, as a result or an operand.
     pub int64: bool,
+    /// A 64-bit float, as a result or an operand.
+    pub doubles: bool,
     /// A typed load of several components from a UAV.
     pub typed_uav_loads: bool,
     /// A handle from the view heap.
@@ -199,7 +201,11 @@ fn opposite(p: u8) -> u8 {
         pred::SGT => pred::SLE,
         pred::SLE => pred::SGT,
         pred::SGE => pred::SLT,
-        _ => pred::SGE,
+        pred::SLT => pred::SGE,
+        // Every predicate the module defines (floats 0-15 above, integers
+        // 32-41 here) is listed; `Op::Cmp` is built only by `Module::cmp`,
+        // whose callers all pass one of them.
+        _ => unreachable!("comparison predicate {p}"),
     }
 }
 
@@ -4018,6 +4024,7 @@ impl Module {
         let mut u = Usage::default();
         let reached = self.reached();
         let wide = |ty: Ty| self.types[ty.0 as usize] == TypeDef::Int(64);
+        let double = |ty: Ty| self.types[ty.0 as usize] == TypeDef::Double;
         // The first field of a handle's annotation: its kind, with the UAV
         // bit; the second: the component type and count.
         let annotation = |h: V| -> Option<(i64, i64)> {
@@ -4046,7 +4053,11 @@ impl Module {
             for &i in blk.phis.iter().chain(&blk.body) {
                 let inst = &self.insts[i as usize];
                 u.int64 |= wide(inst.ty);
-                for_each_operand(&inst.op, |v| u.int64 |= wide(self.type_of(v)));
+                u.doubles |= double(inst.ty);
+                for_each_operand(&inst.op, |v| {
+                    u.int64 |= wide(self.type_of(v));
+                    u.doubles |= double(self.type_of(v));
+                });
                 let Op::Call(f, args) = &inst.op else {
                     continue;
                 };
@@ -8938,5 +8949,49 @@ mod tests {
             ]
         );
         k.m.write();
+    }
+
+    /// Every predicate the module defines has an opposite, and the opposite
+    /// of the opposite is the predicate itself (floats 0-15, integers 32-41).
+    #[test]
+    fn every_defined_comparison_predicate_has_an_opposite() {
+        for p in [
+            pred::FALSE,
+            pred::OEQ,
+            pred::OGT,
+            pred::OGE,
+            pred::OLT,
+            pred::OLE,
+            pred::ONE,
+            pred::ORD,
+            pred::UNO,
+            pred::UEQ,
+            pred::UGT,
+            pred::UGE,
+            pred::ULT,
+            pred::ULE,
+            pred::UNE,
+            pred::TRUE,
+            pred::EQ,
+            pred::NE,
+            pred::IUGT,
+            pred::IUGE,
+            pred::IULT,
+            pred::IULE,
+            pred::SGT,
+            pred::SGE,
+            pred::SLT,
+            pred::SLE,
+        ] {
+            assert_eq!(opposite(opposite(p)), p, "predicate {p}");
+        }
+    }
+
+    /// [`opposite`]'s fallback is `unreachable!`, not another comparison: an
+    /// undefined predicate code cannot silently come back as SGE.
+    #[test]
+    #[should_panic(expected = "comparison predicate 99")]
+    fn an_undefined_comparison_predicate_has_no_opposite() {
+        opposite(99);
     }
 }

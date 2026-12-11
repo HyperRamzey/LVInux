@@ -347,7 +347,6 @@ pub fn run(
 
     // Under Wine the layer (vkd3d-proton) is asked not to offer the card the
     // extension the title's shaders fault on (#542), before it makes a device.
-    #[cfg(windows)]
     crate::quiet_raw_chains();
 
     if execute {
@@ -688,7 +687,6 @@ pub fn run(
     let with_dlls = lvinux_hle::modules::bink::SkipMovies { inner: &with_dlls };
     // The builder's two methods get wrappers when compacted sizes are
     // answered; every other import binds as before.
-    #[cfg(windows)]
     let with_dlls = BuilderWatch(&with_dlls);
     let show = |name: &str, report: BindReport| {
         println!(
@@ -730,7 +728,6 @@ pub fn run(
     // to the known retail build (`lvinux_game::identify`), so another executable is left
     // alone. The effect on the frame is unmeasured until an A/B run (`docs/roadmap.md`,
     // R0a).
-    #[cfg(windows)]
     if execute && build.is_some() {
         use lvinux_loader::rt_preset::{Patched, apply, asked};
         if let Some(which) = asked() {
@@ -762,7 +759,6 @@ pub fn run(
     // slots, so a round of the heaps' records reads those slots and no others
     // (`lvinux-gpu`'s `heap_hooks`). All of them or none: a site whose bytes
     // differ leaves the title as it is, and says which.
-    #[cfg(windows)]
     if execute && lvinux_hle::heap_hooks::on() {
         use lvinux_loader::heap_sites::{apply, sites};
         let size = image.info().size_of_image as usize;
@@ -809,7 +805,6 @@ pub fn run(
     // 30, and a frame that ran past 33.3 ms waited for the next tick of
     // that clock: the present locked at 66.7 ms while the frame was ~30 ms
     // of work.
-    #[cfg(windows)]
     if execute {
         use lvinux_loader::frame_rate::{
             Patched, SITES, apply, asked_interval_ms, asked_interval_us, title_interval_us, title_rate,
@@ -842,6 +837,29 @@ pub fn run(
             }
         }
     }
+    // The level-of-detail and culling settings (`LVINUX_LOD_SCALE`,
+    // `LVINUX_SMALL_CULL`, `LVINUX_VEHICLE_LOD_BIAS`; each off without it):
+    // the three places in `CSettingsManager::ApplySettings` that copy the
+    // title's live settings into the globals the engine reads are made to
+    // store the value asked for instead, each region checked by BLAKE3 first
+    // (`lvinux_loader::detail`). The title's LOD start-up stores 1.0 about
+    // 40 s in, so the globals of the places patched are put back twice a
+    // second until it exits.
+    let detail = if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe {
+            lvinux_loader::detail::apply_asked(
+                image.base(),
+                size,
+                &hash,
+                lvinux_loader::detail::Asked::from_env(),
+                &lvinux_loader::detail::SITES,
+            )
+        }
+    } else {
+        lvinux_loader::detail::Applied::none()
+    };
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());
@@ -857,27 +875,56 @@ pub fn run(
     // a second temporal filter in series (`lvinux_loader::taa_bypass`, after
     // larp's b76c36c): its `graphics.taa` field is written to 0 in the
     // settings block `frame_settings_mgr_apply` is about to make current.
-    // Nothing is hooked when no external upscaler answers.
-    #[cfg(windows)]
-    if lvinux_loader::taa_bypass::asked() {
+    // The same detour carries the ray-traced sun-shadow floor
+    // (`LVINUX_RT_SHADOWS=1` with `LVINUX_HW_RT=1`, off by default: it costs
+    // frame rate): `rt_directional_shadows` is raised to Medium at Low.
+    // Nothing is hooked when none asks.
+    if lvinux_loader::taa_bypass::asked()
+        || lvinux_loader::taa_bypass::rt_shadows_asked()
+        || lvinux_loader::taa_bypass::low_floors_asked()
+    {
         if build.is_none() {
             println!(
-                "taa bypass     the apply entry is pinned to the known retail build; this executable is unknown, so it is left alone"
+                "settings seed  the apply entry is pinned to the known retail build; this executable is unknown, so it is left alone"
             );
         } else {
             use lvinux_loader::taa_bypass::{Installed, install};
             let size = image.info().size_of_image as usize;
             // SAFETY: the image is mapped, imports are bound, and no title thread runs yet.
             match unsafe { install(image.base(), size, external_upscaler) } {
-                Installed::Hooked => println!(
-                    "taa bypass     the title's TAA is turned off in its settings block while the external upscaler runs (LVINUX_TAA_BYPASS)"
-                ),
+                Installed::Hooked { taa, rt_shadows } => {
+                    if taa {
+                        println!(
+                            "taa bypass     the title's TAA is turned off in its settings block while the external upscaler runs (LVINUX_TAA_BYPASS)"
+                        );
+                    } else if lvinux_loader::taa_bypass::asked() {
+                        // The RT seed alone installed the hook: still say why
+                        // the TAA write did not, as the TAA-only arms below do.
+                        if lvinux_loader::taa_bypass::keep_game_taa() {
+                            println!("taa bypass     the title's TAA stays on (LVINUX_KEEP_GAME_TAA)");
+                        } else {
+                            println!("taa bypass     no external upscaler answers: the title's TAA stays on");
+                        }
+                    }
+                    if rt_shadows {
+                        println!(
+                            "rt shadows     the title's ray-traced sun shadows are raised to Medium in its settings block (LVINUX_RT_SHADOWS)"
+                        );
+                    } else if lvinux_loader::taa_bypass::rt_shadows_asked() {
+                        println!(
+                            "rt shadows     not seeded: LVINUX_RT_SHADOWS=1 needs LVINUX_HW_RT=1"
+                        );
+                    }
+                }
                 Installed::Keep => println!("taa bypass     the title's TAA stays on (LVINUX_KEEP_GAME_TAA)"),
                 Installed::NoUpscaler => {
                     println!("taa bypass     no external upscaler answers: the title's TAA stays on")
                 }
+                Installed::NoHardwareRt => println!(
+                    "rt shadows     not seeded: LVINUX_RT_SHADOWS=1 needs LVINUX_HW_RT=1"
+                ),
                 Installed::Off => {}
-                Installed::Failed(why) => println!("taa bypass     not installed: {why}"),
+                Installed::Failed(why) => println!("settings seed  not installed: {why}"),
             }
         }
     }
@@ -932,8 +979,9 @@ pub fn run(
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
+    // The detail overrides' hold thread has nothing left to keep.
+    detail.stop();
     println!("title exited with {code}");
-    #[cfg(windows)]
     lvinux_hle::heap_hooks::write_trace();
     Ok(())
 }
@@ -964,6 +1012,19 @@ mod prompt_choice_tests {
     }
 }
 
+/// Hands the prompt renderer the keys MOUSE AND KEYBOARD binds to each pad
+/// control (`bindings.ini`, read by `mnk::prompt_keys`) before the hook is
+/// placed, so a prompt shows `E` where the stand-in pad would picture `A`.
+/// The renderer takes keys once (`prompts::use_bound_keys` sets a `OnceLock`);
+/// `false` when there are none — mouse and keyboard off, or its file does not
+/// read — or keys were given already, and the stand-in pad's picture stays.
+#[cfg(windows)]
+fn bind_prompt_keys(
+    get: impl FnOnce() -> Option<Vec<(lvinux_core::pad::PadControl, Vec<u8>)>>,
+) -> bool {
+    get().is_some_and(lvinux_game::prompts::use_bound_keys)
+}
+
 #[cfg(windows)]
 fn show_keys_in_prompts(
     image: &lvinux_loader::LoadedImage,
@@ -977,11 +1038,53 @@ fn show_keys_in_prompts(
         println!("prompts        gamepad pictures: controller mode or legacy keyboard profile");
         return;
     }
+    // The prompts show the profile's own keys, not the stand-in pad's; without a
+    // readable profile the stand-in keys stay, and the line says so.
+    if bind_prompt_keys(lvinux_hle::modules::gameinput::prompt_keys) {
+        println!("prompts        keyboard keys: bindings.ini's keys shown");
+    } else {
+        println!("prompts        keyboard keys: no readable bindings.ini, the stand-in pad's keys shown");
+    }
     // SAFETY: the original executable's hash matched this build. The mapped
     // image is bound and no title thread is running yet.
     match unsafe { lvinux_game::prompts::hook::install(image, build.key_prompts) } {
         Ok(()) => println!("prompts        keyboard keys: hook placed"),
         Err(refused) => println!("prompts        gamepad pictures: {refused}"),
+    }
+}
+
+#[cfg(all(test, windows))]
+mod prompt_binding_tests {
+    use super::bind_prompt_keys;
+    use lvinux_core::pad::PadControl;
+
+    /// The keys are handed over once, and only when there are keys: a missing
+    /// `bindings.ini` leaves the stand-in pad's pictures, and a second hand-over
+    /// is refused because the renderer already holds keys.
+    #[test]
+    fn the_bound_keys_are_handed_to_the_prompts_once() {
+        assert!(!bind_prompt_keys(|| None), "no keys: the stand-in pad's pictures stay");
+        let keys = vec![(PadControl::A, vec![b'E'])];
+        assert!(bind_prompt_keys(|| Some(keys.clone())), "bindings.ini's keys are taken");
+        assert!(!bind_prompt_keys(|| Some(keys)), "the renderer takes keys once");
+    }
+
+    /// The source the hook is given is MOUSE AND KEYBOARD's own profile: on a
+    /// bare runner, with no `LVINUX_MNK_BINDINGS`, the reader itself has no
+    /// keys, so the stand-in pad's pictures stay. Asserted on the reader, not
+    /// through `bind_prompt_keys`: the sibling's `BOUND_KEYS` is process-wide
+    /// and would mask a reader that had started returning keys.
+    #[test]
+    fn the_key_source_is_the_mouse_and_keyboard_profile() {
+        if std::env::var_os("LVINUX_MNK_BINDINGS").is_some() {
+            // A profile set in this environment gives the reader keys where a
+            // bare runner has none; the assertion below is about the bare case.
+            return;
+        }
+        assert!(
+            lvinux_hle::modules::gameinput::prompt_keys().is_none(),
+            "no profile: no keys"
+        );
     }
 }
 
@@ -2212,6 +2315,9 @@ fn apply_title_patches(
 #[cfg(windows)]
 fn from_hex(s: &str) -> Result<Vec<u8>> {
     let s = s.trim();
+    // The length and the slices below count bytes: a multi-byte character of
+    // even byte length would split the first slice at a non-boundary and panic.
+    anyhow::ensure!(s.is_ascii(), "not hex digits: {s}");
     anyhow::ensure!(s.len().is_multiple_of(2), "odd hex length: {s}");
     (0..s.len())
         .step_by(2)
@@ -3599,5 +3705,21 @@ mod heap_events {
             "heap check: 17 hooks in; the title's statements that a range of the graphics heap is written are heard \
              (LVINUX_HEAP_CHECK=1: the check; LVINUX_HEAP_FEED=1: the feed)"
         );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod from_hex_tests {
+    use super::from_hex;
+
+    /// A hex component with a multi-byte character is an error, not a panic:
+    /// the length check counts bytes, so the slice would split the character
+    /// (e.g. `LVINUX_TITLE_PATCH=1000:aéa:00`).
+    #[test]
+    fn a_multibyte_hex_component_is_an_error_not_a_panic() {
+        assert!(from_hex("aéa").is_err(), "even byte length with a multi-byte character");
+        assert!(from_hex("abc").is_err(), "odd length");
+        assert!(from_hex("zz").is_err(), "not hex digits");
+        assert_eq!(from_hex("00ff").unwrap(), vec![0, 255]);
     }
 }

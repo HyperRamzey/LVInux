@@ -431,6 +431,7 @@ mod tests {
         assert_eq!(a.file_name(), b.file_name());
     }
 
+    #[cfg(windows)]
     #[test]
     fn title_patches_check_before_they_write() {
         let original = std::fs::read(std::env::current_exe().unwrap()).unwrap();

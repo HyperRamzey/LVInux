@@ -49,6 +49,12 @@
 //! `LVINUX_AMBIENT_SHADE=<strength>,<radius in metres>` sets the creases.
 //! `LVINUX_AMBIENT_ONCE=1`: one bounce of the title's own light, without the
 //! stand-in's light coming back to it ([`once`]).
+//! `LVINUX_AMBIENT_JUMP=<factor>`: a change of the light around by more than
+//! the factor either way (unset: 3; `0`: none) is a new room, and the slow
+//! mean snaps to it with its age restarted, where otherwise a rise waits for
+//! the four-times-slower share ([`jump`]).
+//! `LVINUX_AMBIENT_CAP=0`: the mean as it was before the cap, every cell
+//! counting whole and a rise following `follow` ([`cap_on`]).
 //!
 //! The air of a room is lit by the same probes: without rays they hold the
 //! sky's light indoors too, a brown veil at sunset. `LVINUX_AMBIENT_AIR`
@@ -116,6 +122,9 @@ fn is_miss(container: &[u8]) -> bool {
 /// and reads the scene's depth, and where the other writes the light of
 /// visible surfaces: root parameter and place in its table, in dwords.
 pub(crate) const LIGHT: (u8, u32) = (1, 176);
+/// `(0, 464)` names the title's stencil plane in some frames; the caller
+/// refuses a stencil place and takes another depth view of the image's size
+/// instead (`draw.rs`, `usual_depth` and `scan`), so the constant stays.
 pub(crate) const DEPTH: (u8, u32) = (0, 464);
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// Where the light the air scatters is.
@@ -301,6 +310,59 @@ fn air() -> f32 {
     })
 }
 
+/// Whether the cap and the four-times-slower rise are in the passes
+/// (`LVINUX_AMBIENT_CAP`; on unless `0`, and the mean is then the one
+/// before the cap: every cell counts whole and a rise follows `follow`).
+/// A `#define` when the passes are compiled ([`make`]): read once, as
+/// every other switch.
+fn cap_on() -> bool {
+    crate::toggled!("LVINUX_AMBIENT_CAP")
+}
+
+/// The factor by which the light around must change either way to be
+/// followed at once as a new room (`LVINUX_AMBIENT_JUMP=<factor>`; unset:
+/// 3, `0`: none, and a scene cut then waits for the four-times-slower rise
+/// as before). The slow mean keeps the seconds since the last such jump in
+/// its fourth part ([`SOURCE`]'s `mean`).
+fn jump() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| parse_jump(&std::env::var("LVINUX_AMBIENT_JUMP").unwrap_or_default()))
+}
+
+/// [`jump`]'s value for `set`: a finite factor of 0 or more, else 3.
+fn parse_jump(set: &str) -> f32 {
+    set.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(3.0)
+}
+
+/// Milliseconds since the last keeping of the light around
+/// ([`Role::Radiance`], once a frame); the first, and after a pause of over
+/// a second, as a frame of 30. Other roles: the last answer. (`mean` adds
+/// this to the slow mean's age; ported from upstream `fb21a48`.)
+fn frame_ms(role: Role) -> f32 {
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static DT: AtomicU32 = AtomicU32::new(0x4204_0000); // 33.0
+    if role != Role::Radiance {
+        return f32::from_bits(DT.load(Relaxed));
+    }
+    let now = crate::host::now_ms();
+    let last = LAST.swap(now, Relaxed);
+    let dt = frame_dt(now, last);
+    DT.store(dt.to_bits(), Relaxed);
+    dt
+}
+
+/// [`frame_ms`]'s gap for a keeping at `now` after one at `last` (`last` 0:
+/// the first): the same millisecond is a frame of 1, the first and a pause
+/// of over a second a frame of 33, else the milliseconds between them.
+fn frame_dt(now: u64, last: u64) -> f32 {
+    match now.saturating_sub(last) {
+        0 => 1.0,
+        dt if last == 0 || dt > 1000 => 33.0,
+        dt => dt as f32,
+    }
+}
+
 /// Opt-in chromatic probe-garbage scrub (`LVINUX_AMBIENT_CHROMA_SCRUB=1`; off
 /// by default): drops acid-green and electric-cyan spikes left by unbuilt or
 /// stale screen probes on thin foliage edges while preserving neutral daylight,
@@ -331,28 +393,64 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=14, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
 #define PX 160
 #define PY 90
+#define BINS 32
+// Where in `stats` (256 bytes; the light probe's sums, bytes 0..16 upstream,
+// do not exist here, but the offset is kept as upstream's) the scale of the
+// cells as they are now to the slow mean is (`mean`, `gather`).
+#define SCALE_AT 200
 cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; float once;
     uint chroma_scrub;
     float least;
+    // Appended after ours (upstream keeps them at 12 and 14, where our
+    // `chroma_scrub` and `least` are): a change of more than `jump` times
+    // either way is a scene cut, and `dt` seconds passed since the last
+    // keeping (`WORDS` documents the layout).
+    float jump; float dt;
 };
 Texture2D<float> depth : register(t0);
-// Cells: the light they send out (then, at CELLS, the slow mean), from
-// CELLS + 1 on where they are, from SHARES on the share of the title's own
-// light at each of the 25 places of a cell the keep reads (x; y: written).
+// Cells: the light they send out, and in `w` what they have above the cap
+// for their surroundings alone (`mean`); then, at CELLS, the slow mean (its
+// `w` the seconds since it last jumped: from 0.001 when kept, 0 when
+// nothing is yet), from CELLS + 1 on where they are, from SHARES on the
+// share of the title's own light at each of the 25 places of a cell the
+// keep reads (x; y: written).
 #define SHARES (2 * CELLS + 1)
 RWStructuredBuffer<float4> cells : register(u1);
 // Three a point: red, green and blue, each a mean and a direction.
 RWStructuredBuffer<float4> points : register(u2);
+// For the estimate's own scale, as `mean` leaves it for `gather` (bytes).
+RWByteAddressBuffer stats : register(u3);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+
+// The octave of a brightness among BINS (0: black, below 2^-16).
+uint octave(float l) {
+    return l < exp2(-16.0) ? 0u : uint(clamp(floor(log2(l)) + 17.0, 1.0, BINS - 1.0));
+}
+
+// The brightness below which that share of what was tallied by octaves is,
+// within the octave by the share below it (the lowest is black).
+float quantile(uint bins[BINS], float share) {
+    uint all = 0u;
+    for (uint i = 0u; i < BINS; i++) all += bins[i];
+    float middle = float(all) * share, before = 0.0;
+    for (uint j = 0u; j < BINS; j++) {
+        float n = float(bins[j]);
+        if (n > 0.0 && before + n >= middle) {
+            return j == 0u ? 0.0 : exp2(float(j) - 17.0 + saturate((middle - before) / n));
+        }
+        before += n;
+    }
+    return 0.0;
+}
 
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
 float3 seen(int2 p, float2 size) {
@@ -382,14 +480,79 @@ void keep(uint3 at : SV_DispatchThreadID) {
     }
     cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
 }
+groupshared uint gs_bins[BINS];
+groupshared float gs_cap;
+groupshared float3 gs_part[64];
 [RootSignature(RS)]
-[numthreads(1, 1, 1)]
-void mean() {
+[numthreads(64, 1, 1)]
+void mean(uint gi : SV_GroupIndex) {
+    // A few bright cells (a lit sign, a lamp, a bright window coming into view)
+    // do not lift the light everywhere: no cell counts for more than the tenth
+    // brightest of them or four times the middle one, whichever is more; what
+    // it has above that it keeps for its surroundings alone (`gather`), as the
+    // share above it in its fourth part. `LVINUX_AMBIENT_CAP=0`: none of it,
+    // the mean as before the cap.
+    if (gi < BINS) gs_bins[gi] = 0u;
+    GroupMemoryBarrierWithGroupSync();
+#if CAP
+    for (uint i = gi; i < CELLS; i += 64u) {
+        uint ignored;
+        InterlockedAdd(gs_bins[octave(dot(cells[i].rgb, LUMA))], 1u, ignored);
+    }
+#endif
+    GroupMemoryBarrierWithGroupSync();
+    if (gi == 0u) {
+#if CAP
+        uint bins[BINS];
+        for (uint o = 0u; o < BINS; o++) bins[o] = gs_bins[o];
+        gs_cap = max(max(quantile(bins, 0.9), 4.0 * quantile(bins, 0.5)), 1e-6);
+#else
+        gs_cap = 1e30;
+#endif
+    }
+    GroupMemoryBarrierWithGroupSync();
+    float cap = gs_cap;
     float3 sum = 0;
-    for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
+    for (uint j = gi; j < CELLS; j += 64u) {
+        float3 c = cells[j].rgb;
+        float l = dot(c, LUMA);
+        float k = l > cap ? cap / l : 1.0;
+        cells[j] = float4(c * k, 1.0 / k);
+        sum += c * k;
+    }
+    gs_part[gi] = sum;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint d = 32u; d > 0u; d >>= 1u) {
+        if (gi < d) gs_part[gi] += gs_part[gi + d];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (gi != 0u) return;
     float4 was = cells[CELLS];
-    float3 now = sum / CELLS;
-    cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 1.0);
+    float3 now = gs_part[0] / CELLS;
+    float a = max(dot(now, LUMA), 1e-5), b = max(dot(was.rgb, LUMA), 1e-5);
+    // A change of more than `jump` times either way is a new room, not a
+    // lamp: the mean snaps to it instead of the four-times-slower rise.
+    bool jumped = jump > 0.0 && max(a / b, b / a) > jump;
+#if CAP
+    // Rises are followed four times slower than falls: night lights coming
+    // into view do not pump the scene.
+    float share = a > b ? 1.0 - pow(max(1.0 - follow, 1e-6), 0.25) : follow;
+#else
+    float share = follow;
+#endif
+    // Its fourth part: seconds since the light around last jumped (from
+    // 0.001; 0: nothing kept yet).
+    float age = was.a > 0.0 && !jumped ? was.a + dt : 0.001;
+    float3 slow = was.a > 0.0 ? lerp(was.rgb, now, jumped ? 1.0 : share) : now;
+    cells[CELLS] = float4(slow, age);
+#if CAP
+    // The cells as they are now, brighter than the slow mean, are scaled down
+    // to it (`gather`): the light rises as the slow mean does, and falls at once.
+    stats.Store(SCALE_AT, asuint(min(1.0, max(dot(slow, LUMA), 1e-9) / a)));
+#else
+    // No cell is above another, so `gather` has nothing to scale down to.
+    stats.Store(SCALE_AT, asuint(1.0));
+#endif
 }
 #endif
 
@@ -414,9 +577,13 @@ void gather(uint3 at : SV_DispatchThreadID) {
     float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
     for (uint i = 0; i < CELLS; i++) {
         float4 c = cells[CELLS + 1 + i];
-        float3 L = cells[i].rgb;
+        float4 cell = cells[i];
         float3 d = c.xyz - p;
         float dd = dot(d, d);
+        // What a bright cell has above the others' (`mean`) lights only what
+        // is near it (capped at 4x excess so single bright signs don't blow out
+        // adjacent surfaces).
+        float3 L = cell.rgb * (1.0 + min(max(cell.a - 1.0, 0.0), 4.0) * r2 / (dd + r2));
         float w = c.w / (dd + r2);
         float3 dir = d / sqrt(dd + 0.25 * r2);
         whole += w;
@@ -426,9 +593,13 @@ void gather(uint3 at : SV_DispatchThreadID) {
         green += w * L.g * dir;
         blue += w * L.b * dir;
     }
+    // Scaled to the slow mean while the light rises (`mean`; 0: not yet written).
+    float scale = asfloat(stats.Load(SCALE_AT));
+    scale = scale > 0.0 && scale <= 1.0 ? scale : 1.0;
     whole = max(whole, 1e-6);
-    light /= whole;
     toward /= whole;
+    whole /= scale;
+    light /= whole;
     uint at0 = (at.y * PX + at.x) * 3;
     points[at0] = float4(red / whole - light.r * toward, light.r);
     points[at0 + 1] = float4(green / whole - light.g * toward, light.g);
@@ -662,15 +833,27 @@ void raise(uint3 at : SV_DispatchThreadID) {
 "#;
 
 /// The passes' root constants (the `Set` cbuffer of [`SOURCE`]), and the
-/// places in them of the band's top and floor (`most`, `least`).
-const WORDS: usize = 14;
+/// places in them of the band's top and floor (`most`, `least`), of the
+/// jump factor and of the seconds since the last keeping. The first
+/// fourteen words are ours as they were; `jump` and `dt` are appended after
+/// them (upstream keeps the two at 12 and 14, where our `chroma_scrub` and
+/// `least` are: nothing already written moves to make room).
+const WORDS: usize = 16;
 const MOST: usize = 9;
+const CHROMA: usize = 12;
 const LEAST: usize = 13;
+const JUMP: usize = 14;
+const DT: usize = 15;
 
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
 const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
+/// Bytes of the `stats` buffer: the shader's `SCALE_AT` (200, then four
+/// bytes of scale) fits, and the size is the upstream one (which keeps a
+/// light probe's sums in the first 16 bytes; we have no light probe, so the
+/// whole buffer is the estimate's).
+const STATS_BYTES: u64 = 256;
 
 struct Pass {
     root: ID3D12RootSignature,
@@ -685,6 +868,8 @@ struct Pass {
     bound: Option<ID3D12PipelineState>,
     cells: ID3D12Resource,
     points: ID3D12Resource,
+    /// The scale `mean` leaves for `gather` (`SCALE_AT` in the shader).
+    stats: ID3D12Resource,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Pass {}
@@ -693,8 +878,9 @@ unsafe impl Sync for Pass {}
 
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
+    let cap = u8::from(cap_on());
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
+        let code = crate::host::compile(&format!("#define {part}\n#define CAP {cap}\n{SOURCE}"), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {
@@ -731,6 +917,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         bound,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
+        stats: made(STATS_BYTES)?,
     })
 }
 
@@ -1070,6 +1257,7 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
     });
     list.keep(&pass.cells);
     list.keep(&pass.points);
+    list.keep(&pass.stats);
     let gathered = if GATHERED.load(Ordering::Relaxed) { 1.0f32 } else { 0.0 };
     let mut words = [0u32; 12];
     for (to, v) in words.iter_mut().zip([share, sky, gathered]) {
@@ -1088,6 +1276,7 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+        l.SetComputeRootUnorderedAccessView(5, pass.stats.GetGPUVirtualAddress());
         l.SetPipelineState(bound);
         l.Dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
         uav_barrier(l);
@@ -1133,6 +1322,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     }
     list.keep(&pass.cells);
     list.keep(&pass.points);
+    list.keep(&pass.stats);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
     let mut words = [0u32; WORDS];
@@ -1146,8 +1336,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[MOST] = most.to_bits();
     words[10] = air().to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
-    words[12] = u32::from(chroma_scrub());
+    words[CHROMA] = u32::from(chroma_scrub());
     words[LEAST] = least.to_bits();
+    words[JUMP] = jump().to_bits();
+    words[DT] = (frame_ms(role) / 1000.0).to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -1160,6 +1352,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+        l.SetComputeRootUnorderedAccessView(5, pass.stats.GetGPUVirtualAddress());
         let run = |pso: &ID3D12PipelineState, x, y, z| {
             l.SetPipelineState(pso);
             l.Dispatch(x, y, z);
@@ -1213,9 +1406,16 @@ mod tests {
         ];
         for (part, entry) in passes {
             let code = crate::host::compile(&format!("#define {part}
+#define CAP 1
 {SOURCE}"), entry, s!("cs_5_1"));
             assert!(code.is_ok(), "{part}: {:?}", code.err());
         }
+        // The switch's other spelling: the mean before the cap
+        // (`LVINUX_AMBIENT_CAP=0`).
+        let code = crate::host::compile(&format!("#define KEEP
+#define CAP 0
+{SOURCE}"), s!("mean"), s!("cs_5_1"));
+        assert!(code.is_ok(), "mean (LVINUX_AMBIENT_CAP=0): {:?}", code.err());
     }
 
     #[test]
@@ -1254,6 +1454,22 @@ mod tests {
         ] {
             assert!(!neutral_image(Role::Resolve, &bad));
         }
+    }
+
+    /// A keeping's gap: the same millisecond is 1, the first keeping and a
+    /// pause over a second are a 30 fps frame (33 ms), and anything between
+    /// is the measured gap. Sabotage: drop the `0` arm and a same-ms second
+    /// ask measures nothing; drop the `> 1000` arm and a stutter after a
+    /// pause enters the mean as its full length.
+    #[test]
+    fn a_keeping_measures_the_gap_since_the_last() {
+        assert_eq!(frame_dt(5, 5), 1.0);
+        assert_eq!(frame_dt(0, 0), 1.0);
+        assert_eq!(frame_dt(1_000, 0), 33.0);
+        assert_eq!(frame_dt(1_001, 0), 33.0);
+        assert_eq!(frame_dt(10_000, 8_000), 33.0);
+        assert_eq!(frame_dt(1_050, 1_000), 50.0);
+        assert_eq!(frame_dt(1_016, 1_000), 16.0);
     }
 
     #[test]
@@ -1424,6 +1640,229 @@ mod tests {
             block.split(';').map(str::trim).filter(|d| !d.is_empty()).map(|d| d.rsplit(' ').next().unwrap_or(d)).collect();
         assert_eq!(names.len(), WORDS, "{names:?}");
         assert_eq!((names[MOST], names[LEAST]), ("most", "least"), "{names:?}");
+        assert_eq!(names[CHROMA], "chroma_scrub", "{names:?}");
+        assert_eq!((names[JUMP], names[DT]), ("jump", "dt"), "{names:?}");
+    }
+
+    /// The octaves [`SOURCE`] tallies brightness in (`BINS`, 0: black, below
+    /// 2^-16; the last from 2^15).
+    const BINS: usize = 32;
+
+    /// [`SOURCE`]'s `octave`, in Rust: which bin a brightness is tallied in.
+    fn octave(l: f32) -> usize {
+        if l < (-16.0f32).exp2() {
+            0
+        } else {
+            (l.log2().floor() + 17.0).clamp(1.0, (BINS - 1) as f32) as usize
+        }
+    }
+
+    /// [`SOURCE`]'s `quantile`, in Rust: the brightness below which `share`
+    /// of the cells tallied by octaves is, within the octave by the share
+    /// below it.
+    fn quantile(bins: &[u32; BINS], share: f32) -> f32 {
+        let all: u32 = bins.iter().sum();
+        let middle = all as f32 * share;
+        let mut before = 0.0f32;
+        for (j, &count) in bins.iter().enumerate() {
+            let n = count as f32;
+            if n > 0.0 && before + n >= middle {
+                return if j == 0 { 0.0 } else { ((j as f32 - 17.0) + ((middle - before) / n).clamp(0.0, 1.0)).exp2() };
+            }
+            before += n;
+        }
+        0.0
+    }
+
+    /// `mean`'s cap: four times the middle brightness or the tenth
+    /// brightest, whichever is more (and never nothing).
+    fn cap(bins: &[u32; BINS]) -> f32 {
+        (4.0 * quantile(bins, 0.5)).max(quantile(bins, 0.9)).max(1e-6)
+    }
+
+    /// The octaves begin at black and double: a brightness at an octave's
+    /// floor lands on that octave, one above the last lands on the last.
+    #[test]
+    fn the_octaves_start_at_black_and_double() {
+        assert_eq!(octave(0.0), 0);
+        assert_eq!(octave((-17.0f32).exp2()), 0);
+        assert_eq!(octave((-16.0f32).exp2()), 1);
+        assert_eq!(octave(0.75), 16);
+        assert_eq!(octave(1.0), 17);
+        assert_eq!(octave(40_000.0), BINS - 1);
+    }
+
+    /// A tally in one octave caps at four medians; spread over three, the
+    /// tenth brightest (the 0.9 quantile) is above that and caps instead.
+    #[test]
+    fn the_cap_is_four_medians_or_the_ninth_decile() {
+        let mut bins = [0u32; BINS];
+        bins[17] = CELLS as u32;
+        // The middle lands half way through the octave: 2^0.5; the ninth
+        // decile at 2^0.9, under four medians.
+        assert!((quantile(&bins, 0.5) - 0.5f32.exp2()).abs() < 1e-6);
+        assert!((quantile(&bins, 0.9) - 0.9f32.exp2()).abs() < 1e-6);
+        assert!((cap(&bins) - 4.0 * 0.5f32.exp2()).abs() < 1e-5, "cap {}", cap(&bins));
+        // 1,000 cells of 0.5..1, 1,000 of 2..4 and 304 of 8..16: the middle
+        // is 2^1.152, four of them 8.888; the ninth decile is 2^3.242,
+        // 9.46, and caps.
+        let mut bins = [0u32; BINS];
+        bins[16] = 1000;
+        bins[18] = 1000;
+        bins[20] = 304;
+        assert!((quantile(&bins, 0.5) - 2.0f32.powf(1.152)).abs() < 1e-3);
+        assert!((quantile(&bins, 0.9) - 2.0f32.powf(3.2421)).abs() < 1e-2);
+        assert!((cap(&bins) - 2.0f32.powf(3.2421)).abs() < 1e-2, "cap {}", cap(&bins));
+    }
+
+    /// One lamp among 2,303 dark cells: the cap stays at four medians of the
+    /// dark cells, and the lamp counts for no more than the cap in the mean
+    /// (where the plain sum / CELLS counted all 10,000 of it).
+    #[test]
+    fn a_bright_cell_lights_only_its_surroundings() {
+        let mut bins = [0u32; BINS];
+        bins[10] = CELLS as u32 - 1;
+        bins[30] = 1;
+        let dark = (10.0f32 - 17.0).exp2();
+        // The middle lands half way through the dark octave: 2^-6.4998.
+        let expected = 4.0 * (10.0f32 - 17.0 + 0.5).exp2();
+        assert!((cap(&bins) - expected).abs() < 1e-5, "cap {}", cap(&bins));
+        assert!(cap(&bins) < 0.05, "cap {}", cap(&bins));
+        let lamp = 10_000.0f32;
+        assert!(lamp > 200_000.0 * cap(&bins));
+        let capped = ((CELLS as f32 - 1.0) * dark + cap(&bins)) / CELLS as f32;
+        let uncapped = ((CELLS as f32 - 1.0) * dark + lamp) / CELLS as f32;
+        assert!(uncapped > 500.0 * capped, "capped {capped}, uncapped {uncapped}");
+    }
+
+    /// `LVINUX_AMBIENT_CAP=0`: the mean as it was before the cap — every cell
+    /// counts whole, a rise follows `follow` and the scale is 1 — where on
+    /// or unset ([`cap_on`]) a lamp is held at four medians and a rise is
+    /// four times slower.
+    #[test]
+    fn the_cap_switch_removes_the_cap_and_the_slow_rise() {
+        let mut bins = [0u32; BINS];
+        bins[10] = CELLS as u32 - 1;
+        bins[30] = 1;
+        let dark = (10.0f32 - 17.0).exp2();
+        let mean = |capped: bool| {
+            let top = if capped { cap(&bins) } else { f32::INFINITY };
+            ((CELLS as f32 - 1.0) * dark + 10_000.0f32.min(top)) / CELLS as f32
+        };
+        assert!((mean(true) - 0.0078283).abs() < 1e-6, "capped {}", mean(true));
+        assert!((mean(false) - 4.348_087).abs() < 1e-4, "uncapped {}", mean(false));
+        let follow = 0.04f32;
+        let share = |a: f32, b: f32, capped: bool| {
+            if capped && a > b { 1.0 - (1.0 - follow).max(1e-6).powf(0.25) } else { follow }
+        };
+        assert!((share(2.0, 1.0, true) - 0.010154).abs() < 1e-5, "rise {}", share(2.0, 1.0, true));
+        assert_eq!(share(2.0, 1.0, false), follow);
+        // The shader carries both spellings: the cap's path under `CAP` and
+        // the mean before it under `#else`.
+        for line in [
+            "#if CAP",
+            "#else",
+            "gs_cap = 1e30",
+            "float share = follow;",
+            "stats.Store(SCALE_AT, asuint(1.0));",
+        ] {
+            assert!(SOURCE.contains(line), "the shader lacks {line:?}");
+        }
+    }
+
+    /// `mean`'s adaptation: falls at `follow`, rises four times slower.
+    #[test]
+    fn rises_are_followed_four_times_slower_than_falls() {
+        let follow = 0.04f32;
+        let share = |a: f32, b: f32| if a > b { 1.0 - (1.0 - follow).max(1e-6).powf(0.25) } else { follow };
+        let rise = share(2.0, 1.0);
+        assert!((rise - 0.010154).abs() < 1e-5, "rise {rise}");
+        assert!(rise < follow / 3.9 && rise > follow / 4.1, "rise {rise}");
+        assert_eq!(share(1.0, 2.0), follow);
+        assert_eq!(share(1.0, 1.0), follow);
+    }
+
+    /// `mean`'s adaptation of the slow mean, in Rust: a rise four times
+    /// slower than a fall, and a change beyond `jump` either way taken at
+    /// once as a new room (the age restarts).
+    fn adapt(was: f32, age: f32, now: f32, follow: f32, jump: f32, dt: f32) -> (f32, f32) {
+        let a = now.max(1e-5);
+        let b = was.max(1e-5);
+        let jumped = jump > 0.0 && (a / b).max(b / a) > jump;
+        let share = if a > b { 1.0 - (1.0 - follow).max(1e-6).powf(0.25) } else { follow };
+        let slow = if age > 0.0 { was + (now - was) * if jumped { 1.0 } else { share } } else { now };
+        let age = if age > 0.0 && !jumped { age + dt } else { 0.001 };
+        (slow, age)
+    }
+
+    /// A scene cut (the light around ten times brighter or darker) snaps the
+    /// slow mean at once and restarts its age; a change under the jump
+    /// factor waits for the four-times-slower rise, as before.
+    #[test]
+    fn a_scene_cut_snaps_the_mean_instead_of_the_four_times_rise() {
+        let follow = 0.04f32;
+        let dt = 1.0 / 30.0;
+        let share = 1.0 - (1.0 - follow).max(1e-6).powf(0.25);
+        // Kept at 0.1 for half a second, the next keeping is 1.0: ten times,
+        // over the factor of 3.
+        let (slow, age) = adapt(0.1, 0.5, 1.0, follow, 3.0, dt);
+        assert!((slow - 1.0).abs() < 1e-6, "the mean snapped: {slow}");
+        assert_eq!(age, 0.001, "the age restarted");
+        // The same cut with the jump off: the four-times-slower rise, the
+        // age running on.
+        let (crept, aged) = adapt(0.1, 0.5, 1.0, follow, 0.0, dt);
+        assert!((crept - (0.1 + 0.9 * share)).abs() < 1e-6, "crept {crept}");
+        assert!((aged - (0.5 + dt)).abs() < 1e-6, "age {aged}");
+        // A change under the factor (twice) is a lamp, not a new room.
+        let (lit, aged) = adapt(0.5, 0.2, 1.0, follow, 3.0, dt);
+        assert!((lit - (0.5 + 0.5 * share)).abs() < 1e-6, "lit {lit}");
+        assert!((aged - (0.2 + dt)).abs() < 1e-6, "age {aged}");
+        // A cut down snaps too.
+        let (dark, _) = adapt(1.0, 0.5, 0.1, follow, 3.0, dt);
+        assert!((dark - 0.1).abs() < 1e-6, "dark {dark}");
+        // `LVINUX_AMBIENT_JUMP`: unset and unparsable 3, 0 none.
+        assert_eq!(parse_jump(""), 3.0);
+        assert_eq!(parse_jump("0"), 0.0);
+        assert_eq!(parse_jump("2.5"), 2.5);
+        assert_eq!(parse_jump("-1"), 3.0);
+        assert_eq!(parse_jump("x"), 3.0);
+        // And the shader carries the same words and formula.
+        for line in [
+            "float jump; float dt;",
+            "bool jumped = jump > 0.0 && max(a / b, b / a) > jump",
+            "was.a > 0.0 && !jumped ? was.a + dt : 0.001",
+            "lerp(was.rgb, now, jumped ? 1.0 : share)",
+            "cells[CELLS] = float4(slow, age)",
+        ] {
+            assert!(SOURCE.contains(line), "the shader lacks {line:?}");
+        }
+    }
+
+    /// [`SOURCE`] carries the cap, the per-cell excess, the slower rise and
+    /// the scale, the `stats` buffer is big enough for `SCALE_AT`, and the
+    /// root signature binds it as `u3`.
+    #[test]
+    fn the_shader_carries_the_cap_the_excess_and_the_scale() {
+        for line in [
+            "uint octave(float l)",
+            "float quantile(uint bins[BINS], float share)",
+            "gs_bins[octave(dot(cells[i].rgb, LUMA))]",
+            "4.0 * quantile(bins, 0.5)",
+            "quantile(bins, 0.9)",
+            "cells[j] = float4(c * k, 1.0 / k)",
+            "float share = a > b ? 1.0 - pow(max(1.0 - follow, 1e-6), 0.25) : follow",
+            "stats.Store(SCALE_AT",
+            "float scale = asfloat(stats.Load(SCALE_AT))",
+            "cell.rgb * (1.0 + min(max(cell.a - 1.0, 0.0), 4.0) * r2 / (dd + r2))",
+            "UAV(u3)",
+        ] {
+            assert!(SOURCE.contains(line), "the shader lacks {line:?}");
+        }
+        let at: u64 = 200;
+        assert!(SOURCE.contains(&format!("#define BINS {BINS}")));
+        assert!(SOURCE.contains(&format!("#define SCALE_AT {at}")));
+        assert_eq!(STATS_BYTES, 256);
+        assert!(at + 4 <= STATS_BYTES, "the scale fits in {} bytes", STATS_BYTES);
     }
 
     #[test]
@@ -1815,7 +2254,7 @@ mod tests {
                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     )]);
 
-                    // RS: RootConstants(14, b0), SRV(t0)=depth, UAV(u0)=light, UAV(u1)=cells, UAV(u2)=points.
+                    // RS: RootConstants(16, b0), SRV(t0)=depth, UAV(u0)=light, UAV(u1)=cells, UAV(u2)=points.
                     let mut words = [0u32; WORDS];
                     words[0] = 1.0f32.to_bits(); // level
                     words[1] = 0.0f32.to_bits(); // constant
@@ -1829,7 +2268,7 @@ mod tests {
                     words[9] = 4.0f32.to_bits(); // most
                     words[10] = 0.0f32.to_bits(); // air
                     words[11] = 0.0f32.to_bits(); // once
-                    words[12] = u32::from(scrub_on); // chroma_scrub
+                    words[CHROMA] = u32::from(scrub_on); // chroma_scrub
                     words[LEAST] = 1.0f32.to_bits(); // least (without rays)
 
                     list.SetDescriptorHeaps(&[Some(heap.clone())]);
@@ -1840,6 +2279,7 @@ mod tests {
                     list.SetComputeRootDescriptorTable(2, gpu1);
                     list.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
                     list.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+                    list.SetComputeRootUnorderedAccessView(5, pass.stats.GetGPUVirtualAddress());
                     list.Dispatch(2, 1, 1);
 
                     crate::barstat::rb(list, &[transition(

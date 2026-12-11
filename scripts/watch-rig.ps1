@@ -13,8 +13,10 @@ param([string]$StateFile = '', [int]$ReportEvery = 60, [int]$MaxMinutes = 0)
 $ErrorActionPreference = 'SilentlyContinue'
 try { (Get-Process -Id $PID).PriorityClass = 'BelowNormal' } catch { }
 $vhome = if ($env:LVINUX_HOME) { $env:LVINUX_HOME } else { Join-Path $env:LOCALAPPDATA 'lvinux' }
+. (Join-Path $PSScriptRoot 'crash-record.ps1')
 $logsDir = Join-Path $vhome 'logs'
-$cacheDir = if ($env:LVINUX_CACHE_DIR) { $env:LVINUX_CACHE_DIR } else { Join-Path $vhome 'cache' }
+# The runtime's cache root: LVINUX_CACHE_DIR, else lvinux.toml's cache_dir, else <LVINUX_HOME>\cache.
+$cacheDir = Get-LvinuxCacheDir $vhome
 $inv = [Globalization.CultureInfo]::InvariantCulture
 # Plain lines when the output is piped (a log, another program); coloured alerts in a console.
 function Emit([string]$s) {
@@ -68,14 +70,8 @@ while ((Get-Date) -lt $deadline) {
         if (-not $goneSince) { $goneSince = Get-Date }
         elseif (((Get-Date) - $goneSince).TotalSeconds -ge 40) {
             # The end: one line with the whole run.
-            $crash = ''
-            if ($s.Log -match '-(\d+)\.log$') {
-                $procId = $Matches[1]
-                foreach ($f in Get-ChildItem (Join-Path $vhome 'data\*\crashes.log')) {
-                    $t = Get-Content -LiteralPath $f.FullName
-                    for ($i = 0; $i -lt $t.Count - 1; $i++) { if ($t[$i] -match "^unix time \d+, process $procId\s*$") { $crash = $t[$i + 1] } }
-                }
-            }
+            # A play-named log joins by pid; a foxhound-named one takes the newest record.
+            $crash = Get-LvinuxCrashRecord -LogPath $s.Log -LvinuxHome $vhome
             $how = if ($crash) { "CRASHED: $crash" } elseif ($s.Suspended) { 'closed normally' } else { 'ended without the normal closing line (crash or killed?)' }
             $med = Pct $fps 0.5; $low = Pct $fps 0.05
             Emit ("GAME ENDED, {0}. Whole run: {1} s in game, rendered fps median {2} / slowest 5% {3}, {4} s under 10 fps; lowest commit free {5:N1} GB; peak game memory {6:N1} GB; peak VRAM {7:N1} GB; max GPU temp {8} C; {9} errors, {10} out-of-memory, {11} memory-pressure warnings; {12} run log(s)" -f `
@@ -101,8 +97,8 @@ while ((Get-Date) -lt $deadline) {
     if ($s.Log -and (Test-Path -LiteralPath $s.Log)) {
         try {
             $fs = [IO.File]::Open($s.Log, 'Open', 'Read', 'ReadWrite')
-            if ($fs.Length -gt $s.Offset) { $logMovedAt = Get-Date }
             if ($fs.Length -gt $s.Offset) {
+                $logMovedAt = Get-Date
                 [void]$fs.Seek([int64]$s.Offset, 'Begin')
                 $sr = New-Object IO.StreamReader($fs)
                 $text = $partial + $sr.ReadToEnd()
@@ -118,8 +114,16 @@ while ((Get-Date) -lt $deadline) {
                             if ($lowRun -eq 15) { Alert 'stall' 'under 10 fps for 15 s in a row (pipelines being made or streaming)' 180 }
                         }
                     }
-                    elseif ($line -match 'host memory pressure.*available_commit_mib=(\d+)') { $s.Pressure++; Alert 'pressure' "the layer reports memory pressure: $($Matches[1]) MB of commit left" }
-                    elseif ($line -match '0x8007000E') { $s.Oom++; Alert 'oom' "out-of-memory errors in the log ($($s.Oom) so far)" 60 }
+                    elseif ($line -match 'host memory pressure' -and $line -notmatch 'cleared') {
+                        # "host memory pressure cleared" is the end of an episode, not another one.
+                        $s.Pressure++
+                        $left = if ($line -match 'available_commit_mib=(\d+)') { "$($Matches[1]) MB of commit left" } else { 'in the log' }
+                        Alert 'pressure' "the layer reports memory pressure: $left"
+                    }
+                    elseif ($line -match '0x8007000E' -and $line -notmatch 'was made once the spares were freed') {
+                        $s.Oom++
+                        Alert 'oom' "out-of-memory errors in the log ($($s.Oom) so far)" 60
+                    }
                     elseif ($line -match '^\S+\s+ERROR\s+(.*)$') { $s.Errors++; $m = $Matches[1]; Alert 'error' ('ERROR in log: ' + $m.Substring(0, [math]::Min(180, $m.Length))) 90 }
                     elseif ($line -match 'DLSS Frame Generation (switched|is on with)|more frames asked than this card') { $m = $line -replace '^\S+\s+\S+\s+', ''; Emit ('frame generation: ' + $m.Substring(0, [math]::Min(160, $m.Length))) }
                     elseif ($line -match 'title suspended; ending the title') { $s.Suspended = $true }

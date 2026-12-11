@@ -402,6 +402,49 @@ impl Module {
         })
     }
 
+    /// Whether `v` is the result of a call of `name`. A value past the
+    /// instructions (only a test can hold one) is not a call.
+    #[cfg(test)]
+    pub(super) fn is_call(&self, v: V, name: &str) -> bool {
+        let V::Inst(i) = v else { return false };
+        let Some(inst) = self.insts.get(i as usize) else {
+            return false;
+        };
+        let Op::Call(f, _) = &inst.op else {
+            return false;
+        };
+        self.funcs.get(*f as usize).is_some_and(|f| f.name == name)
+    }
+
+    /// The operation `v` was made by, with its operands.
+    #[cfg(test)]
+    pub(super) fn bin_operands(&self, v: V) -> Option<(Bin, V, V)> {
+        let V::Inst(i) = v else { return None };
+        match self.insts.get(i as usize)?.op {
+            Op::Bin(op, a, b) => Some((op, a, b)),
+            _ => None,
+        }
+    }
+
+    /// How many comparisons with predicate `pred` the module made (a test's look at a
+    /// computed carry or mask).
+    #[cfg(test)]
+    pub(super) fn cmp_count(&self, pred: u8) -> usize {
+        self.insts
+            .iter()
+            .filter(|i| matches!(&i.op, Op::Cmp(p, _, _) if *p == pred))
+            .count()
+    }
+
+    /// How many binary operations `op` the module made.
+    #[cfg(test)]
+    pub(super) fn bin_count(&self, op: Bin) -> usize {
+        self.insts
+            .iter()
+            .filter(|i| matches!(&i.op, Op::Bin(o, _, _) if *o == op))
+            .count()
+    }
+
     /// Whether `v` is computed from a value masked with `!3` (a test's look at an address).
     #[cfg(test)]
     pub(super) fn clears_low_bits(&self, v: V) -> bool {
@@ -941,6 +984,54 @@ impl Module {
             Op::Select(c, t, f) => Some((c, t, f)),
             _ => None,
         }
+    }
+
+    /// A PHI's incoming `(value, from)` record, for tests of the loop wiring.
+    #[cfg(test)]
+    pub(crate) fn phi_incoming(&self, v: V) -> Option<&[(V, usize)]> {
+        let V::Inst(i) = v else {
+            return None;
+        };
+        match &self.insts.get(i as usize)?.op {
+            Op::Phi(incoming) => Some(incoming.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// A comparison's predicate and operands.
+    #[cfg(test)]
+    pub(crate) fn cmp_operands(&self, v: V) -> Option<(u8, V, V)> {
+        let V::Inst(i) = v else {
+            return None;
+        };
+        match self.insts.get(i as usize)?.op {
+            Op::Cmp(p, a, b) => Some((p, a, b)),
+            _ => None,
+        }
+    }
+
+    /// The block whose PHIs or body hold `v`: an instruction's defining block.
+    #[cfg(test)]
+    pub(crate) fn defining_block(&self, v: V) -> Option<usize> {
+        let V::Inst(i) = v else {
+            return None;
+        };
+        self.blocks
+            .iter()
+            .position(|b| b.phis.contains(&i) || b.body.contains(&i))
+    }
+
+    /// The calls a block's body holds: each call's function name and arguments.
+    #[cfg(test)]
+    pub(crate) fn block_calls(&self, block: usize) -> Vec<(&str, &[V])> {
+        self.blocks[block]
+            .body
+            .iter()
+            .filter_map(|&i| match &self.insts[i as usize].op {
+                Op::Call(f, args) => Some((self.funcs[*f as usize].name.as_str(), args.as_slice())),
+                _ => None,
+            })
+            .collect()
     }
 
     /// The module as bitcode.
@@ -1632,6 +1723,23 @@ mod tests {
         assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 1);
         assert_eq!(signed(-3), 7);
         assert_eq!(signed(2), 4);
+    }
+
+    /// A value that names no instruction (only a test can hold one) is not a
+    /// call: the check reads past the end without panicking.
+    #[test]
+    fn a_stale_value_is_not_a_call() {
+        let mut m = Module::default();
+        let void = m.void();
+        let fty = m.func_ty(void, vec![]);
+        let f = m.function("dx.op.test", fty, Some(Attr::ReadNone), false);
+        let b = m.new_block();
+        let call = m.call(b, f, vec![]);
+        assert!(m.is_call(call, "dx.op.test"));
+        assert!(!m.is_call(call, "dx.op.other"));
+        assert!(!m.is_call(V::Inst(1), "dx.op.test"), "past the instructions");
+        assert!(!m.is_call(V::Inst(u32::MAX), "dx.op.test"));
+        assert!(!m.is_call(V::Const(0), "dx.op.test"));
     }
 
     /// A structured shader's shape: `stages` if/else diamonds in a row, each

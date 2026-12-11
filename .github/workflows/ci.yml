@@ -31,3 +31,32 @@ jobs:
       # Includes xtask's repository_passes_policy, the asset-policy check.
       - name: Tests
         run: cargo test --workspace --locked
+      # The launcher suite in scripts/tests: a compiled stand-in lvinux.exe plays the game's part,
+      # so no title and no GPU are needed. It covers play-rig/watch-rig, the crash-record and
+      # frame-line helpers (scripts/tests/*.Tests.ps1). The tests use the Pester 3/4 `Should Be`
+      # syntax, which Pester 5 removed, so a 3.x/4.x module is selected; the Windows image ships
+      # 3.4.0, and 4.10.1 is installed if a future image drops it.
+      - name: Launcher suite (Pester, no game)
+        shell: powershell
+        timeout-minutes: 20
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pester = Get-Module -ListAvailable Pester |
+            Where-Object { $_.Version -lt [version]'5.0' } |
+            Sort-Object Version -Descending | Select-Object -First 1
+          if (-not $pester) {
+            Set-PSRepository PSGallery -InstallationPolicy Trusted
+            Install-Module Pester -RequiredVersion 4.10.1 -Scope CurrentUser -Force -SkipPublisherCheck
+            $pester = Get-Module -ListAvailable Pester |
+              Where-Object { $_.Version -lt [version]'5.0' } |
+              Sort-Object Version -Descending | Select-Object -First 1
+          }
+          Import-Module $pester.Path
+          Write-Host "Pester $($pester.Version)"
+          $tests = @(Get-ChildItem -Path (Join-Path $PWD 'scripts/tests') -Filter '*.Tests.ps1' | ForEach-Object FullName)
+          # A renamed or moved test must fail here, not leave an empty (green) run behind.
+          foreach ($name in 'play-rig.Tests.ps1', 'bench-frame-line.Tests.ps1') {
+            if (-not ($tests -match [regex]::Escape($name))) { throw "scripts/tests/$name is missing" }
+          }
+          $result = Invoke-Pester -Script $tests -PassThru
+          if ($result.FailedCount -gt 0) { throw "$($result.FailedCount) of $($result.TotalCount) Pester test(s) failed" }

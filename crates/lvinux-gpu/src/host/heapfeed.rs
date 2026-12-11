@@ -33,13 +33,16 @@
 //!
 //! If the COPY queue cannot be made (`CreateCommandQueue` refused; vkd3d
 //! under Proton can refuse it), the copies are recorded for the drawing
-//! queue and run there before the submission's lists: correct, slower
+//! queue and run there before the submission's lists, and the run's rooms and
+//! list retire on a fence signalled behind that run on the same queue — never
+//! ahead of it, which would let the next preparation take a room whose bytes
+//! the run still reads and reset a list still in flight: correct, slower
 //! (§3.7), and counted on the frame line. An upload allocation refused is
 //! counted and its range is not fed; the check (`LVINUX_HEAP_CHECK`) then
 //! reports the list that reads stale bytes.
 
 use super::*;
-use crate::heapfeed::{Place, RESERVED, ROOM, Room, clip, pieces, room_for};
+use crate::heapfeed::{Place, RESERVED, ROOM, Room, clip, pieces, refused, room_for};
 use std::sync::atomic::AtomicU64;
 
 /// `LVINUX_HEAP_FEED=1`: the transport is asked for, read once. With it off
@@ -155,7 +158,8 @@ fn make_feed(device: &ID3D12Device) -> Option<Feed> {
         Err(e) => {
             tracing::warn!(
                 error = %e,
-                "the heap's feed: no copy queue; its copies stay on the drawing queue (correct, slower)"
+                "the heap's feed: no copy queue; its copies run on the drawing queue before the submission's lists, and \
+                 retire on a fence behind them (correct, slower)"
             );
             None
         }
@@ -293,7 +297,11 @@ fn queue(title: u64, at: u64, len: u64) {
     }
     let done = completed(feed);
     match room_for(&mut feed.rooms, len, done, ROOM) {
-        Place::At(upload, offset) => queue_in(feed, upload, offset, at, len, title),
+        Place::At(upload, offset) => {
+            if !queue_in(feed, upload, offset, at, len, title) {
+                refused(&mut feed.rooms, upload, offset);
+            }
+        }
         Place::Want(size) => {
             drop(guard);
             let Some((buffer, data)) = super::host().and_then(|host| host.upload_buffer(size)) else {
@@ -314,13 +322,22 @@ fn queue(title: u64, at: u64, len: u64) {
             });
             feed.uploads.push((buffer, data as usize));
             let upload = feed.rooms.len() - 1;
-            queue_in(feed, upload, 0, at, len, title);
+            if !queue_in(feed, upload, 0, at, len, title) {
+                // A refused copy leaves no room (and no upload buffer)
+                // behind: nothing would fill its bytes and no run would come
+                // to reset them. (The room and its upload were pushed last,
+                // under this lock, so nothing has taken them.)
+                feed.rooms.pop();
+                feed.uploads.pop();
+            }
         }
     }
 }
 
-/// [`queue`]'s take and enqueue into a room already chosen for it.
-fn queue_in(feed: &mut Feed, upload: usize, offset: u64, at: u64, len: u64, title: u64) {
+/// [`queue`]'s take and enqueue into a room already chosen for it. False if
+/// the bytes could not be taken (the copy is refused; the caller gives the
+/// room's bytes back).
+fn queue_in(feed: &mut Feed, upload: usize, offset: u64, at: u64, len: u64, title: u64) -> bool {
     let data = feed.uploads[upload].1 as *mut u8;
     // SAFETY: the room holds `size >= offset + len` (it was taken for this
     // copy), and the source is title memory the title has just announced;
@@ -328,7 +345,7 @@ fn queue_in(feed: &mut Feed, upload: usize, offset: u64, at: u64, len: u64, titl
     let taken = unsafe { crate::safecopy::copy(data.add(offset as usize), title as *const u8, len as usize) };
     if !taken {
         count(REFUSED, 1);
-        return;
+        return false;
     }
     feed.queued.push(Queued {
         upload,
@@ -336,6 +353,7 @@ fn queue_in(feed: &mut Feed, upload: usize, offset: u64, at: u64, len: u64, titl
         at,
         len,
     });
+    true
 }
 
 /// A closed list of the copies queued so far, not sent yet ([`Run::send`]).
@@ -436,10 +454,52 @@ pub(super) unsafe fn prepare(host: &Host) -> Option<Run> {
     }
 }
 
+/// One operation [`Run::send`] performs on the queues, in the order it
+/// performs them ([`steps`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Step {
+    /// The drawing queue signals `drawn` ahead of a copy-queue run: the copy
+    /// queue waits for what the drawing queue had, and the bytes were taken
+    /// while that work still read the same title memory.
+    DrawnAhead,
+    /// The copy queue waits for `drawn`, when the drawing queue has not
+    /// already reached the value.
+    WaitDrawn,
+    /// The run's list on the copy queue.
+    ExecuteCopy,
+    /// The copy queue signals `copied` behind the run, and the drawing queue
+    /// waits for it.
+    CopiedBehind,
+    /// The run's list on the drawing queue itself: the fallback for a device
+    /// that gave no COPY queue.
+    ExecuteDrawing,
+    /// The drawing queue signals `drawn` behind the run: the fallback's
+    /// retirement fence. The same queue runs the signal in order, so its
+    /// value is reached only once the run's copies have run.
+    DrawnBehind,
+}
+
+/// The [`Step`]s of a run's send, in order, by whether it goes on the drawing
+/// queue. One list for [`Run::send`] and its test: with no COPY queue the
+/// run's list goes on the drawing queue and its retirement fence (`drawn`)
+/// is signalled *behind* it, never ahead — a fence reached before the run
+/// executed would let the next `prepare` take a room whose bytes the run
+/// still reads and reset a list still in flight (a room is freed only at the
+/// fence behind its run, `crate::heapfeed::room_for`, and [`RESERVED`] holds
+/// one until its run is sent).
+fn steps(on_drawing: bool) -> &'static [Step] {
+    if on_drawing {
+        &[Step::ExecuteDrawing, Step::DrawnBehind]
+    } else {
+        &[Step::DrawnAhead, Step::WaitDrawn, Step::ExecuteCopy, Step::CopiedBehind]
+    }
+}
+
 impl Run {
     /// Puts the run's copies on the copy queue behind everything on
     /// `drawing` so far, and `drawing` behind them; with no copy queue, runs
-    /// the list on `drawing` itself, before the submission's lists. Called
+    /// the list on `drawing` itself, before the submission's lists, and
+    /// retires its rooms and the list on a fence behind that run. Called
     /// right before the submission's `ExecuteCommandLists`, with nothing
     /// sent to `drawing` in between.
     pub(super) fn send(self, drawing: &ID3D12CommandQueue) {
@@ -459,19 +519,30 @@ impl Run {
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
                 let list: ID3D12CommandList = kept.list.cast()?;
-                feed.drawn_sent += 1;
-                drawing.Signal(&feed.drawn, feed.drawn_sent)?;
-                if on_drawing {
-                    drawing.ExecuteCommandLists(&[Some(list)]);
-                } else {
-                    let queue = feed.queue.as_ref().expect("a copy queue or the drawing path");
-                    if feed.drawn.GetCompletedValue() < feed.drawn_sent {
-                        queue.Wait(&feed.drawn, feed.drawn_sent)?;
+                for step in steps(on_drawing) {
+                    match *step {
+                        Step::DrawnAhead | Step::DrawnBehind => {
+                            feed.drawn_sent += 1;
+                            drawing.Signal(&feed.drawn, feed.drawn_sent)?;
+                        }
+                        Step::WaitDrawn => {
+                            let queue = feed.queue.as_ref().expect("a copy queue or the drawing path");
+                            if feed.drawn.GetCompletedValue() < feed.drawn_sent {
+                                queue.Wait(&feed.drawn, feed.drawn_sent)?;
+                            }
+                        }
+                        Step::ExecuteCopy => {
+                            let queue = feed.queue.as_ref().expect("a copy queue or the drawing path");
+                            queue.ExecuteCommandLists(&[Some(list.clone())]);
+                        }
+                        Step::CopiedBehind => {
+                            let queue = feed.queue.as_ref().expect("a copy queue or the drawing path");
+                            feed.copied_sent += 1;
+                            queue.Signal(&feed.copied, feed.copied_sent)?;
+                            drawing.Wait(&feed.copied, feed.copied_sent)?;
+                        }
+                        Step::ExecuteDrawing => drawing.ExecuteCommandLists(&[Some(list.clone())]),
                     }
-                    queue.ExecuteCommandLists(&[Some(list)]);
-                    feed.copied_sent += 1;
-                    queue.Signal(&feed.copied, feed.copied_sent)?;
-                    drawing.Wait(&feed.copied, feed.copied_sent)?;
                 }
                 Ok(())
             })()
@@ -523,4 +594,41 @@ pub(super) fn line(frames: f64) {
         filled / 1048576.0,
         span as f64 / 1048576.0,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The fallback's retirement fence is signalled behind its
+    /// `ExecuteCommandLists`, never ahead: the drawing queue runs them in
+    /// order, so a fence value reached is a run executed. Signalled ahead (as
+    /// it was), the value is reached as soon as the signal runs while the
+    /// copies are still in flight — the next `prepare` would free the run's
+    /// rooms (`crate::heapfeed::room_for` at a `done` past their `after`) and
+    /// reset a command list still executing. A live timeline cannot be driven
+    /// here: every queue path needs a real `ID3D12CommandQueue`, a device and
+    /// an adapter, and the tests run without one. So the test checks the order
+    /// [`Run::send`] executes, from the same [`steps`] list it walks.
+    ///
+    /// Sabotage: swap the fallback's two steps (signal ahead of the execute)
+    /// and the first assertion fails.
+    #[test]
+    fn a_run_on_the_drawing_queue_retires_behind_its_execute() {
+        let fallback = steps(true);
+        let at = |step: Step| fallback.iter().position(|&s| s == step).expect("the fallback's steps");
+        assert!(
+            at(Step::ExecuteDrawing) < at(Step::DrawnBehind),
+            "the retirement fence is signalled behind the run's execute"
+        );
+        assert!(!fallback.contains(&Step::ExecuteCopy), "the fallback has no copy queue");
+        // The copy-queue path: the copy queue waits for the drawing queue
+        // and the run retires on `copied` behind it (the drawing queue waits
+        // for that), never on `drawn` behind it.
+        let copy = steps(false);
+        let at = |step: Step| copy.iter().position(|&s| s == step).expect("the copy path's steps");
+        assert!(at(Step::DrawnAhead) < at(Step::ExecuteCopy), "the copy queue waits for what the drawing queue had");
+        assert!(at(Step::ExecuteCopy) < at(Step::CopiedBehind), "`copied` is signalled behind the run");
+        assert!(!copy.contains(&Step::DrawnBehind), "a copy-queue run does not retire on `drawn`");
+    }
 }

@@ -251,6 +251,22 @@ fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<()> {
         .with_context(|| format!("publishing {}", path.display()))
 }
 
+/// The stack size for the title's main thread: the image header's
+/// `SizeOfStackReserve`, clamped to a reserve a thread can actually be given.
+///
+/// The header is title data: a malformed one may name any 64-bit value, which
+/// `Builder::stack_size` would pass to the kernel unfiltered, failing the
+/// spawn or reserving the address space. The floor is the platform's own
+/// 1 MiB; the ceiling, 256 MiB, is far above the reserve any real title
+/// names.
+fn stack_bytes(reserve: u64) -> usize {
+    const FLOOR: u64 = 1 << 20;
+    const CEILING: u64 = 256 << 20;
+    // Both bounds fit any supported target's `usize`, so the narrowing is
+    // exact.
+    reserve.clamp(FLOOR, CEILING) as usize
+}
+
 impl LoadedImage {
     pub fn base(&self) -> usize {
         self.module as usize
@@ -414,19 +430,37 @@ impl LoadedImage {
 
     /// Protects and restores each slot on its own: import tables can sit in
     /// sections with different protections (delay-load tables in `.didat`).
+    ///
+    /// Every slot is checked by [`Self::pointer_slot`] first — inside the
+    /// image, 8-byte aligned, in a data section — and the whole write is
+    /// refused if one is not: a malformed `FirstThunk` (zero, in the headers,
+    /// in code) must cost the bind, never the mapped image.
     fn write_slots(&self, slots: &[(u32, usize)]) -> Result<()> {
+        let mut checked = Vec::with_capacity(slots.len());
         for &(rva, address) in slots {
-            let slot = (self.base() + rva as usize) as *mut u64;
+            match self.pointer_slot(rva) {
+                Ok(slot) => checked.push((slot, rva, address)),
+                Err(error) => {
+                    tracing::error!(
+                        slot = format_args!("{rva:#x}"),
+                        %error,
+                        "refusing to bind a malformed import slot"
+                    );
+                    return Err(error.into());
+                }
+            }
+        }
+        for (slot, rva, address) in checked {
             let mut old = 0;
-            // SAFETY: the parser only yields slots inside the image.
+            // SAFETY: `pointer_slot` checked the slot inside the image.
             if unsafe { VirtualProtect(slot as *const c_void, 8, PAGE_READWRITE, &mut old) } == 0 {
                 bail!(
                     "VirtualProtect(IAT slot {rva:#x}) failed: {}",
                     std::io::Error::last_os_error()
                 );
             }
-            // SAFETY: inside the image, now writable, 8-byte aligned by the PE format.
-            unsafe { slot.write_volatile(address as u64) };
+            // SAFETY: inside the image, now writable, 8-byte aligned.
+            unsafe { slot.write_volatile(address) };
             let mut ignored = 0;
             // SAFETY: restoring the protection we just changed.
             unsafe { VirtualProtect(slot as *const c_void, 8, old, &mut ignored) };
@@ -460,15 +494,22 @@ impl LoadedImage {
     /// then `DllMain(DLL_PROCESS_ATTACH)`. From then on it hears of every
     /// thread start and end (see `threads`).
     ///
+    /// The image is registered for thread notices *before* the attach
+    /// notifications run, as the Windows loader has it registered before it
+    /// calls `DllMain`: a thread `DllMain` starts must hear
+    /// `DLL_THREAD_ATTACH` for this image. An attach that fails (DllMain
+    /// returns FALSE) removes the registration again.
+    ///
     /// # Safety
     /// Runs title code. Imports must be bound first, and the DLLs this one
     /// depends on attached.
     pub unsafe fn attach(&self) -> Result<()> {
+        crate::threads::attached(self.base());
         // SAFETY: forwarded from the caller.
         if unsafe { self.notify(DLL_PROCESS_ATTACH, true, std::ptr::null_mut()) } == Some(0) {
+            crate::threads::detached(self.base());
             bail!("DllMain returned FALSE");
         }
-        crate::threads::attached(self.base());
         Ok(())
     }
 
@@ -510,9 +551,10 @@ impl LoadedImage {
     }
 
     /// Starts the title: on a new thread with the stack size from the image
-    /// header, attaches `dlls` in order (see [`Self::attach`]), runs the
-    /// image's TLS callbacks (`DLL_PROCESS_ATTACH`), then its original entry
-    /// point. Returns the thread so the caller can join it.
+    /// header, attaches `dlls` in order (see [`Self::attach`]), registers the
+    /// image for thread notices, runs its TLS callbacks
+    /// (`DLL_PROCESS_ATTACH`), then its original entry point. Returns the
+    /// thread so the caller can join it.
     ///
     /// # Safety
     /// Runs title code. Imports of the image and of `dlls` must be bound.
@@ -523,20 +565,25 @@ impl LoadedImage {
         if self.info.entry_rva == 0 {
             bail!("image has no entry point");
         }
-        let stack = usize::try_from(self.info.stack_reserve)
-            .unwrap_or(usize::MAX)
-            .max(1 << 20);
+        let stack = stack_bytes(self.info.stack_reserve);
         std::thread::Builder::new()
             .name("title-main".into())
             .stack_size(stack)
             .spawn(move || {
+                // This thread runs title code from here: each attach runs a
+                // DLL's TLS callbacks and `DllMain` before the entry point.
+                // A Rust-started thread does not pass `on_thread`'s title
+                // check, so the console's float mode is set here, first.
+                crate::threads::title_float_mode();
                 for (name, dll) in &dlls {
                     // SAFETY: forwarded from the caller of `spawn_main`.
                     unsafe { dll.attach() }.with_context(|| format!("attaching {name}"))?;
                 }
+                // As the Windows loader registers the exe before its TLS
+                // callbacks: a thread one of them starts hears the notices.
+                crate::threads::attached(self.base());
                 // SAFETY: forwarded from the caller of `spawn_main`.
                 unsafe { self.run_tls_callbacks(DLL_PROCESS_ATTACH) };
-                crate::threads::attached(self.base());
                 type Entry = unsafe extern "system" fn(*mut c_void) -> u32;
                 // SAFETY: the entry RVA came from the original image header.
                 let entry: Entry =
@@ -561,7 +608,103 @@ impl LoadedImage {
 
 #[cfg(test)]
 mod tests {
-    use super::is_simple_title_dll_name;
+    use super::{SCN_MEM_EXECUTE, is_simple_title_dll_name, load, stack_bytes};
+
+    #[test]
+    fn a_malformed_stack_reserve_is_clamped() {
+        assert_eq!(stack_bytes(0), 1 << 20, "no reserve at all");
+        assert_eq!(stack_bytes(1), 1 << 20);
+        assert_eq!(stack_bytes(8 << 20), 8 << 20, "a title's own reserve");
+        assert_eq!(stack_bytes(u64::MAX), 256 << 20, "a corrupt header");
+        assert_eq!(stack_bytes((256 << 20) + 1), 256 << 20);
+    }
+
+    /// A crafted `FirstThunk`: a slot the image does not own (the headers, a
+    /// code section, an unaligned offset) must cost the bind, and the
+    /// refusal must come before any page is made writable — the bytes of the
+    /// mapped copy stand in for the image's, so a write costs them.
+    #[test]
+    fn refuses_malformed_import_slots_before_writing_anything() {
+        // Any real DLL whose copy maps: `prepare` strips the imports the OS
+        // would resolve, and `load` maps the copy as a module.
+        let original = std::fs::read(r"C:\Windows\System32\version.dll").unwrap();
+        let prepared = crate::prepare(&original).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let image = load(&prepared, dir.path()).unwrap();
+        let text = image
+            .info
+            .sections
+            .iter()
+            .find(|s| s.characteristics & SCN_MEM_EXECUTE != 0)
+            .expect("an executable section");
+        // SAFETY: the image is mapped, and no title code runs.
+        let header =
+            unsafe { std::slice::from_raw_parts(image.base() as *const u8, 0x100) }.to_vec();
+        // SAFETY: as above; the section is inside the image.
+        let code = unsafe {
+            std::slice::from_raw_parts((image.base() + text.rva as usize) as *const u8, 64)
+        }
+        .to_vec();
+
+        for slot in [0, text.rva, text.rva + 4] {
+            assert!(
+                image.write_slots(&[(slot, 0xdead)]).is_err(),
+                "slot {slot:#x} must be refused"
+            );
+            // SAFETY: as above.
+            unsafe {
+                assert_eq!(
+                    std::slice::from_raw_parts(image.base() as *const u8, 0x100),
+                    header.as_slice(),
+                    "the header must survive the refused bind of {slot:#x}"
+                );
+                assert_eq!(
+                    std::slice::from_raw_parts((image.base() + text.rva as usize) as *const u8, 64),
+                    code.as_slice(),
+                    "the code must survive the refused bind of {slot:#x}"
+                );
+            }
+        }
+
+        // A list whose first slot is valid and whose second is not: the
+        // valid one is the image's own first import slot, in a data section.
+        // A two-pass bind refuses the whole list before writing anything; a
+        // one-pass bind writes the valid slot first and refuses only at the
+        // second. The slot's page stands in for the write.
+        let valid = image
+            .info
+            .imports
+            .first()
+            .and_then(|module| module.entries.first())
+            .expect("the image imports something")
+            .iat_slot_rva;
+        // The control: the slot is one this image can write, so the refusal
+        // below is about the second entry, not the first.
+        // SAFETY: no title code runs; the slot is the image's own.
+        unsafe { image.write_pointer(valid, 0x1234) }.expect("a real import slot");
+        let page = (image.base() + valid as usize) & !0xfff;
+        // SAFETY: the slot is inside the mapped image, and so is its page.
+        let before = unsafe { std::slice::from_raw_parts(page as *const u8, 0x1000) }.to_vec();
+        assert!(
+            image.write_slots(&[(valid, 0xdead), (0, 0xbeef)]).is_err(),
+            "a list whose second slot is malformed must be refused"
+        );
+        // SAFETY: as above.
+        unsafe {
+            assert_eq!(
+                std::slice::from_raw_parts(page as *const u8, 0x1000),
+                before.as_slice(),
+                "a refused bind must not write the slots before the malformed one"
+            );
+            assert_eq!(
+                image.read_pointer(valid).expect("the slot just written"),
+                0x1234,
+                "the valid slot must keep the value it held before the refusal"
+            );
+        }
+        // SAFETY: no title code ran, and no pointer into the image is used.
+        unsafe { image.unload() };
+    }
 
     #[test]
     fn accepts_a_normal_title_dll_name() {

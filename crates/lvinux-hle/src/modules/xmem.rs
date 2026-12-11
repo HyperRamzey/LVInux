@@ -2182,45 +2182,114 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
         let table = page_table();
         pages.iter().map(|page| table.pages.get(page).cloned()).collect()
     };
-    if let Some(i) = (0..n).find(|&i| slices[i].is_none()) {
-        tracing::warn!(page = pages[i], "XMemMapPhysicalPages: unknown page, nothing changed");
-        return std::ptr::null_mut();
+    // Every page number is known before the destination is touched, so the
+    // unknown-page failure changes nothing. The owned slices make every
+    // later step infallible but the host's own mapping below.
+    let mut known: Vec<Slice> = Vec::with_capacity(n);
+    for (k, slice) in slices.iter().enumerate() {
+        match slice {
+            Some(slice) => known.push(slice.clone()),
+            None => {
+                tracing::warn!(page = pages[k], "XMemMapPhysicalPages: unknown page, nothing changed");
+                return std::ptr::null_mut();
+            }
+        }
     }
+    // What the destination shows now, for the put-back a host failure owes
+    // it: a title keeps what its buffer showed on a remap that failed.
+    let old: Vec<Option<Slice>> = (0..n).map(|k| physical.slice_at(base + k * PAGE)).collect();
     unmap(&mut physical, base, n * PAGE);
     let mut i = 0;
     while i < n {
-        let Some(first) = slices[i].clone() else {
-            tracing::warn!(page = pages[i], "XMemMapPhysicalPages: unknown page");
-            return std::ptr::null_mut();
-        };
+        let first = known[i].clone();
         // One view per run of consecutive slices of one section, where the
         // whole run is this call's to take ([`place_run`]); else a view a
         // page. A run that spans placeholders of its own (a page of it was
         // unmapped before) cannot be one view: mapped page by page rather
         // than failing the call with part of it changed.
-        let run = 1 + slices[i + 1..]
+        let run = 1 + known[i + 1..]
             .iter()
             .zip(1..)
-            .take_while(|&(slice, k)| {
-                slice.as_ref().is_some_and(|s| {
-                    Arc::ptr_eq(&s.section, &first.section) && s.index == first.index + k
-                })
-            })
+            .take_while(|&(slice, k)| Arc::ptr_eq(&slice.section, &first.section) && slice.index == first.index + k)
             .count();
-        let mut consecutive = Vec::with_capacity(run);
-        for (k, slice) in slices[i..i + run].iter().enumerate() {
-            let Some(slice) = slice.clone() else {
-                tracing::warn!(page = pages[i + k], "XMemMapPhysicalPages: unknown page");
-                return std::ptr::null_mut();
-            };
-            consecutive.push(slice);
-        }
-        if !place_run(&mut physical, base + i * PAGE, &consecutive, lazy.then_some(Soft::NotedPool)) {
+        if !place_run(&mut physical, base + i * PAGE, &known[i..i + run], lazy.then_some(Soft::NotedPool)) {
+            // What the host refused, before the put-back's own calls replace
+            // the error a caller would read.
+            let error = std::io::Error::last_os_error();
+            let restored = put_back(&mut physical, base, &old);
+            tracing::warn!(
+                address = format_args!("{base:#x}"),
+                pages = n,
+                restored,
+                error = %error,
+                "mapping physical pages failed; the destination's old pages were put back"
+            );
             return std::ptr::null_mut();
         }
         i += run;
     }
     address
+}
+
+/// Puts back what `[base, base + old.len() * PAGE)` showed before a remap
+/// that failed after [`unmap`] took it away: the old slices over runs of
+/// consecutive pages, a page at a time where a run cannot be one view.
+/// Whether every run went back and every view the rollback took went away
+/// (a host failure under the one that caused the remap may refuse one;
+/// [`put_back_said`] says so).
+fn put_back(physical: &mut Physical, base: usize, old: &[Option<Slice>]) -> bool {
+    let mut restored = unmap_went(physical, base, old.len() * PAGE);
+    let mut i = 0;
+    while i < old.len() {
+        let Some(first) = old[i].clone() else {
+            i += 1;
+            continue;
+        };
+        let run = 1 + old[i + 1..]
+            .iter()
+            .zip(1..)
+            .take_while(|&(slice, k)| {
+                slice.as_ref().is_some_and(|s| Arc::ptr_eq(&s.section, &first.section) && s.index == first.index + k)
+            })
+            .count();
+        let consecutive: Vec<Slice> = old[i..i + run].iter().flatten().cloned().collect();
+        restored &= place_run(physical, base + i * PAGE, &consecutive, None);
+        i += run;
+    }
+    restored
+}
+
+/// [`put_back`] after a failed copy, saying a put-back the host itself
+/// refused: pages that showed a view are placeholders now, the one failure
+/// state that faults on the title's next access (a failed mapping is
+/// otherwise silent).
+fn put_back_said(physical: &mut Physical, base: usize, old: &[Option<Slice>]) {
+    if !put_back(physical, base, old) {
+        tracing::warn!(
+            address = format_args!("{base:#x}"),
+            pages = old.len(),
+            "a failed copy's put-back was refused; the destination is part restored"
+        );
+    }
+}
+
+/// What `[at, at + len)` shows now, one entry a page: the state [`put_back`]
+/// puts back if a change of it fails partway.
+fn snapshot(physical: &Physical, at: usize, len: usize) -> Vec<Option<Slice>> {
+    (0..len).step_by(PAGE).map(|k| physical.slice_at(at + k)).collect()
+}
+
+/// Puts back what a change took from the pages in `at` and `old` (each
+/// address and what it showed), a page at a time: for a caller whose change
+/// failed partway and whose pages are not one range. Whether every page
+/// went back (a host failure under the one that caused the change may
+/// refuse one; the caller says so).
+fn restore_pages(physical: &mut Physical, at: &[usize], old: &[Option<Slice>]) -> bool {
+    let mut restored = true;
+    for (at, old) in at.iter().zip(old) {
+        restored &= put_back(physical, *at, std::slice::from_ref(old));
+    }
+    restored
 }
 
 /// One page at each address; null `pages`, or a page number 0, unmaps
@@ -2234,6 +2303,17 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         return 0;
     }
     lift_thread();
+    // What is unmapped leaves the ray tracing's tables once, at the end, not
+    // once a page: in a load the title's streaming thread spent a third of
+    // its time walking them (xperf, RTX 4080, upstream `6bd653a`), as
+    // [`map_aliases`] does. `LVINUX_HW_RT_FREED_GATHERED=0` restores the
+    // walk per page.
+    lvinux_gpu::title_memory_freed_gathered(|| scatter_pages(addresses, n, pages))
+}
+
+/// [`XMemMapPhysicalPagesScatter`], within
+/// `lvinux_gpu::title_memory_freed_gathered`.
+fn scatter_pages(addresses: *const *mut c_void, n: usize, pages: *const usize) -> BOOL {
     if side_by_side() > 1 && n > 1 {
         // Read before any lock is taken, as in `XMemMapPhysicalPages`.
         let wanted: Vec<(usize, usize)> = (0..n)
@@ -2305,29 +2385,33 @@ fn alias_held(physical: &mut Physical, to: usize, from: usize, len: usize, runs_
         remap_saved(len.div_ceil(PAGE));
         return true;
     }
+    // An unmap has nothing after it that can fail: nothing to put back.
+    if from == 0 {
+        unmap(physical, to, len);
+        return true;
+    }
     // Every source page is looked at before the destination is touched:
     // `unmap` takes whole views away, so a source range that overlaps the
     // destination lost its pages with it, and a source page that is not
     // mapped physical memory left the destination a hole. The slices keep
     // their sections alive meanwhile.
     let mut slices = Vec::with_capacity(len / PAGE);
-    if from != 0 {
-        for k in (0..len).step_by(PAGE) {
-            let Some(slice) = physical.slice_at(from + k) else {
-                return false;
-            };
-            slices.push(slice);
-        }
+    for k in (0..len).step_by(PAGE) {
+        let Some(slice) = physical.slice_at(from + k) else {
+            return false;
+        };
+        slices.push(slice);
     }
+    // What the destination shows, for the put-back a host failure owes it:
+    // not left a hole where it showed a page.
+    let old = snapshot(physical, to, len);
     unmap(physical, to, len);
-    if from == 0 {
-        return true;
-    }
     // A range mapped onto itself (shifted) is mapped page by page from the
     // pages looked at above.
     if to < from + len && from < to + len {
         for (k, slice) in slices.into_iter().enumerate() {
             if !place(physical, to + k * PAGE, PAGE, slice, lazy) {
+                put_back_said(physical, to, &old);
                 return false;
             }
         }
@@ -2341,7 +2425,11 @@ fn alias_held(physical: &mut Physical, to: usize, from: usize, len: usize, runs_
         if super::dstorage::stream_log::on() {
             MAPPING[15].fetch_add(1, Ordering::Relaxed);
         }
-        return place(physical, to, PAGE, slice, lazy);
+        if !place(physical, to, PAGE, slice, lazy) {
+            put_back_said(physical, to, &old);
+            return false;
+        }
+        return true;
     }
     let runs = runs_of(&slices);
     if super::dstorage::stream_log::on() {
@@ -2356,6 +2444,7 @@ fn alias_held(physical: &mut Physical, to: usize, from: usize, len: usize, runs_
         let mut k = 0;
         for run in runs {
             if !place_run(physical, to + k * PAGE, &slices[k..k + run], lazy) {
+                put_back_said(physical, to, &old);
                 return false;
             }
             k += run;
@@ -2364,6 +2453,7 @@ fn alias_held(physical: &mut Physical, to: usize, from: usize, len: usize, runs_
     }
     for (k, slice) in slices.into_iter().enumerate() {
         if !place(physical, to + k * PAGE, PAGE, slice, lazy) {
+            put_back_said(physical, to, &old);
             return false;
         }
     }
@@ -2477,6 +2567,17 @@ fn run_cover(physical: &Physical, base: usize, len: usize) -> RunCover {
     RunCover::Tiled
 }
 
+/// A test's one-shot refusal of the run placed at `base`: the host-failure
+/// path of [`map_pages`] (and the rollback it owes its caller) has no other
+/// way to be reached. Zero: off; set by the test, cleared by its one hit.
+#[cfg(test)]
+static FAIL_PLACE_AT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+fn fail_place_once(base: usize) -> bool {
+    base != 0 && FAIL_PLACE_AT.compare_exchange(base, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+}
+
 /// Maps `slices` (consecutive pages of one section) at `[base, ...)`: one
 /// view for the whole run where the whole run is this call's to take and can
 /// be one view ([`run_cover`]; holes tiling it are joined into one first),
@@ -2488,6 +2589,10 @@ fn run_cover(physical: &Physical, base: usize, len: usize) -> RunCover {
 /// a page at a time, so a change inside it never lands on a live view and
 /// never covers a page that is not the request's.
 fn place_run(physical: &mut Physical, base: usize, slices: &[Slice], lazy: Option<Soft>) -> bool {
+    #[cfg(test)]
+    if fail_place_once(base) {
+        return false;
+    }
     if slices.len() == 1 {
         return place(physical, base, PAGE, slices[0].clone(), lazy);
     }
@@ -2536,8 +2641,9 @@ fn alias_runs() -> bool {
 }
 
 /// [`map_alias`] of many ranges, in order. Every source page is looked at
-/// before the first destination is unmapped, as in [`map_alias`]: false
-/// leaves the destination as it showed it.
+/// before the first destination is unmapped, as in [`map_alias`], and a
+/// failure puts every destination this call changed back as it showed
+/// ([`put_back`]); a put-back the host itself refuses is said.
 pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     let _costed = Costed::begin(None);
     lift_thread();
@@ -2568,12 +2674,44 @@ fn map_aliases_gathered(ranges: &[(u64, u64, u64)]) -> bool {
 }
 
 /// [`map_aliases`] a range after the other, as [`map_alias`] would each:
-/// with [`map_once`], under the locks taken once for them all.
+/// with [`map_once`], under the locks taken once for them all. A range the
+/// host refuses puts the ranges before it back as they showed
+/// ([`put_back`]); a put-back the host itself refuses is said.
 fn one_after_another(ranges: &[(u64, u64, u64)]) -> bool {
     if map_once() {
         return alias_all(ranges, alias_runs(), soft_views() & SOFT_COPIES != 0);
     }
-    ranges.iter().all(|&(to, from, len)| alias(to, from, len))
+    // What each range's destination shows, kept until the call has done all
+    // of them: a later range's failure puts the earlier ones back. Taken a
+    // range at a time, as the ranges are done (the writer of a destination
+    // is its title call, not another thread).
+    let mut done: Vec<(usize, Vec<Option<Slice>>)> = Vec::with_capacity(ranges.len());
+    for &(to, from, len) in ranges {
+        let (to, len) = (to as usize, len as usize);
+        let old = snapshot(&physical(), to, len);
+        if !alias(to as u64, from, len as u64) {
+            if !done.is_empty() {
+                // The range that failed put its own destination back; those
+                // before it owe theirs, last first (they may overlap).
+                let wanted: Vec<(usize, usize)> = done.iter().map(|(at, old)| (*at, old.len() * PAGE)).collect();
+                let (_changing, mut physical) = remapping_and_views(&wanted);
+                let mut restored = true;
+                for (at, old) in done.iter().rev() {
+                    restored &= put_back(&mut physical, *at, old);
+                }
+                if !restored {
+                    tracing::warn!(
+                        destinations = done.len(),
+                        pages = done.iter().map(|(_, old)| old.len()).sum::<usize>(),
+                        "a failed copy's put-back was refused; the destinations before it are part restored"
+                    );
+                }
+            }
+            return false;
+        }
+        done.push((to, old));
+    }
+    true
 }
 
 /// Whether a page-mapping copy of many ranges (`CopyPageMappingsBatchX`,
@@ -2650,7 +2788,9 @@ fn aliases_of(ranges: &[(u64, u64, u64)]) -> Vec<Alias> {
 /// [`map_aliases`] with [`map_once`]: the change of mapping and
 /// [`PHYSICAL`] taken once for every destination of `ranges`, then each
 /// range as [`alias_as`] does it alone, in order, until one fails. `runs`
-/// and `lazy` as for [`alias_as`].
+/// and `lazy` as for [`alias_as`]. A range the host refuses puts the ranges
+/// before it back as they showed ([`put_back`]); a put-back the host itself
+/// refuses is said.
 fn alias_all(ranges: &[(u64, u64, u64)], runs_in_one: bool, lazy: bool) -> bool {
     let lazy = lazy.then_some(Soft::NotedCopies);
     let aliases = aliases_of(ranges);
@@ -2672,10 +2812,34 @@ fn alias_all(ranges: &[(u64, u64, u64)], runs_in_one: bool, lazy: bool) -> bool 
     let (_changing, mut physical) = remapping_and_views(&wanted);
     let held = started.map(|_| std::time::Instant::now());
     let ok = lvinux_gpu::title_memory_notes_gathered(|| {
-        aliases.iter().all(|one| match one.constant {
-            true => alias_constant(&mut physical, one.to, one.from, one.len / PAGE, lazy),
-            false => alias_held(&mut physical, one.to, one.from, one.len, runs_in_one, lazy),
-        })
+        // What each alias's destination shows before it is changed: a later
+        // failure puts the earlier destinations back, last first (they may
+        // overlap).
+        let mut olds: Vec<Vec<Option<Slice>>> = Vec::with_capacity(aliases.len());
+        for (i, one) in aliases.iter().enumerate() {
+            olds.push(snapshot(&physical, one.to, one.len));
+            let good = match one.constant {
+                true => alias_constant(&mut physical, one.to, one.from, one.len / PAGE, lazy),
+                false => alias_held(&mut physical, one.to, one.from, one.len, runs_in_one, lazy),
+            };
+            if !good {
+                // The alias that failed put its own destination back; those
+                // before it owe theirs.
+                let mut restored = true;
+                for (one, old) in aliases[..i].iter().zip(&olds[..i]).rev() {
+                    restored &= put_back(&mut physical, one.to, old);
+                }
+                if !restored {
+                    tracing::warn!(
+                        aliases = i,
+                        pages = olds[..i].iter().map(Vec::len).sum::<usize>(),
+                        "a failed copy's put-back was refused; the aliases before it are part restored"
+                    );
+                }
+                return false;
+            }
+        }
+        true
     });
     if let (Some(started), Some(held)) = (started, held) {
         let total = started.elapsed();
@@ -2699,14 +2863,27 @@ fn alias_all(ranges: &[(u64, u64, u64)], runs_in_one: bool, lazy: bool) -> bool 
 /// show it already are left alone (`LVINUX_REMAP_SAME`), the others
 /// unmapped side by side as one range (a view over several of them goes in
 /// one unmapping, not cut down a page at a time), then each given its own
-/// view of the page. (One difference: if the host refuses a view, the pages
-/// after it are unmapped already, where they kept what they showed. The
-/// call fails either way.)
+/// view of the page. A view the host refuses puts back the pages the call
+/// changed (the page that failed is put back by the call that failed on it,
+/// and the pages after it were never touched; [`put_back`]); a put-back the
+/// host itself refuses is said, and the call fails either way.
 fn alias_constant(physical: &mut Physical, to: usize, from: usize, n: usize, lazy: Option<Soft>) -> bool {
     let len = n * PAGE;
     // The page among the destinations: a page after the other, as they came.
     if from < to + len && to < from + PAGE {
-        return (0..n).all(|k| alias_held(physical, to + k * PAGE, from, PAGE, false, lazy));
+        let old = snapshot(physical, to, len);
+        for k in 0..n {
+            if !alias_held(physical, to + k * PAGE, from, PAGE, false, lazy) {
+                // Page `k` is put back by the call that failed on it, and the
+                // pages after it were never touched: only the pages before it
+                // are this loop's to put back. Their old state is what is
+                // restored, not the whole range's, whose re-place the host
+                // may refuse and leave a page that was fine a placeholder.
+                put_back_said(physical, to, &old[..k]);
+                return false;
+            }
+        }
+        return true;
     }
     let Some(slice) = physical.slice_at(from) else {
         return false;
@@ -2720,6 +2897,9 @@ fn alias_constant(physical: &mut Physical, to: usize, from: usize, n: usize, laz
             todo.push(at);
         }
     }
+    // What the pages to change show, for the put-back a host failure owes
+    // them: the run is not left part changed.
+    let old: Vec<Option<Slice>> = todo.iter().map(|&at| physical.slice_at(at)).collect();
     let mut k = 0;
     while k < todo.len() {
         let first = k;
@@ -2732,7 +2912,19 @@ fn alias_constant(physical: &mut Physical, to: usize, from: usize, n: usize, laz
     if super::dstorage::stream_log::on() {
         MAPPING[15].fetch_add(todo.len() as u64, Ordering::Relaxed);
     }
-    todo.into_iter().all(|at| place(physical, at, PAGE, slice.clone(), lazy))
+    for at in &todo {
+        if !place(physical, *at, PAGE, slice.clone(), lazy) {
+            if !restore_pages(physical, &todo, &old) {
+                tracing::warn!(
+                    address = format_args!("{to:#x}"),
+                    pages = todo.len(),
+                    "a failed copy's put-back was refused; the destination is part restored"
+                );
+            }
+            return false;
+        }
+    }
+    true
 }
 
 /// [`map_aliases`]' batched path, page by page: the address each page is
@@ -2755,11 +2947,16 @@ fn map_aliases_by_page(pages: &[(usize, Option<usize>)]) -> bool {
             return false;
         }
     }
-    let mut ok = true;
+    // The destination pages each group changed and what they showed before:
+    // a later group's failure puts the earlier groups back, last first (their
+    // destinations may overlap).
+    let mut done: Vec<(Vec<usize>, Vec<Option<Slice>>)> = Vec::new();
+    let mut failed = false;
     for &(start, end) in &groups {
         let _busy = Busy::begin();
         let next: Vec<(usize, usize)> = pages[start..end].iter().map(|p| (p.0, PAGE)).collect();
         let (_changing, mut physical) = remapping_and_views(&next);
+        let at: Vec<usize> = pages[start..end].iter().map(|p| p.0).collect();
         let mut ops: Vec<Op> = Vec::with_capacity(end - start);
         for &(to, from) in &pages[start..end] {
             let slice = match from {
@@ -2769,15 +2966,49 @@ fn map_aliases_by_page(pages: &[(usize, Option<usize>)]) -> bool {
                     // destination was touched; another thread took this one
                     // away since: the copy fails before the group changes
                     // more.
-                    None => return false,
+                    None => {
+                        failed = true;
+                        break;
+                    }
                 },
                 None => None,
             };
             ops.push(Op::new(to, slice));
         }
-        ok &= change(&mut physical, ops);
+        if failed {
+            break;
+        }
+        // What this group's destinations show before `change` changes them.
+        let old: Vec<Option<Slice>> = at.iter().map(|&at| physical.slice_at(at)).collect();
+        if change(&mut physical, ops) {
+            done.push((at, old));
+        } else {
+            // `change` put the group's own pages back.
+            failed = true;
+            break;
+        }
     }
-    ok
+    if failed {
+        if !done.is_empty() {
+            // The groups before the one that failed, last first.
+            let dest: Vec<(usize, usize)> =
+                done.iter().flat_map(|(at, _)| at.iter().map(|&at| (at, PAGE))).collect();
+            let (_changing, mut physical) = remapping_and_views(&dest);
+            let mut restored = true;
+            for (at, old) in done.iter().rev() {
+                restored &= restore_pages(&mut physical, at, old);
+            }
+            if !restored {
+                tracing::warn!(
+                    groups = done.len(),
+                    pages = done.iter().map(|(at, _)| at.len()).sum::<usize>(),
+                    "a failed copy's put-back was refused; the groups before it are part restored"
+                );
+            }
+        }
+        return false;
+    }
+    true
 }
 
 /// The pages [`map_aliases_by_page`] changes at once: up to [`GROUP`], no
@@ -3003,8 +3234,13 @@ impl Op {
 /// Does `ops`, each of another page, side by side: first what is noted of
 /// the pages goes, then the system calls, then what is there now is noted.
 /// With [`PHYSICAL`] and the change of mapping (`title_memory_remapping`)
-/// held.
+/// held. A page the host refuses puts every page of the group back as it
+/// showed ([`restore_pages`]); a put-back the host itself refuses is said.
 fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
+    // What the pages show now, for the put-back a host failure owes them:
+    // the group is not left half changed.
+    let at: Vec<usize> = ops.iter().map(|op| op.at).collect();
+    let old: Vec<Option<Slice>> = at.iter().map(|&at| physical.slice_at(at)).collect();
     for op in &mut ops {
         let there = physical
             .views
@@ -3064,6 +3300,12 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             }
             _ => ok &= done,
         }
+    }
+    if !ok && !restore_pages(physical, &at, &old) {
+        tracing::warn!(
+            pages = at.len(),
+            "a failed copy's put-back was refused; its pages are part restored"
+        );
     }
     ok
 }
@@ -3231,8 +3473,23 @@ fn show(base: usize, len: usize, slice: &Slice, own: bool) -> bool {
     show_as(base, len, slice, own, false)
 }
 
+/// A test's one-shot refusal of the host view at `base`: the failure path of
+/// [`materialize_for`] (a lazy view the host will not map yet) has no other
+/// way to be reached. Zero: off; set by the test, cleared by its one hit.
+#[cfg(test)]
+static FAIL_SHOW_AT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+fn fail_show_once(base: usize) -> bool {
+    base != 0 && FAIL_SHOW_AT.compare_exchange(base, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+}
+
 /// [`show`]; `quiet`: a failure to map is not said.
 fn show_as(base: usize, len: usize, slice: &Slice, own: bool, quiet: bool) -> bool {
+    #[cfg(test)]
+    if fail_show_once(base) {
+        return false;
+    }
     let map_view = || {
         // SAFETY: maps the section over a placeholder; acts only on one.
         counted(Call::Map, || unsafe {
@@ -3382,14 +3639,28 @@ fn refusal_message(
     message
 }
 
+/// A test's one-shot refusal of the host unmap at `at`: the put-back of a
+/// failed change reading a refusal ([`put_back`]) has no other way to be
+/// reached. Zero: off; set by the test, cleared by its one hit.
+#[cfg(test)]
+static FAIL_UNMAP_AT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+fn fail_unmap_once(at: usize) -> bool {
+    at != 0 && FAIL_UNMAP_AT.compare_exchange(at, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+}
+
 /// Returns `[base, base + len)` to placeholders; views reaching past it
-/// are mapped again outside it.
-fn unmap(physical: &mut Physical, base: usize, len: usize) {
+/// are mapped again outside it. Whether every host unmap it made went
+/// through: one the host refuses leaves its view showing what the books
+/// have let go ([`put_back`] cannot put a placeholder back over a page
+/// that still shows one).
+fn unmap_went(physical: &mut Physical, base: usize, len: usize) -> bool {
     // No bytes: no view to return. The search below would still find the
     // view holding `base` and cut it in two there, and its range of views
     // starting inside would run backwards (which `BTreeMap` panics on).
     if len == 0 {
-        return;
+        return true;
     }
     let end = base + len;
     // Views do not overlap: the one holding `base`, then those starting
@@ -3404,6 +3675,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         .into_iter()
         .chain(physical.views.range(base + 1..end).map(|(at, _)| *at))
         .collect();
+    let mut went = true;
     for at in hit {
         let Some((size, slice)) = physical.views.remove(&at) else {
             continue;
@@ -3431,16 +3703,25 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             }
             continue;
         }
-        // SAFETY: a view we mapped; it becomes a placeholder again.
-        let gone = counted(Call::Unmap, || unsafe {
-            UnmapViewOfFile2(
-                GetCurrentProcess(),
-                MEMORY_MAPPED_VIEW_ADDRESS {
-                    Value: at as *mut c_void,
-                },
-                MEM_PRESERVE_PLACEHOLDER,
-            )
-        });
+        let unmap_view = || {
+            // SAFETY: a view we mapped; it becomes a placeholder again.
+            counted(Call::Unmap, || unsafe {
+                UnmapViewOfFile2(
+                    GetCurrentProcess(),
+                    MEMORY_MAPPED_VIEW_ADDRESS {
+                        Value: at as *mut c_void,
+                    },
+                    MEM_PRESERVE_PLACEHOLDER,
+                )
+            })
+        };
+        // A test's refusal stands where the host's would: the call is not
+        // made.
+        #[cfg(test)]
+        let gone = if fail_unmap_once(at) { 0 } else { unmap_view() };
+        #[cfg(not(test))]
+        let gone = unmap_view();
+        went &= gone != 0;
         if gone != 0 && at >= base && at + size <= end {
             physical.holes.insert(at, size);
         }
@@ -3452,6 +3733,13 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             map(physical, end, at + size - end, Slice { index, ..slice });
         }
     }
+    went
+}
+
+/// [`unmap_went`], its answer dropped: only [`put_back`] has anything to
+/// do about a host that refuses an unmapping.
+fn unmap(physical: &mut Physical, base: usize, len: usize) {
+    unmap_went(physical, base, len);
 }
 
 /// Whether the title's own mapping calls (`XMemMapPhysicalPages`) map
@@ -3936,12 +4224,17 @@ fn materialize_for(at: usize, len: usize, touch: Touch) -> bool {
         };
         // Its own placeholder is there ([`map_lazy`]).
         let made = show(base, size, &slice, true);
-        unlazy(base);
-        // Read-write, and there: the title writes through it from now on
-        // with no fault. What the GPU side guarded of it in its books, and
-        // the other views of its pages with it, counts as written.
-        lvinux_gpu::title_memory_made_real(base, size);
-        count(Soft::Real, 1);
+        // Only a view the host made is taken out of the books and booked as
+        // real: one it refused stays lazy (its placeholder is there), so the
+        // next touch tries it again, and nothing claims pages that are not.
+        if made {
+            unlazy(base);
+            // Read-write, and there: the title writes through it from now on
+            // with no fault. What the GPU side guarded of it in its books, and
+            // the other views of its pages with it, counts as written.
+            lvinux_gpu::title_memory_made_real(base, size);
+            count(Soft::Real, 1);
+        }
         match touch {
             Touch::Fault(code) => {
                 let title = title_code(code);
@@ -4410,6 +4703,50 @@ mod tests {
         let process = unsafe { GetCurrentProcess() };
         assert_eq!(XMemVirtualQuery(process, address, &mut info), 1);
         info
+    }
+
+    /// Runs `f` with a subscriber that keeps what this thread logs, and
+    /// returns what `f` returned and the log.
+    fn captured<T>(f: impl FnOnce() -> T) -> (T, String) {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone)]
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+        impl Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let kept = Arc::new(Mutex::new(Vec::new()));
+        let writer = kept.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || Sink(writer.clone()))
+            .finish();
+        let out = tracing::subscriber::with_default(subscriber, f);
+        let log = String::from_utf8(kept.lock().unwrap().clone()).unwrap();
+        (out, log)
+    }
+
+    /// [`FAIL_PLACE_AT`], [`FAIL_SHOW_AT`] and [`FAIL_UNMAP_AT`] are
+    /// process-wide one-shots: tests that arm them run one at a time (the
+    /// harness runs tests side by side, and one test's refusal could answer
+    /// another's `place`).
+    static HOOK_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Holds [`HOOK_TESTS`] for the test, and leaves every hook clear, so a
+    /// test that panicked with one armed answers no later test.
+    fn hooks() -> std::sync::MutexGuard<'static, ()> {
+        let held = HOOK_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        FAIL_SHOW_AT.store(0, Ordering::Release);
+        FAIL_PLACE_AT.store(0, Ordering::Release);
+        FAIL_UNMAP_AT.store(0, Ordering::Release);
+        held
     }
 
     /// The first free region that holds the size from an aligned start, in
@@ -5086,6 +5423,51 @@ mod tests {
         assert!(!map_alias(b as u64, at(a, 1) as u64, PAGE as u64));
         assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
         assert_eq!(XMemIsToolsMemAvailable(), 0);
+    }
+
+    /// The scatter entry takes its pages' unmaps inside one gathered scope
+    /// (`lvinux_gpu::title_memory_freed_gathered`): the ray tracing's tables
+    /// are walked once at its end, not once a page (upstream `6bd653a`, one
+    /// third of the streaming thread's CPU in the xperf trace there). The
+    /// drained-scope count is the seam (`lvinux_gpu::gathered_batches`),
+    /// forced on rather than read from `LVINUX_HW_RT_FREED_GATHERED` in the
+    /// caller's environment (`lvinux_gpu::set_freed_gathered_forced`).
+    /// Sabotage: call `scatter_pages` straight from the entry, as before the
+    /// commit, and the count below does not move.
+    #[test]
+    fn the_scatter_entry_unmaps_inside_one_gathered_scope() {
+        lvinux_gpu::set_freed_gathered_forced(true);
+        let mut pages = [0usize; 2];
+        let mut n = 2;
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+        assert_eq!(n, 2);
+        let reserve = || {
+            XMemVirtualAlloc(
+                std::ptr::null_mut(),
+                2 * PAGE,
+                MEM_RESERVE | PAGES_64K,
+                0,
+                PAGE_READWRITE,
+            )
+        };
+        let (a, b) = (reserve(), reserve());
+        assert!(!a.is_null() && !b.is_null());
+        // Two views, one at each address: what the scatter call takes away.
+        assert_eq!(XMemMapPhysicalPages(a, 1, pages.as_ptr()), a);
+        assert_eq!(XMemMapPhysicalPages(b, 1, pages[1..].as_ptr()), b);
+        let addresses = [a, b];
+        let unmapped = [0usize, 0];
+        let before = lvinux_gpu::gathered_batches();
+        assert_eq!(XMemMapPhysicalPagesScatter(addresses.as_ptr(), 2, unmapped.as_ptr()), 1);
+        assert_eq!(
+            lvinux_gpu::gathered_batches(),
+            before + 1,
+            "both pages' unmaps must drain one gathered scope, not reach the tables a page at a time"
+        );
+        assert_eq!(query(a).host.State, MEM_RESERVE);
+        assert_eq!(query(b).host.State, MEM_RESERVE);
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+        lvinux_gpu::set_freed_gathered_forced(false);
     }
 
     /// A remap that cannot be served (a page number not in the table, as one
@@ -6401,6 +6783,330 @@ mod tests {
         assert_eq!(classify_gpu_protection(PAGE_READWRITE), GpuProtection::Clear);
         // Placeholder reservation (PAGE_NOACCESS | PAGE_GRAPHICS_NOACCESS) neither marks RO nor clears.
         assert_eq!(classify_gpu_protection(PAGE_NOACCESS | PAGE_GRAPHICS_NOACCESS), GpuProtection::Keep);
+    }
+
+    /// A lazy view the host refuses to map stays lazy, in the books and on
+    /// the host a placeholder, so the next touch tries it again; it is not
+    /// booked as a view made real. (Sabotage: take the `unlazy`/`made_real`
+    /// pair out of the `if made` and the second touch finds nothing to
+    /// materialize.)
+    #[test]
+    fn a_lazy_view_the_host_refuses_stays_lazy_and_is_retried() {
+        let _hooks = hooks();
+        let mut pages = [0usize; 1];
+        let mut n = 1;
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+        let a = XMemVirtualAlloc(std::ptr::null_mut(), PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(!a.is_null());
+        assert_eq!(map_pages(a, 1, pages.as_ptr(), true), a);
+        assert!(LAZY.read().unwrap().contains_key(&(a as usize)));
+        // The host refuses the view once: the touch fails, and the view is
+        // still lazy.
+        FAIL_SHOW_AT.store(a as usize, Ordering::Release);
+        assert!(!materialize_for(a as usize, PAGE, Touch::Asked));
+        assert!(LAZY.read().unwrap().contains_key(&(a as usize)), "still lazy");
+        assert!(physical().views.contains_key(&(a as usize)), "still in the books");
+        // The next touch maps it: the retry the failure must leave possible.
+        assert!(materialize_for(a as usize, PAGE, Touch::Asked));
+        assert!(!LAZY.read().unwrap().contains_key(&(a as usize)), "real now");
+        // SAFETY: mapped read-write now.
+        unsafe {
+            a.cast::<u8>().write(7);
+            assert_eq!(a.cast::<u8>().read(), 7);
+        }
+        assert_eq!(map_pages(a, 1, std::ptr::null(), true), a);
+        assert_eq!(XMemFreePhysicalPages(1, pages.as_ptr()), 1);
+    }
+
+    /// A remap whose host mapping fails must put back what the destination
+    /// showed: a title keeps its buffer on a failed remap, and a hole there
+    /// faults. The failure is made on the first placement of the new pages
+    /// (the test's hook), so `map_pages` has already unmapped the old view.
+    /// (Sabotage: drop the `put_back` call and the destination stays
+    /// placeholders.)
+    #[test]
+    fn a_failed_remap_restores_the_destination_it_showed() {
+        let _hooks = hooks();
+        let mut old = [0usize; 2];
+        let mut n = 2;
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, old.as_mut_ptr()), 1);
+        let mut new = [0usize; 2];
+        let mut n = 2;
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, new.as_mut_ptr()), 1);
+        let a = XMemVirtualAlloc(std::ptr::null_mut(), 2 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(!a.is_null());
+        assert_eq!(XMemMapPhysicalPages(a, 2, old.as_ptr()), a);
+        // SAFETY: both pages are mapped read-write.
+        unsafe {
+            a.cast::<u8>().write(0x31);
+            a.wrapping_byte_add(PAGE).cast::<u8>().write(0x42);
+        }
+        FAIL_PLACE_AT.store(a as usize, Ordering::Release);
+        assert!(XMemMapPhysicalPages(a, 2, new.as_ptr()).is_null());
+        assert_eq!(query(a).host.State, MEM_COMMIT, "the old view is back");
+        assert_eq!(query(a.wrapping_byte_add(PAGE)).host.State, MEM_COMMIT);
+        // SAFETY: the old pages, mapped again; a title reads its kept buffer.
+        unsafe {
+            assert_eq!(a.cast::<u8>().read(), 0x31);
+            assert_eq!(a.wrapping_byte_add(PAGE).cast::<u8>().read(), 0x42);
+        }
+        assert_eq!(XMemMapPhysicalPages(a, 2, std::ptr::null()), a);
+        assert_eq!(XMemFreePhysicalPages(2, old.as_ptr()), 1);
+        assert_eq!(XMemFreePhysicalPages(2, new.as_ptr()), 1);
+    }
+
+    /// A pool page and two pages of their own (bytes 0x5a, 0x11, 0x22), each
+    /// a view of a physical page: the setup of the failed copies below.
+    fn alias_fixture() -> (*mut c_void, *mut c_void, *mut c_void, Vec<usize>) {
+        let mut pages = vec![0usize; 3];
+        let mut n = 3;
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+        let reserve = || XMemVirtualAlloc(std::ptr::null_mut(), PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        let (pool, d1, d2) = (reserve(), reserve(), reserve());
+        assert!(!pool.is_null() && !d1.is_null() && !d2.is_null());
+        for (at, k) in [(pool, 0), (d1, 1), (d2, 2)] {
+            assert_eq!(XMemMapPhysicalPages(at, 1, pages[k..].as_ptr()), at);
+        }
+        // SAFETY: mapped read-write.
+        unsafe {
+            pool.cast::<u8>().write(0x5a);
+            d1.cast::<u8>().write(0x11);
+            d2.cast::<u8>().write(0x22);
+        }
+        (pool, d1, d2, pages)
+    }
+
+    fn alias_fixture_free(pool: *mut c_void, d1: *mut c_void, d2: *mut c_void, pages: &[usize]) {
+        for at in [pool, d1, d2] {
+            assert_eq!(XMemMapPhysicalPages(at, 1, std::ptr::null()), at);
+        }
+        assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
+    }
+
+    /// Both destinations still show the pages they did before the copy.
+    fn assert_alias_fixture_kept(d1: *mut c_void, d2: *mut c_void) {
+        for (at, want) in [(d1, 0x11u8), (d2, 0x22u8)] {
+            assert_eq!(query(at).host.State, MEM_COMMIT, "still mapped");
+            // SAFETY: the view that was there before the copy.
+            assert_eq!(unsafe { at.cast::<u8>().read() }, want);
+        }
+    }
+
+    /// A copy of several ranges (`one_after_another`, a range at a time)
+    /// that fails on the second range puts the first back: the title keeps
+    /// the buffer it showed. (Sabotage: make `snapshot` empty and the first
+    /// destination keeps the pool page's byte.)
+    #[test]
+    fn a_copy_that_fails_puts_back_the_ranges_before_it() {
+        let _hooks = hooks();
+        let (pool, d1, d2, pages) = alias_fixture();
+        let ranges = [(d1 as u64, pool as u64, PAGE as u64), (d2 as u64, pool as u64, PAGE as u64)];
+        FAIL_SHOW_AT.store(d2 as usize, Ordering::Release);
+        assert!(!one_after_another(&ranges));
+        assert_alias_fixture_kept(d1, d2);
+        alias_fixture_free(pool, d1, d2, &pages);
+    }
+
+    /// The same for the gathered path (`LVINUX_MAP_ONCE`): the aliases
+    /// before the one that fails are put back too. The second alias reads
+    /// the first's destination, so the two are not joined into one
+    /// constant-source alias ([`aliases_of`] joins only ranges from the same
+    /// page): the per-alias rollback runs. (Sabotage: make `snapshot` empty
+    /// and the first destination keeps the pool page's byte.)
+    #[test]
+    fn a_gathered_copy_that_fails_puts_back_the_aliases_before_it() {
+        let _hooks = hooks();
+        let (pool, d1, d2, pages) = alias_fixture();
+        let ranges = [(d1 as u64, pool as u64, PAGE as u64), (d2 as u64, d1 as u64, PAGE as u64)];
+        FAIL_SHOW_AT.store(d2 as usize, Ordering::Release);
+        assert!(!alias_all(&ranges, true, false));
+        assert_alias_fixture_kept(d1, d2);
+        alias_fixture_free(pool, d1, d2, &pages);
+    }
+
+    /// The page path (`map_aliases_by_page`): the group that fails puts its
+    /// own page back (`change`), and the group before it is put back by the
+    /// caller. The second group is mapped from the first's new page, so the
+    /// two are changed in two groups.
+    #[test]
+    fn a_page_copy_that_fails_puts_back_the_groups_before_it() {
+        let _hooks = hooks();
+        let (pool, d1, d2, pages) = alias_fixture();
+        let list = [(d1 as usize, Some(pool as usize)), (d2 as usize, Some(d1 as usize))];
+        FAIL_SHOW_AT.store(d2 as usize, Ordering::Release);
+        assert!(!map_aliases_by_page(&list));
+        assert_alias_fixture_kept(d1, d2);
+        alias_fixture_free(pool, d1, d2, &pages);
+    }
+
+    /// A put-back the host itself refuses is said: the destination is left
+    /// part restored, pages that showed a view now placeholders, the one
+    /// failure state that faults on the title's next access, and the copy's
+    /// own failure is silent. (Sabotage: drop [`put_back_said`]'s warning
+    /// and nothing is said.)
+    #[test]
+    fn a_refused_put_back_is_said() {
+        let _hooks = hooks();
+        let (pool, d1, d2, pages) = alias_fixture();
+        // The copy onto `d2` is refused by the host, and so is the put-back
+        // of what `d2` showed (the pressure that refused the mapping refuses
+        // the rollback).
+        FAIL_SHOW_AT.store(d2 as usize, Ordering::Release);
+        FAIL_PLACE_AT.store(d2 as usize, Ordering::Release);
+        let ranges = [(d2 as u64, pool as u64, PAGE as u64)];
+        let (copied, log) = captured(|| one_after_another(&ranges));
+        assert!(!copied);
+        assert!(log.contains("WARN") && log.contains("put-back was refused"), "{log}");
+        assert_eq!(FAIL_PLACE_AT.load(Ordering::Acquire), 0, "the refusal was the one armed");
+        assert_ne!(query(d2).host.State, MEM_COMMIT, "the refused put-back left d2 part restored");
+        alias_fixture_free(pool, d1, d2, &pages);
+    }
+
+    /// The gathered rollback (`one_after_another` over the ranges before the
+    /// one that failed) says a refused put-back once, for the whole rollback.
+    /// (Sabotage: discard `restored` in the loop and nothing is said.)
+    #[test]
+    fn a_refused_put_back_before_a_failed_range_is_said() {
+        let _hooks = hooks();
+        let (pool, d1, d2, pages) = alias_fixture();
+        let ranges = [(d1 as u64, pool as u64, PAGE as u64), (d2 as u64, pool as u64, PAGE as u64)];
+        // The second range fails and the first range's put-back is refused.
+        FAIL_SHOW_AT.store(d2 as usize, Ordering::Release);
+        FAIL_PLACE_AT.store(d1 as usize, Ordering::Release);
+        let (copied, log) = captured(|| one_after_another(&ranges));
+        assert!(!copied);
+        assert!(log.contains("WARN") && log.contains("put-back was refused"), "{log}");
+        assert_eq!(FAIL_PLACE_AT.load(Ordering::Acquire), 0, "the refusal was the one armed");
+        assert_eq!(query(d2).host.State, MEM_COMMIT, "the range that failed put its own page back");
+        assert_ne!(query(d1).host.State, MEM_COMMIT, "the refused put-back left d1 part restored");
+        alias_fixture_free(pool, d1, d2, &pages);
+    }
+
+    /// `restore_pages` hands on [`put_back`]'s flag: whether every page went
+    /// back. (Sabotage: return `true` and the test reads a page the host
+    /// refused as restored.)
+    #[test]
+    fn a_refused_put_back_leaves_restore_pages_false() {
+        let _hooks = hooks();
+        let (pool, d1, d2, pages) = alias_fixture();
+        let old = physical().slice_at(d1 as usize);
+        assert!(old.is_some(), "the fixture page is mapped");
+        // (The change and the views are let go before anything maps again:
+        // the cleanup below would wait on this thread's own holds.)
+        {
+            let (_changing, mut physical) = remapping_and_views(&[(d1 as usize, PAGE)]);
+            FAIL_PLACE_AT.store(d1 as usize, Ordering::Release);
+            assert!(!restore_pages(&mut physical, &[d1 as usize], &[old]));
+        }
+        assert_eq!(FAIL_PLACE_AT.load(Ordering::Acquire), 0, "the refusal was the one armed");
+        assert_ne!(query(d1).host.State, MEM_COMMIT, "the refused page is a placeholder");
+        alias_fixture_free(pool, d1, d2, &pages);
+    }
+
+    /// A rollback over a destination that was a placeholder starts by
+    /// unmapping what the failed copy put there. A host refusal of that
+    /// unmap is said: the books record a placeholder while the host still
+    /// shows the failed copy's source page, which no later access may take
+    /// for the placeholder it is not. (Sabotage: drop [`put_back`]'s use of
+    /// [`unmap_went`]'s answer and the refused unmap is silent.)
+    #[test]
+    fn a_refused_unmap_in_a_put_back_is_said() {
+        let _hooks = hooks();
+        // A two-page source (byte 0x5a on the first) and a destination that
+        // is a placeholder: what the rollback's `old` records is `None`.
+        let mut pages = [0usize; 2];
+        let mut n = 2;
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+        let reserve =
+            |len| XMemVirtualAlloc(std::ptr::null_mut(), len, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        let (pool, dest) = (reserve(2 * PAGE), reserve(2 * PAGE));
+        assert!(!pool.is_null() && !dest.is_null());
+        assert_eq!(XMemMapPhysicalPages(pool, 2, pages.as_ptr()), pool);
+        // SAFETY: mapped read-write.
+        unsafe { pool.cast::<u8>().write(0x5a) };
+        {
+            let (_changing, mut physical) = remapping_and_views(&[(dest as usize, 2 * PAGE)]);
+            // The copy maps its first page and is refused its second; the
+            // rollback's unmap of the first (the copy's source page there)
+            // is refused too.
+            FAIL_SHOW_AT.store(dest as usize + PAGE, Ordering::Release);
+            FAIL_UNMAP_AT.store(dest as usize, Ordering::Release);
+            let (copied, log) =
+                captured(|| alias_held(&mut physical, dest as usize, pool as usize, 2 * PAGE, false, None));
+            assert!(!copied);
+            assert!(log.contains("WARN") && log.contains("put-back was refused"), "{log}");
+            assert_eq!(FAIL_UNMAP_AT.load(Ordering::Acquire), 0, "the refusal was the one armed");
+            assert!(physical.slice_at(dest as usize).is_none(), "the books record a placeholder");
+        }
+        // The host still shows the copy's source page there: the state the
+        // warning is for.
+        assert_eq!(query(dest).host.State, MEM_COMMIT, "the refused unmap left the view");
+        // SAFETY: the view that was there before the copy.
+        assert_eq!(unsafe { dest.cast::<u8>().read() }, 0x5a, "the copy's source page still shows");
+        // SAFETY: the view the refused unmap left, which the books no longer
+        // know; only the host can take it now.
+        unsafe {
+            UnmapViewOfFile2(
+                GetCurrentProcess(),
+                MEMORY_MAPPED_VIEW_ADDRESS { Value: dest },
+                MEM_PRESERVE_PLACEHOLDER,
+            )
+        };
+        assert_eq!(XMemMapPhysicalPages(pool, 2, std::ptr::null()), pool);
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+    }
+
+    /// A constant-source alias whose source page is one of its destinations
+    /// (`alias_constant`'s self-overlap branch) puts back only the pages it
+    /// changed: the page that failed is put back by the call that failed on
+    /// it, and the pages after it were never touched, so the host's refusal
+    /// of page 3's re-place (the test's hook) must go unhit. (Sabotage: put
+    /// back the whole range and the hook fires, leaving page 3 a placeholder
+    /// where it showed a page.)
+    #[test]
+    fn a_constant_alias_that_fails_leaves_the_pages_after_it_untouched() {
+        let _hooks = hooks();
+        const B0: u8 = 0x11;
+        const B1: u8 = 0x22;
+        const B3: u8 = 0x44;
+        let mut pages = [0usize; 4];
+        let mut n = 4;
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+        let dest = XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(!dest.is_null());
+        let at = |k: usize| dest.wrapping_byte_add(k * PAGE);
+        // Pages 0, 1 and 3 show pages of their own; page 2 stays a
+        // placeholder. Page 1 is the constant source, so the alias overlaps
+        // its own destination.
+        for (k, byte) in [(0usize, B0), (1, B1), (3, B3)] {
+            assert_eq!(XMemMapPhysicalPages(at(k), 1, pages[k..].as_ptr()), at(k));
+            // SAFETY: mapped read-write above.
+            unsafe { at(k).cast::<u8>().write(byte) };
+        }
+        let from = at(1) as u64;
+        let ranges = [
+            (at(0) as u64, from, PAGE as u64),
+            (at(1) as u64, from, PAGE as u64),
+            (at(2) as u64, from, PAGE as u64),
+            (at(3) as u64, from, PAGE as u64),
+        ];
+        // Page 2's view is refused (the copy fails there); page 3's re-place
+        // would be refused too, did the rollback touch it.
+        FAIL_SHOW_AT.store(at(2) as usize, Ordering::Release);
+        FAIL_PLACE_AT.store(at(3) as usize, Ordering::Release);
+        assert!(!alias_all(&ranges, false, false));
+        for (k, want) in [(0usize, B0), (1, B1), (3, B3)] {
+            assert_eq!(query(at(k)).host.State, MEM_COMMIT, "page {k} still mapped");
+            // SAFETY: the view that was there before the copy.
+            assert_eq!(unsafe { at(k).cast::<u8>().read() }, want);
+        }
+        assert_ne!(query(at(2)).host.State, MEM_COMMIT, "the page that failed stays a placeholder");
+        assert_eq!(FAIL_PLACE_AT.load(Ordering::Acquire), at(3) as usize, "page 3's re-place was never attempted");
+        FAIL_PLACE_AT.store(0, Ordering::Release);
+        for k in 0..4 {
+            assert_eq!(XMemMapPhysicalPages(at(k), 1, std::ptr::null()), at(k));
+        }
+        assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
     }
 }
 

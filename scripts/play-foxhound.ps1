@@ -71,8 +71,8 @@ param(
     # that are compared with each other: a saved DLSS mode went over "-Dlss off" otherwise.
     [switch]$NoMenu,
     # Switches to add or override: a hashtable (`-More @{LVINUX_X='1'}`), or, where a hashtable
-    # cannot be written — Steam's launch options hand every argument over as it was typed, and
-    # anything else starting this with -File does too, and no parameter can be given twice —
+    # cannot be written -- Steam's launch options hand every argument over as it was typed, and
+    # anything else starting this with -File does too, and no parameter can be given twice --
     # `NAME=VALUE`, several of them comma-separated in one `-More`; `NAME=` unsets a switch.
     [object[]]$More = @()
 )
@@ -280,7 +280,7 @@ foreach ($item in $More) {
         continue
     }
     # A command line PowerShell did not split itself (Steam's, and -File's): the pairs may be
-    # comma-separated there. A comma inside a value is left alone — LVINUX_LEAVE_OUT has one —
+    # comma-separated there. A comma inside a value is left alone -- LVINUX_LEAVE_OUT has one --
     # so only a comma in front of another NAME= separates.
     foreach ($pair in ("$item" -split ',(?=\s*LVINUX_[A-Z0-9_]+\s*=)')) {
         if ($pair -match '^\s*(LVINUX_[A-Z0-9_]+)\s*=(.*)$') {

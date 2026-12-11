@@ -160,8 +160,26 @@ pub extern "C" fn curl_easy_perform(h: *mut Easy) -> Code {
     fail(e)
 }
 
+/// The scheme and host of an easy handle's URL, for logs. A URL a title sets
+/// can carry a user, a password, a path, a query and a fragment; only the
+/// scheme and host are useful in a log line, and the rest must not reach it.
+/// A URL that does not parse is logged as `unparseable`.
+fn log_url(url: Option<&CStr>) -> String {
+    let Some(text) = url.and_then(|url| url.to_str().ok()) else {
+        return "unparseable".to_owned();
+    };
+    let mut parsed = Url::default();
+    if parsed.parse(text, 0) != CURLUE_OK {
+        return "unparseable".to_owned();
+    }
+    // A successful parse always stores a scheme and a host.
+    let scheme = parsed.parts[1].as_deref().unwrap_or_default();
+    let host = parsed.parts[5].as_deref().unwrap_or_default();
+    format!("{scheme}://{host}")
+}
+
 fn fail(e: &Easy) -> Code {
-    tracing::debug!(url = ?e.url, "XCurl: transfer refused (offline)");
+    tracing::debug!(url = %log_url(e.url.as_deref()), "XCurl: transfer refused (offline)");
     if e.error_buffer != 0 {
         let message = OFFLINE.to_bytes_with_nul();
         // SAFETY: the title's buffer of `CURL_ERROR_SIZE` bytes.
@@ -548,26 +566,42 @@ const CURLUE_BAD_HANDLE: UrlCode = 1;
 const CURLUE_BAD_PARTPOINTER: UrlCode = 2;
 const CURLUE_MALFORMED_INPUT: UrlCode = 3;
 const CURLUE_BAD_PORT_NUMBER: UrlCode = 4;
+const CURLUE_UNSUPPORTED_SCHEME: UrlCode = 5;
+const CURLUE_URLDECODE: UrlCode = 6;
 const CURLUE_UNKNOWN_PART: UrlCode = 9;
+const CURLUE_NO_SCHEME: UrlCode = 10;
+const CURLUE_NO_HOST: UrlCode = 14;
+const CURLUE_NO_PORT: UrlCode = 15;
 
-/// `curl_url_set` flags this build honours (curl 7.76 `urlapi.h` values).
+/// `curl_url_set`/`curl_url_get` flags this build honours (curl 7.76
+/// `urlapi.h` values).
+const CURLU_DEFAULT_PORT: c_uint = 1 << 0;
+const CURLU_NO_DEFAULT_PORT: c_uint = 1 << 1;
 const CURLU_DEFAULT_SCHEME: c_uint = 1 << 2;
+const CURLU_NON_SUPPORT_SCHEME: c_uint = 1 << 3;
+const CURLU_PATH_AS_IS: c_uint = 1 << 4;
+const CURLU_URLDECODE: c_uint = 1 << 6;
 const CURLU_URLENCODE: c_uint = 1 << 7;
 const CURLU_APPENDQUERY: c_uint = 1 << 8;
 const CURLU_GUESS_SCHEME: c_uint = 1 << 9;
 /// The "no such part" code of part `index`: `CURLUE_NO_SCHEME` (10) and on
 /// for scheme, user, password, options, host and port, then query and
-/// fragment; the zone id answers as the options do.
+/// fragment. curl 7.76 has no `CURLUE_NO_ZONEID`; a missing zone id keeps
+/// the `ifmissing` default, `CURLUE_UNKNOWN_PART`.
 fn no_part(index: usize) -> UrlCode {
     match index {
-        1..=6 => 9 + index as UrlCode,
+        1..=5 => 9 + index as UrlCode,
+        6 => CURLUE_NO_PORT,
         8 => 16,
         9 => 17,
-        _ => 13,
+        _ => CURLUE_UNKNOWN_PART,
     }
 }
 
 const URL: c_int = 0;
+const SCHEME: c_int = 1;
+const PORT: c_int = 6;
+const QUERY: c_int = 8;
 const PARTS: usize = 11;
 
 /// `Curl_isunreserved`: the bytes `CURLU_URLENCODE` copies through unchanged.
@@ -634,22 +668,128 @@ fn port_number(text: &str) -> Option<u32> {
     (1..=0xffff).contains(&n).then_some(n)
 }
 
-/// A `CURLUPART_PORT` value as curl 7.76 accepts it: `strtol`-style leading
-/// digits in range, and anything after them is malformed rather than a port.
+/// A `CURLUPART_PORT` value as curl 7.76 accepts it: `strtol(part, &endp,
+/// 10)` for the number (leading whitespace, an optional sign, then decimal
+/// digits), `CURLUE_BAD_PORT_NUMBER` for a number outside 1..=65535, and
+/// `CURLUE_MALFORMED_INPUT` for anything left after the digits.
 fn port_part(text: &str) -> Result<u32, UrlCode> {
-    let text = text.strip_prefix('+').unwrap_or(text);
-    let digits = text.bytes().take_while(|b| b.is_ascii_digit()).count();
-    let n: u64 = text
-        .get(..digits)
-        .and_then(|d| d.parse().ok())
-        .ok_or(CURLUE_BAD_PORT_NUMBER)?;
-    if n == 0 || n > 0xffff {
+    let b = text.as_bytes();
+    let mut i = 0;
+    // `strtol` skips the C `isspace` set, vertical tab included.
+    while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r') {
+        i += 1;
+    }
+    let negative = match b.get(i) {
+        Some(b'+') => {
+            i += 1;
+            false
+        }
+        Some(b'-') => {
+            i += 1;
+            true
+        }
+        _ => false,
+    };
+    let start = i;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    if start == i {
+        // No conversion: `strtol` answers 0, which is out of range.
         return Err(CURLUE_BAD_PORT_NUMBER);
     }
-    if digits != text.len() {
+    // A `long` overflow is out of range too, so saturating is enough.
+    let n = b[start..i]
+        .iter()
+        .fold(0u32, |n, &d| n.saturating_mul(10).saturating_add(u32::from(d - b'0')));
+    if negative || n == 0 || n > 0xffff {
+        return Err(CURLUE_BAD_PORT_NUMBER);
+    }
+    if i != b.len() {
         return Err(CURLUE_MALFORMED_INPUT);
     }
-    Ok(n as u32)
+    Ok(n)
+}
+
+/// curl's `MAX_SCHEME_LEN` (urlapi-int.h:26): a scheme is scanned in a
+/// `MAX_SCHEME_LEN + 1` buffer, so 40 characters before `:/` make a scheme
+/// and 41 do not.
+const MAX_SCHEME_LEN: usize = 40;
+
+/// curl 7.76's `Curl_is_absolute_url`: a scheme only at the start, `ALPHA *
+/// ( ALPHA / DIGIT / "+" / "-" / "." )`, then `:` and `/`. The scheme is
+/// scanned in curl's `MAX_SCHEME_LEN + 1` buffer (`urlapi.c:703`, `:1336`):
+/// a prefix of more than 40 characters before `:/` is not a scheme, and the
+/// string is then relative. The remainder starts at the colon, so one to
+/// three slashes follow it (`http:/h` is a valid absolute URL to curl).
+fn absolute_scheme(url: &str) -> Option<(&str, &str)> {
+    let b = url.as_bytes();
+    if b.is_empty() {
+        return None;
+    }
+    // curl's WIN32 build: `c:...` is a drive path, not a scheme.
+    #[cfg(windows)]
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        return None;
+    }
+    let mut i = 0;
+    while i <= MAX_SCHEME_LEN && i < b.len() {
+        let c = b[i];
+        if c == b':' && b.get(i + 1) == Some(&b'/') {
+            return Some((&url[..i], &url[i + 1..]));
+        }
+        if c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.') {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    None
+}
+
+/// The schemes this build implements (the protocol list `VersionInfo`
+/// advertises).
+fn supported_scheme(scheme: &str) -> bool {
+    scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+}
+
+/// The default port of a scheme this build knows.
+fn default_port(scheme: &str) -> Option<u16> {
+    match scheme.to_ascii_lowercase().as_str() {
+        "http" => Some(80),
+        "https" => Some(443),
+        _ => None,
+    }
+}
+
+/// curl's `Curl_dedotdotify`: RFC 3986's `remove_dot_segments`, keeping
+/// empty segments (`/a//b` stays) and a trailing slash after `.` or `..`.
+fn dedotdotify(path: &str) -> String {
+    let absolute = path.starts_with('/');
+    let mut segments = path.split('/');
+    if absolute {
+        segments.next();
+    }
+    let mut out: Vec<&str> = Vec::new();
+    for segment in segments {
+        match segment {
+            "." => {}
+            ".." => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    let mut result = String::with_capacity(path.len());
+    if absolute {
+        result.push('/');
+    }
+    result.push_str(&out.join("/"));
+    let trailing = path.ends_with('/') || path.ends_with("/.") || path.ends_with("/..");
+    if trailing && !result.ends_with('/') {
+        result.push('/');
+    }
+    result
 }
 
 /// The legacy `CURLU_GUESS_SCHEME` table.
@@ -679,9 +819,14 @@ pub struct Url {
 impl Url {
     /// `scheme://[user[:password]@]host[:port][/path][?query][#fragment]`.
     /// A URL without a scheme is accepted when `flags` names one
-    /// (`CURLU_DEFAULT_SCHEME`, `CURLU_GUESS_SCHEME`), as curl does.
+    /// (`CURLU_DEFAULT_SCHEME`, `CURLU_GUESS_SCHEME`), as curl does. An
+    /// explicit scheme is lowercased and must be one curl knows unless
+    /// `CURLU_NON_SUPPORT_SCHEME` says otherwise; a guessed one is not
+    /// validated (7.76's `seturl`). Dot segments are removed unless
+    /// `CURLU_PATH_AS_IS`, and `CURLU_URLENCODE` encodes the whole tail
+    /// before it is split into path, query and fragment.
     fn parse(&mut self, url: &str, flags: c_uint) -> UrlCode {
-        let explicit = url.split_once("://");
+        let explicit = absolute_scheme(url);
         let had_scheme = explicit.is_some();
         let (scheme, rest) = match explicit {
             Some((scheme, rest)) => (Some(scheme), rest),
@@ -689,6 +834,24 @@ impl Url {
             None if flags & CURLU_GUESS_SCHEME != 0 => (None, url),
             None => return CURLUE_MALFORMED_INPUT,
         };
+        // `seturl` takes one to three slashes after an absolute scheme's
+        // colon (`http:/h`, `http://h`, `http:///h`).
+        let rest = if had_scheme {
+            let slashes = rest.bytes().take_while(|&b| b == b'/').count();
+            if !(1..=3).contains(&slashes) {
+                return CURLUE_MALFORMED_INPUT;
+            }
+            &rest[slashes..]
+        } else {
+            rest
+        };
+        let scheme = scheme.map(|s| s.to_ascii_lowercase());
+        if had_scheme
+            && flags & CURLU_NON_SUPPORT_SCHEME == 0
+            && !scheme.as_deref().is_some_and(supported_scheme)
+        {
+            return CURLUE_UNSUPPORTED_SCHEME;
+        }
         let (rest, fragment) = rest.split_once('#').map_or((rest, None), |(a, b)| (a, Some(b)));
         let (rest, query) = rest.split_once('?').map_or((rest, None), |(a, b)| (a, Some(b)));
         let (authority, path) = rest.find('/').map_or((rest, "/"), |i| (&rest[..i], &rest[i..]));
@@ -745,7 +908,35 @@ impl Url {
         if host.is_empty() {
             return CURLUE_MALFORMED_INPUT;
         }
-        let scheme = scheme.map(str::to_owned).unwrap_or_else(|| guess_scheme(host).to_owned());
+        let scheme = scheme.unwrap_or_else(|| guess_scheme(host).to_owned());
+        // `seturl` URL-encodes the whole unsplit tail first, then splits the
+        // fragment and query off it (so a fragment's space is a `+`).
+        let (path, query, fragment) = if flags & CURLU_URLENCODE != 0 && !path.is_empty() {
+            let mut tail = path.to_owned();
+            if let Some(query) = query {
+                tail.push('?');
+                tail.push_str(query);
+            }
+            if let Some(fragment) = fragment {
+                tail.push('#');
+                tail.push_str(fragment);
+            }
+            let encoded = encode_whole_path(&tail);
+            let (rest, fragment) = encoded
+                .split_once('#')
+                .map_or((encoded.as_str(), None), |(a, b)| (a, Some(b.to_owned())));
+            let (path, query) = rest
+                .split_once('?')
+                .map_or((rest, None), |(a, b)| (a, Some(b.to_owned())));
+            (path.to_owned(), query, fragment)
+        } else {
+            (path.to_owned(), query.map(str::to_owned), fragment.map(str::to_owned))
+        };
+        let path = if flags & CURLU_PATH_AS_IS != 0 {
+            path
+        } else {
+            dedotdotify(&path)
+        };
         let owned = |s: Option<&str>| s.map(str::to_owned);
         self.parts = Default::default();
         self.parts[1] = Some(scheme);
@@ -753,34 +944,80 @@ impl Url {
         self.parts[3] = owned(password);
         self.parts[5] = Some(host.to_owned());
         self.parts[6] = port;
-        self.parts[7] = Some(if flags & CURLU_URLENCODE != 0 {
-            encode_whole_path(path)
-        } else {
-            path.to_owned()
-        });
-        self.parts[8] = owned(query);
-        self.parts[9] = owned(fragment);
+        self.parts[7] = Some(path);
+        self.parts[8] = query;
+        self.parts[9] = fragment;
         CURLUE_OK
     }
 
-    fn whole(&self) -> Option<String> {
+    /// The URL the parts make. `CURLU_DEFAULT_SCHEME` supplies `https` when
+    /// the handle has no scheme (`CURLUE_NO_SCHEME` otherwise, checked
+    /// before the host as 7.76 does), `CURLU_DEFAULT_PORT` adds the
+    /// scheme's default port, and `CURLU_NO_DEFAULT_PORT` leaves it out.
+    fn whole(&self, flags: c_uint) -> Result<String, UrlCode> {
         let p = &self.parts;
-        let mut out = format!("{}://", p[1].as_deref()?);
-        if let Some(user) = &p[2] {
-            out.push_str(user);
+        // 7.76's `geturl` builds a `file:` URL from the path and fragment
+        // alone: no host, user, password, port or query. An unset path is
+        // the "(nil)" curl's own `aprintf` prints for a NULL string.
+        if let Some(scheme) = p[1].as_deref()
+            && scheme.eq_ignore_ascii_case("file")
+        {
+            let mut out = String::from("file://");
+            out.push_str(p[7].as_deref().unwrap_or("(nil)"));
+            if let Some(fragment) = &p[9] {
+                out.push('#');
+                out.push_str(fragment);
+            }
+            return Ok(out);
+        }
+        // Every other scheme needs the host first: an empty handle answers
+        // NO_HOST, and a host with no scheme answers NO_SCHEME.
+        let host = p[5].as_deref().ok_or(CURLUE_NO_HOST)?;
+        let scheme = match p[1].as_deref() {
+            Some(scheme) => scheme,
+            None if flags & CURLU_DEFAULT_SCHEME != 0 => "https",
+            None => return Err(CURLUE_NO_SCHEME),
+        };
+        let mut out = format!("{scheme}://");
+        // `geturl` prints the user field (empty when unset), then
+        // ":password" when a password is set, then '@' when either is.
+        if p[2].is_some() || p[3].is_some() {
+            out.push_str(p[2].as_deref().unwrap_or(""));
             if let Some(password) = &p[3] {
                 out.push(':');
                 out.push_str(password);
             }
             out.push('@');
         }
-        out.push_str(p[5].as_deref()?);
-        if let Some(port) = &p[6] {
+        out.push_str(host);
+        let default = default_port(scheme);
+        let mut port = p[6].clone();
+        if port.is_none() && flags & CURLU_DEFAULT_PORT != 0 {
+            port = default.map(|port| port.to_string());
+        }
+        if flags & CURLU_NO_DEFAULT_PORT != 0
+            && port.as_deref().and_then(|text| text.parse::<u16>().ok()) == default
+        {
+            port = None;
+        }
+        if let Some(port) = &port {
             out.push(':');
             out.push_str(port);
         }
-        out.push_str(p[7].as_deref().unwrap_or("/"));
-        if let Some(query) = &p[8] {
+        // `geturl` inserts a slash when the stored path does not start with
+        // one, and an absent path is a lone slash.
+        match p[7].as_deref() {
+            Some(path) if path.starts_with('/') => out.push_str(path),
+            Some(path) => {
+                out.push('/');
+                out.push_str(path);
+            }
+            None => out.push('/'),
+        }
+        // An empty query is stored but left out of the whole URL (7.76).
+        if let Some(query) = &p[8]
+            && !query.is_empty()
+        {
             out.push('?');
             out.push_str(query);
         }
@@ -788,8 +1025,137 @@ impl Url {
             out.push('#');
             out.push_str(fragment);
         }
-        Some(out)
+        Ok(out)
     }
+}
+
+/// curl 7.76's `concat_url`: a relative reference resolved against an
+/// absolute base (`https://h/a/b`), for `curl_url_set(CURLUPART_URL)` on a
+/// handle that already holds a URL. The pieces it appends are encoded as
+/// curl's `strcpy_url` does before merging. `None` when the base has no
+/// authority (there is nothing to merge into).
+fn concat_url(base: &str, relative: &str) -> Option<String> {
+    let host = base.find("//").map_or(0, |i| i + 2);
+    // `//host/path` is a host of its own: the base keeps its scheme only.
+    if let Some(rest) = relative.strip_prefix("//") {
+        let mut out = base.to_owned();
+        out.truncate(host);
+        out.push_str(&encode_url(rest, false));
+        return Some(out);
+    }
+    if !relative.starts_with('/') {
+        // A relative path or query: the base's query goes, and its last
+        // path segment too unless the reference is a query.
+        let mut out = base.to_owned();
+        if let Some(query) = out[host..].find('?') {
+            out.truncate(host + query);
+        }
+        if !relative.starts_with('?')
+            && let Some(slash) = out[host..].rfind('/')
+        {
+            out.truncate(host + slash);
+        }
+        // `.` and `..` climb the base's path; `..` stops at the host.
+        let mut rest = relative.strip_prefix("./").unwrap_or(relative);
+        let mut level = 0usize;
+        while let Some(stripped) = rest.strip_prefix("../") {
+            level += 1;
+            rest = stripped;
+        }
+        for _ in 0..level {
+            match out[host..].rfind('/') {
+                // Remove the last segment, keeping the slash before it (so
+                // climbing past the first one leaves `scheme://host/`).
+                Some(slash) if slash > 0 => out.truncate(host + slash + 1),
+                _ => {
+                    out.truncate(host);
+                    out.push('/');
+                    break;
+                }
+            }
+        }
+        if !(rest.starts_with('/') || rest.starts_with('?') || out.ends_with('/')) {
+            out.push('/');
+        }
+        out.push_str(&encode_url(rest, true));
+        return Some(out);
+    }
+    // An absolute path on the same host: the base keeps scheme and host.
+    let mut out = base.to_owned();
+    let end = match (out[host..].find('/'), out[host..].find('?')) {
+        (Some(slash), Some(query)) if query < slash => host + query,
+        (Some(slash), _) => host + slash,
+        (None, Some(query)) => host + query,
+        (None, None) => out.len(),
+    };
+    out.truncate(end);
+    out.push_str(&encode_url(relative, true));
+    Some(out)
+}
+
+/// curl 7.76's `find_host_sep`: where the host ends in a URL string (after
+/// the first `//`, at the first `/` or `?`, whichever comes first).
+fn host_separator(text: &str) -> usize {
+    let start = text.find("//").map_or(0, |i| i + 2);
+    let query = text[start..].find('?').map_or(text.len(), |i| start + i);
+    let slash = text[start..].find('/').map_or(text.len(), |i| start + i);
+    slash.min(query)
+}
+
+/// curl 7.76's `strcpy_url` for a piece being merged: printable bytes pass,
+/// a space is `%20` before `?` and `+` after, and bytes that are not
+/// printable are percent-encoded. `relative` writes from the start; a full
+/// URL skips its host (to the first `/` or `?`).
+fn encode_url(text: &str, relative: bool) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let skip = if relative { 0 } else { host_separator(text) };
+    let mut out = String::with_capacity(text.len());
+    out.push_str(&text[..skip]);
+    let mut before_query = true;
+    for &b in text[skip..].as_bytes() {
+        match b {
+            b'?' => {
+                before_query = false;
+                out.push('?');
+            }
+            b' ' if before_query => out.push_str("%20"),
+            b' ' => out.push('+'),
+            b if b < 0x20 || b == 0x7f || b >= 0x80 => {
+                out.push('%');
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0xf) as usize] as char);
+            }
+            b => out.push(b as char),
+        }
+    }
+    out
+}
+
+/// `Curl_urldecode` as `curl_url_get(CURLU_URLDECODE)` uses it: `%XX`
+/// decoded, a broken escape or a control byte refused.
+fn percent_decode(text: &[u8]) -> Result<Vec<u8>, UrlCode> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        if text[i] == b'%' {
+            let hex = |b: u8| (b as char).to_digit(16).map(|digit| digit as u8);
+            if i + 2 < text.len()
+                && let (Some(high), Some(low)) = (hex(text[i + 1]), hex(text[i + 2]))
+            {
+                let byte = high * 16 + low;
+                if byte < 0x20 || byte == 0x7f {
+                    return Err(CURLUE_URLDECODE);
+                }
+                out.push(byte);
+                i += 3;
+                continue;
+            }
+            return Err(CURLUE_URLDECODE);
+        }
+        out.push(text[i]);
+        i += 1;
+    }
+    Ok(out)
 }
 
 fn url<'a>(u: *mut Url) -> Option<&'a mut Url> {
@@ -823,14 +1189,58 @@ pub extern "C" fn curl_url_set(u: *mut Url, what: c_int, content: *const c_char,
     let value = text(content).map(|c| c.to_string_lossy().into_owned());
     if what == URL {
         return match value {
-            Some(v) => u.parse(&v, flags),
             None => {
                 *u = Url::default();
                 CURLUE_OK
             }
+            Some(v) if v.is_empty() => {
+                // A blank reference keeps the URL the handle already holds.
+                // A deliberate deviation from curl 7.76: its `seturl` routes
+                // an empty part through `concat_url` (urlapi.c:1336-1363),
+                // whose base truncation (urlapi.c:300-317) and slash append
+                // (:409-416) turn a set on `https://h/a/b` into
+                // `https://h/a/`. RFC 3986 calls "" the same-document
+                // reference, which keeps the URL, and that is the lower-risk
+                // reading here. On an empty handle there is nothing to keep
+                // and it is parsed alone (and refused).
+                match u.whole(CURLU_DEFAULT_SCHEME) {
+                    Ok(_) => CURLUE_OK,
+                    Err(_) => u.parse(&v, flags),
+                }
+            }
+            Some(v) if absolute_scheme(&v).is_some() => u.parse(&v, flags),
+            Some(v) => {
+                // A relative reference is resolved against the handle's
+                // URL, as curl 7.76's `concat_url` does. An empty handle has
+                // nothing to resolve against and is parsed alone.
+                match u.whole(flags) {
+                    Ok(base) => match concat_url(&base, &v) {
+                        Some(joined) => u.parse(&joined, flags),
+                        None => CURLUE_MALFORMED_INPUT,
+                    },
+                    Err(_) => u.parse(&v, flags),
+                }
+            }
         };
     }
-    // A port is never URL-encoded; curl normalises it to a decimal number.
+    // A scheme is stored as given (curl does not lowercase a set part). Its
+    // length is checked first -- 7.76 answers MALFORMED_INPUT for more than
+    // `MAX_SCHEME_LEN` bytes even with `CURLU_NON_SUPPORT_SCHEME` -- and an
+    // explicit one must be one curl knows unless the caller says so.
+    if index == 1 && let Some(v) = &value {
+        if v.len() > MAX_SCHEME_LEN {
+            return CURLUE_MALFORMED_INPUT;
+        }
+        if flags & CURLU_NON_SUPPORT_SCHEME == 0 && !supported_scheme(v) {
+            return CURLUE_UNSUPPORTED_SCHEME;
+        }
+    }
+    // A deliberate deviation from both curl baselines: 7.76 stores the port
+    // text verbatim (`" 0080"` stays `" 0080"`) and 8.23 rejects anything
+    // that is not a canonical number. This build normalises through
+    // `port_part` (`" 0080"` is stored as `"80"`); the title supplies
+    // well-formed ports, and a canonical store keeps `curl_url_get`
+    // round-trips stable. A port is never URL-encoded.
     if index == 6 {
         return match value {
             Some(v) => match port_part(&v) {
@@ -874,32 +1284,70 @@ pub extern "C" fn curl_url_set(u: *mut Url, what: c_int, content: *const c_char,
     CURLUE_OK
 }
 /// `curl_url_get(url, part, out, flags)`: a copy the title frees with
-/// `curl_free`, or the "no such part" code.
-pub extern "C" fn curl_url_get(u: *mut Url, what: c_int, out: *mut *mut c_char, _flags: c_uint) -> UrlCode {
+/// `curl_free`, or the "no such part" code. `CURLU_URLDECODE` decodes the
+/// text parts (a query's `+` becomes a space first; a scheme or port is
+/// never decoded), and the whole URL honours `CURLU_DEFAULT_SCHEME`,
+/// `CURLU_DEFAULT_PORT` and `CURLU_NO_DEFAULT_PORT`.
+pub extern "C" fn curl_url_get(u: *mut Url, what: c_int, out: *mut *mut c_char, flags: c_uint) -> UrlCode {
     let Some(u) = url(u) else {
         return CURLUE_BAD_HANDLE;
     };
     if out.is_null() {
         return CURLUE_BAD_PARTPOINTER;
     }
+    // curl 7.76 writes `*out = NULL` once here, after the handle and out
+    // pointer checks, so every later failure (an unknown part, a URL that
+    // does not build) leaves the title's pointer null.
+    // SAFETY: the title's out parameter.
+    unsafe { out.write(std::ptr::null_mut()) };
     let Some(index) = usize::try_from(what).ok().filter(|&i| i < PARTS) else {
         return CURLUE_UNKNOWN_PART;
     };
     let value = match what {
-        URL => u.whole(),
+        URL => match u.whole(flags) {
+            Ok(url) => Some(url),
+            Err(code) => return code,
+        },
         // A URL always has a path.
         7 => Some(u.parts[7].clone().unwrap_or_else(|| "/".into())),
+        // The port part answers the scheme's default when asked, and hides
+        // a stored default port when asked.
+        PORT => {
+            let port = u.parts[6].clone();
+            let scheme = u.parts[1].as_deref();
+            if port.is_none() && flags & CURLU_DEFAULT_PORT != 0 {
+                scheme.and_then(default_port).map(|port| port.to_string())
+            } else if let (Some(port), Some(scheme)) = (&port, scheme)
+                && flags & CURLU_NO_DEFAULT_PORT != 0
+                && port.parse::<u16>().ok() == default_port(scheme)
+            {
+                None
+            } else {
+                port
+            }
+        }
         _ => u.parts[index].clone(),
     };
-    // SAFETY: the title's out parameter.
-    unsafe { out.write(std::ptr::null_mut()) };
     match value {
         Some(v) => {
+            let bytes = if flags & CURLU_URLDECODE != 0 && !matches!(what, URL | SCHEME | PORT) {
+                let text = if what == QUERY {
+                    // curl's `plusdecode` runs before the percent decode.
+                    v.bytes().map(|b| if b == b'+' { b' ' } else { b }).collect()
+                } else {
+                    v.into_bytes()
+                };
+                match percent_decode(&text) {
+                    Ok(decoded) => decoded,
+                    Err(code) => return code,
+                }
+            } else {
+                v.into_bytes()
+            };
             // SAFETY: as above.
-            unsafe { out.write(give(v.as_bytes())) };
+            unsafe { out.write(give(&bytes)) };
             CURLUE_OK
         }
-        None if what == URL => CURLUE_MALFORMED_INPUT,
         None => no_part(index),
     }
 }
@@ -910,8 +1358,12 @@ pub extern "C" fn curl_version() -> *const c_char {
     c"libcurl/7.76.0 (LVInux, offline)".as_ptr()
 }
 
-/// `curl_version_info_data` up to `CURLVERSION_SIXTH`: the version, no SSL,
-/// no zlib, HTTP and HTTPS (the protocols titles ask for), nothing else.
+/// `curl_version_info_data` at `CURLVERSION_NINTH`, 7.76's
+/// `CURLVERSION_NOW` (curl.h:2877): the version, no SSL, no zlib, HTTP and
+/// HTTPS (the protocols titles ask for), and the SEVENTH..NINTH tail
+/// (`cainfo`, `capath`, zstd, `hyper_version`) all empty. A caller indexing
+/// by its 7.76 header reads the whole struct, so its size and offsets are
+/// pinned by a test below.
 #[repr(C)]
 pub struct VersionInfo {
     age: c_int,
@@ -933,6 +1385,14 @@ pub struct VersionInfo {
     nghttp2_ver_num: c_uint,
     nghttp2_version: *const c_char,
     quic_version: *const c_char,
+    // CURLVERSION_SEVENTH.
+    cainfo: *const c_char,
+    capath: *const c_char,
+    // CURLVERSION_EIGHTH.
+    zstd_ver_num: c_uint,
+    zstd_version: *const c_char,
+    // CURLVERSION_NINTH.
+    hyper_version: *const c_char,
 }
 
 struct Shared<T>(T);
@@ -947,7 +1407,7 @@ pub extern "C" fn curl_version_info(_age: c_int) -> *const VersionInfo {
     let null = std::ptr::null();
     let info = INFO.get_or_init(|| {
         Shared(VersionInfo {
-            age: 5, // CURLVERSION_SIXTH
+            age: 8, // CURLVERSION_NINTH
             version: c"7.76.0".as_ptr(),
             version_num: 0x07_4c_00,
             host: c"x86_64-pc-win32".as_ptr(),
@@ -966,6 +1426,11 @@ pub extern "C" fn curl_version_info(_age: c_int) -> *const VersionInfo {
             nghttp2_ver_num: 0,
             nghttp2_version: null,
             quic_version: null,
+            cainfo: null,
+            capath: null,
+            zstd_ver_num: 0,
+            zstd_version: null,
+            hyper_version: null,
         })
     });
     &info.0
@@ -1145,7 +1610,12 @@ mod tests {
         assert_eq!(get(URL), (CURLUE_OK, Some(input.to_str().unwrap().into())));
         assert_eq!(curl_url_set(u, 6, std::ptr::null(), 0), CURLUE_OK);
         assert_eq!(get(6), (15, None), "CURLUE_NO_PORT");
-        assert_eq!(curl_url_set(u, URL, c"not a url".as_ptr(), 0), CURLUE_MALFORMED_INPUT);
+        // A scheme-less string is only refused on a handle with nothing to
+        // resolve it against; this one holds a URL, so it would be a
+        // relative reference. The empty handle is the malformed case.
+        let fresh = curl_url();
+        assert_eq!(curl_url_set(fresh, URL, c"not a url".as_ptr(), 0), CURLUE_MALFORMED_INPUT);
+        curl_url_cleanup(fresh);
         assert_eq!(get(42).0, CURLUE_UNKNOWN_PART);
         curl_url_cleanup(u);
 
@@ -1171,16 +1641,29 @@ mod tests {
         );
         assert_eq!(get(1), (CURLUE_OK, Some("https".into())));
         assert_eq!(get(URL), (CURLUE_OK, Some("https://example.com/x".into())));
+        // A guess is made on a scheme-less URL of its own; on a populated
+        // handle a scheme-less string is a relative reference and takes the
+        // old URL's host, so each guess gets a fresh handle.
+        let guessed = curl_url();
+        let guess = |what| {
+            let mut out = std::ptr::null_mut();
+            (curl_url_get(guessed, what, &mut out, 0), (!out.is_null()).then(|| taken(out)))
+        };
         assert_eq!(
-            curl_url_set(u, URL, c"ftp.example.com/x".as_ptr(), CURLU_GUESS_SCHEME),
+            curl_url_set(guessed, URL, c"ftp.example.com/x".as_ptr(), CURLU_GUESS_SCHEME),
             CURLUE_OK
         );
-        assert_eq!(get(1), (CURLUE_OK, Some("ftp".into())));
+        assert_eq!(guess(1), (CURLUE_OK, Some("ftp".into())));
+        curl_url_cleanup(guessed);
+        let guessed = curl_url();
         assert_eq!(
-            curl_url_set(u, URL, c"example.com/x".as_ptr(), CURLU_GUESS_SCHEME),
+            curl_url_set(guessed, URL, c"example.com/x".as_ptr(), CURLU_GUESS_SCHEME),
             CURLUE_OK
         );
-        assert_eq!(get(1), (CURLUE_OK, Some("http".into())));
+        let mut out = std::ptr::null_mut();
+        assert_eq!(curl_url_get(guessed, 1, &mut out, 0), CURLUE_OK);
+        assert_eq!(taken(out), "http");
+        curl_url_cleanup(guessed);
         // Ports: decimal, 1..=65535, leading zeroes dropped.
         for bad in [c"http://host:0/x", c"http://host:99999/x", c"http://host:abc/x"] {
             assert_eq!(curl_url_set(u, URL, bad.as_ptr(), 0), CURLUE_BAD_PORT_NUMBER);
@@ -1203,5 +1686,435 @@ mod tests {
         assert_eq!(curl_url_set(u, 7, c"/a b/c".as_ptr(), CURLU_URLENCODE), CURLUE_OK);
         assert_eq!(get(7), (CURLUE_OK, Some("/a%20b/c".into())));
         curl_url_cleanup(u);
+    }
+
+    /// The scheme is only a scheme at the start, followed by `:` and one to
+    /// three slashes: `://` inside a path or a query does not make one. The
+    /// whole tail is encoded before the query and fragment are split from it.
+    #[test]
+    fn a_scheme_is_only_a_scheme_at_the_start() {
+        let url = |u: *mut Url| {
+            let mut out = std::ptr::null_mut();
+            assert_eq!(curl_url_get(u, URL, &mut out, 0), CURLUE_OK);
+            taken(out)
+        };
+        let u = curl_url();
+        assert_eq!(curl_url_set(u, URL, c"http:/h".as_ptr(), 0), CURLUE_OK);
+        assert_eq!(url(u), "http://h/");
+        assert_eq!(curl_url_set(u, URL, c"http:///h".as_ptr(), 0), CURLUE_OK);
+        assert_eq!(url(u), "http://h/");
+        assert_eq!(curl_url_set(u, URL, c"http://h/a".as_ptr(), 0), CURLUE_OK);
+        assert_eq!(curl_url_set(u, URL, c"http://h/a?next=http://x".as_ptr(), 0), CURLUE_OK);
+        assert_eq!(url(u), "http://h/a?next=http://x");
+        curl_url_cleanup(u);
+        // A scheme-less URL with a query that looks absolute is guessed, not
+        // split at its `://`.
+        let g = curl_url();
+        assert_eq!(
+            curl_url_set(g, URL, c"example.com/p?next=http://x".as_ptr(), CURLU_GUESS_SCHEME),
+            CURLUE_OK
+        );
+        assert_eq!(url(g), "http://example.com/p?next=http://x");
+        curl_url_cleanup(g);
+        // The whole tail is encoded before `?` and `#` split it (7.76).
+        let e = curl_url();
+        assert_eq!(
+            curl_url_set(e, URL, c"http://h/p?a b#c d".as_ptr(), CURLU_URLENCODE),
+            CURLUE_OK
+        );
+        let part = |what| {
+            let mut out = std::ptr::null_mut();
+            assert_eq!(curl_url_get(e, what, &mut out, 0), CURLUE_OK);
+            taken(out)
+        };
+        assert_eq!(part(7), "/p");
+        assert_eq!(part(8), "a+b");
+        assert_eq!(part(9), "c+d");
+        assert_eq!(part(URL), "http://h/p?a+b#c+d");
+        curl_url_cleanup(e);
+    }
+
+    /// curl scans a scheme in a `MAX_SCHEME_LEN + 1` buffer
+    /// (urlapi-int.h:26): 40 characters before `:/` is a scheme, 41 is not
+    /// and the string is a relative reference.
+    #[test]
+    fn a_scheme_stops_at_forty_characters() {
+        let forty = "a".repeat(MAX_SCHEME_LEN);
+        let url = format!("{forty}:/h");
+        assert_eq!(absolute_scheme(&url), Some((forty.as_str(), "/h")));
+        let forty_one = "a".repeat(MAX_SCHEME_LEN + 1);
+        let url = format!("{forty_one}:/h");
+        assert_eq!(absolute_scheme(&url), None, "41 characters is no scheme");
+        // Through the URL part: 41 characters is resolved against the
+        // handle, not stored as a scheme.
+        let u = curl_url();
+        assert_eq!(curl_url_set(u, URL, c"https://h/a/b".as_ptr(), 0), CURLUE_OK);
+        let relative = std::ffi::CString::new(format!("{forty_one}:/h")).unwrap();
+        assert_eq!(curl_url_set(u, URL, relative.as_ptr(), 0), CURLUE_OK);
+        let mut out = std::ptr::null_mut();
+        assert_eq!(curl_url_get(u, URL, &mut out, 0), CURLUE_OK);
+        let joined = taken(out);
+        curl_url_cleanup(u);
+        assert!(joined.starts_with("https://h/a/"), "{joined}");
+    }
+
+    /// A scheme-less URL set on a handle that holds one is a relative
+    /// reference, resolved as curl 7.76's `concat_url` does.
+    #[test]
+    fn a_relative_url_is_resolved_against_the_handle() {
+        let resolve = |relative: &str| {
+            let u = curl_url();
+            assert_eq!(curl_url_set(u, URL, c"https://h/a/b".as_ptr(), 0), CURLUE_OK);
+            let relative = std::ffi::CString::new(relative).unwrap();
+            assert_eq!(curl_url_set(u, URL, relative.as_ptr(), 0), CURLUE_OK);
+            let mut out = std::ptr::null_mut();
+            assert_eq!(curl_url_get(u, URL, &mut out, 0), CURLUE_OK);
+            let url = taken(out);
+            curl_url_cleanup(u);
+            url
+        };
+        for (relative, want) in [
+            ("../c", "https://h/c"),
+            ("", "https://h/a/b"),
+            ("?q=1", "https://h/a/b?q=1"),
+            ("//x/y", "https://x/y"),
+            ("/z", "https://h/z"),
+            ("./d", "https://h/a/d"),
+            ("c", "https://h/a/c"),
+        ] {
+            assert_eq!(resolve(relative), want, "{relative:?}");
+        }
+        // On an empty handle there is nothing to resolve against.
+        let u = curl_url();
+        assert_eq!(curl_url_set(u, URL, c"../c".as_ptr(), 0), CURLUE_MALFORMED_INPUT);
+        curl_url_cleanup(u);
+    }
+
+    /// `curl_url_get`'s flags and missing-part codes, as 7.76 numbers them.
+    #[test]
+    fn url_get_flags_and_missing_parts_follow_curl() {
+        let u = curl_url();
+        let get = |what, flags| {
+            let mut out = std::ptr::null_mut();
+            let code = curl_url_get(u, what, &mut out, flags);
+            (code, (!out.is_null()).then(|| taken(out)))
+        };
+        assert_eq!(get(URL, 0).0, CURLUE_NO_HOST, "an empty handle");
+        assert_eq!(get(SCHEME, 0).0, CURLUE_NO_SCHEME);
+        assert_eq!(curl_url_set(u, 5, c"h".as_ptr(), 0), CURLUE_OK);
+        assert_eq!(get(URL, 0).0, CURLUE_NO_SCHEME, "a host without a scheme");
+        assert_eq!(get(URL, CURLU_DEFAULT_SCHEME).1, Some("https://h/".into()));
+        assert_eq!(curl_url_set(u, SCHEME, c"http".as_ptr(), 0), CURLUE_OK);
+        assert_eq!(get(URL, 0).1, Some("http://h/".into()));
+        assert_eq!(get(PORT, CURLU_DEFAULT_PORT).1, Some("80".into()));
+        assert_eq!(curl_url_set(u, PORT, c"80".as_ptr(), 0), CURLUE_OK);
+        assert_eq!(get(PORT, CURLU_NO_DEFAULT_PORT), (CURLUE_NO_PORT, None));
+        assert_eq!(curl_url_set(u, QUERY, c"a+b%21".as_ptr(), 0), CURLUE_OK);
+        assert_eq!(get(QUERY, CURLU_URLDECODE).1, Some("a b!".into()));
+        assert_eq!(get(QUERY, 0).1, Some("a+b%21".into()));
+        // 7.76 has no CURLUE_NO_ZONEID: the zone id answers UNKNOWN_PART.
+        assert_eq!(get(10, 0).0, CURLUE_UNKNOWN_PART);
+        // A scheme part must be one this build implements.
+        assert_eq!(curl_url_set(u, SCHEME, c"ftp".as_ptr(), 0), CURLUE_UNSUPPORTED_SCHEME);
+        assert_eq!(
+            curl_url_set(u, SCHEME, c"ftp".as_ptr(), CURLU_NON_SUPPORT_SCHEME),
+            CURLUE_OK
+        );
+        curl_url_cleanup(u);
+    }
+
+    /// Parsing lowercases an explicit scheme, removes dot segments (unless
+    /// `CURLU_PATH_AS_IS`) and refuses a scheme this build does not have
+    /// (unless `CURLU_NON_SUPPORT_SCHEME`); a guessed scheme is not refused.
+    #[test]
+    fn parsing_normalizes_and_validates_the_scheme() {
+        let url = |u: *mut Url, what, flags| {
+            let mut out = std::ptr::null_mut();
+            assert_eq!(curl_url_get(u, what, &mut out, flags), CURLUE_OK);
+            taken(out)
+        };
+        let u = curl_url();
+        assert_eq!(curl_url_set(u, URL, c"HTTP://H/a/../b".as_ptr(), 0), CURLUE_OK);
+        assert_eq!(url(u, 1, 0), "http");
+        assert_eq!(url(u, URL, 0), "http://H/b");
+        assert_eq!(url(u, 7, 0), "/b");
+        assert_eq!(curl_url_set(u, URL, c"ftp://h/x".as_ptr(), 0), CURLUE_UNSUPPORTED_SCHEME);
+        assert_eq!(
+            curl_url_set(u, URL, c"ftp://h/x".as_ptr(), CURLU_NON_SUPPORT_SCHEME),
+            CURLUE_OK
+        );
+        assert_eq!(url(u, 1, 0), "ftp");
+        // A guessed scheme is not validated.
+        let g = curl_url();
+        assert_eq!(
+            curl_url_set(g, URL, c"ftp.example.com/x".as_ptr(), CURLU_GUESS_SCHEME),
+            CURLUE_OK
+        );
+        assert_eq!(url(g, 1, 0), "ftp");
+        curl_url_cleanup(g);
+        // `CURLU_PATH_AS_IS` keeps the dot segments.
+        assert_eq!(
+            curl_url_set(u, URL, c"http://h/a/../b".as_ptr(), CURLU_PATH_AS_IS),
+            CURLUE_OK
+        );
+        assert_eq!(url(u, 7, 0), "/a/../b");
+        // Dot-segment removal keeps empty segments, as curl does.
+        assert_eq!(curl_url_set(u, URL, c"http://h/a//b/./c".as_ptr(), 0), CURLUE_OK);
+        assert_eq!(url(u, URL, 0), "http://h/a//b/c");
+        curl_url_cleanup(u);
+    }
+
+    /// `curl_url_set`'s `CURLUPART_SCHEME` case checks the length before the
+    /// protocol list: 41 bytes are `CURLUE_MALFORMED_INPUT` with or without
+    /// `CURLU_NON_SUPPORT_SCHEME`, and the stored scheme is left alone.
+    #[test]
+    fn a_set_scheme_stops_at_forty_characters() {
+        let u = curl_url();
+        assert_eq!(curl_url_set(u, SCHEME, c"http".as_ptr(), 0), CURLUE_OK);
+        let forty_one = std::ffi::CString::new("a".repeat(MAX_SCHEME_LEN + 1)).unwrap();
+        assert_eq!(
+            curl_url_set(u, SCHEME, forty_one.as_ptr(), 0),
+            CURLUE_MALFORMED_INPUT
+        );
+        assert_eq!(
+            curl_url_set(u, SCHEME, forty_one.as_ptr(), CURLU_NON_SUPPORT_SCHEME),
+            CURLUE_MALFORMED_INPUT
+        );
+        let stored = |what| {
+            let mut out = std::ptr::null_mut();
+            assert_eq!(curl_url_get(u, what, &mut out, 0), CURLUE_OK);
+            taken(out)
+        };
+        assert_eq!(stored(SCHEME), "http", "the failed set changes nothing");
+        let forty = std::ffi::CString::new("a".repeat(MAX_SCHEME_LEN)).unwrap();
+        assert_eq!(
+            curl_url_set(u, SCHEME, forty.as_ptr(), CURLU_NON_SUPPORT_SCHEME),
+            CURLUE_OK
+        );
+        assert_eq!(stored(SCHEME), "a".repeat(MAX_SCHEME_LEN));
+        curl_url_cleanup(u);
+    }
+
+    /// `geturl` builds a `file:` URL from its path and fragment alone, so it
+    /// needs no host and ignores user, password, port (and the query); the
+    /// prefix is lowercase even when the stored scheme is not.
+    #[test]
+    fn a_file_url_ignores_host_user_and_port() {
+        const USER: c_int = 2;
+        const PASSWORD: c_int = 3;
+        const HOST: c_int = 5;
+        const PATH: c_int = 7;
+        const QUERY: c_int = 8;
+        const FRAGMENT: c_int = 9;
+        let url = |u: *mut Url| {
+            let mut out = std::ptr::null_mut();
+            assert_eq!(curl_url_get(u, URL, &mut out, 0), CURLUE_OK);
+            taken(out)
+        };
+        let u = curl_url();
+        assert_eq!(
+            curl_url_set(u, SCHEME, c"file".as_ptr(), CURLU_NON_SUPPORT_SCHEME),
+            CURLUE_OK
+        );
+        assert_eq!(curl_url_set(u, PATH, c"/x".as_ptr(), 0), CURLUE_OK);
+        assert_eq!(url(u), "file:///x", "no host is needed");
+        assert_eq!(curl_url_set(u, HOST, c"h".as_ptr(), 0), CURLUE_OK);
+        assert_eq!(curl_url_set(u, USER, c"u".as_ptr(), 0), CURLUE_OK);
+        assert_eq!(curl_url_set(u, PASSWORD, c"pw".as_ptr(), 0), CURLUE_OK);
+        assert_eq!(curl_url_set(u, PORT, c"99".as_ptr(), 0), CURLUE_OK);
+        assert_eq!(curl_url_set(u, QUERY, c"q=1".as_ptr(), 0), CURLUE_OK);
+        assert_eq!(
+            url(u),
+            "file:///x",
+            "host, user, password, port and query are ignored"
+        );
+        assert_eq!(curl_url_set(u, FRAGMENT, c"top".as_ptr(), 0), CURLUE_OK);
+        assert_eq!(url(u), "file:///x#top");
+        assert_eq!(
+            curl_url_set(u, SCHEME, c"FILE".as_ptr(), CURLU_NON_SUPPORT_SCHEME),
+            CURLUE_OK
+        );
+        assert_eq!(url(u), "file:///x#top", "the file: prefix is lowercase");
+        curl_url_cleanup(u);
+    }
+
+    /// `geturl` puts a slash before a stored path that does not start with
+    /// one; an empty path is that slash by itself.
+    #[test]
+    fn a_path_without_a_leading_slash_gets_one() {
+        const PATH: c_int = 7;
+        let url = |u: *mut Url| {
+            let mut out = std::ptr::null_mut();
+            assert_eq!(curl_url_get(u, URL, &mut out, 0), CURLUE_OK);
+            taken(out)
+        };
+        let u = curl_url();
+        assert_eq!(curl_url_set(u, URL, c"https://h".as_ptr(), 0), CURLUE_OK);
+        assert_eq!(curl_url_set(u, PATH, c"x".as_ptr(), 0), CURLUE_OK);
+        assert_eq!(url(u), "https://h/x");
+        assert_eq!(curl_url_set(u, PATH, c"x/y".as_ptr(), 0), CURLUE_OK);
+        assert_eq!(url(u), "https://h/x/y");
+        assert_eq!(curl_url_set(u, PATH, c"/x".as_ptr(), 0), CURLUE_OK);
+        assert_eq!(url(u), "https://h/x", "a leading slash is not doubled");
+        assert_eq!(curl_url_set(u, PATH, c"".as_ptr(), 0), CURLUE_OK);
+        assert_eq!(url(u), "https://h/", "an empty path is a lone slash");
+        curl_url_cleanup(u);
+    }
+
+    /// `CURLUPART_PORT` goes through `strtol`, so leading whitespace and a
+    /// sign are accepted, the range check comes before the trailing-junk
+    /// check, and a bad number is `BAD_PORT_NUMBER`, not `MALFORMED_INPUT`.
+    /// An accepted port is stored canonically (`" 0080"` becomes `"80"`): a
+    /// deliberate, documented deviation from curl 7.76, which stores the
+    /// text verbatim, and from 8.23, which rejects the set outright. The
+    /// title supplies well-formed ports, and canonical text keeps
+    /// round-trips stable (see `curl_url_set`'s port branch).
+    #[test]
+    fn a_set_port_is_strtol() {
+        let u = curl_url();
+        let set = |text: &str| {
+            let text = std::ffi::CString::new(text).unwrap();
+            curl_url_set(u, PORT, text.as_ptr(), 0)
+        };
+        let port = || {
+            let mut out = std::ptr::null_mut();
+            let code = curl_url_get(u, PORT, &mut out, 0);
+            (code, (!out.is_null()).then(|| taken(out)))
+        };
+        for (text, want) in [
+            ("80", "80"),
+            (" 80", "80"),
+            ("\t80", "80"),
+            ("\x0b80", "80"),
+            ("+80", "80"),
+            ("00080", "80"),
+            ("65535", "65535"),
+        ] {
+            assert_eq!(set(text), CURLUE_OK, "{text:?}");
+            assert_eq!(port(), (CURLUE_OK, Some(want.to_owned())), "{text:?}");
+        }
+        for (text, want) in [
+            ("", CURLUE_BAD_PORT_NUMBER),
+            (" ", CURLUE_BAD_PORT_NUMBER),
+            ("0", CURLUE_BAD_PORT_NUMBER),
+            ("+", CURLUE_BAD_PORT_NUMBER),
+            ("-80", CURLUE_BAD_PORT_NUMBER),
+            ("0x10", CURLUE_BAD_PORT_NUMBER),
+            ("70000", CURLUE_BAD_PORT_NUMBER),
+            ("70000x", CURLUE_BAD_PORT_NUMBER),
+            ("999999999999999999999", CURLUE_BAD_PORT_NUMBER),
+            ("80x", CURLUE_MALFORMED_INPUT),
+            ("80 ", CURLUE_MALFORMED_INPUT),
+            ("80.5", CURLUE_MALFORMED_INPUT),
+        ] {
+            assert_eq!(set(text), want, "{text:?}");
+        }
+        // A refused port leaves the stored one alone.
+        assert_eq!(port(), (CURLUE_OK, Some("65535".to_owned())));
+        curl_url_cleanup(u);
+    }
+
+    /// `geturl` prints a password even when the user field is unset:
+    /// `:pw@host`, as curl's format string does.
+    #[test]
+    fn a_password_without_a_user_is_printed() {
+        const USER: c_int = 2;
+        const PASSWORD: c_int = 3;
+        let url = |u: *mut Url| {
+            let mut out = std::ptr::null_mut();
+            assert_eq!(curl_url_get(u, URL, &mut out, 0), CURLUE_OK);
+            taken(out)
+        };
+        let u = curl_url();
+        assert_eq!(curl_url_set(u, URL, c"https://h/".as_ptr(), 0), CURLUE_OK);
+        assert_eq!(curl_url_set(u, PASSWORD, c"pw".as_ptr(), 0), CURLUE_OK);
+        assert_eq!(url(u), "https://:pw@h/");
+        assert_eq!(curl_url_set(u, USER, c"u".as_ptr(), 0), CURLUE_OK);
+        assert_eq!(url(u), "https://u:pw@h/");
+        curl_url_cleanup(u);
+    }
+
+    /// The offline debug line names the scheme and host only: a title's URL
+    /// can carry a user, a password, a path, a query and a fragment, and
+    /// none of them may reach the log. A URL that does not parse is logged
+    /// as `unparseable`.
+    #[test]
+    fn a_logged_url_keeps_only_scheme_and_host() {
+        let logged = log_url(Some(c"https://user:secret@host:443/p?token=abc#f"));
+        assert_eq!(logged, "https://host");
+        for secret in ["user", "secret", "token", "abc"] {
+            assert!(!logged.contains(secret), "{secret} leaked into {logged}");
+        }
+        assert_eq!(log_url(Some(c"not a url")), "unparseable");
+        assert_eq!(log_url(None), "unparseable");
+    }
+
+    /// `curl_url_get` writes `*out = NULL` once, after the handle and out
+    /// pointer checks, as curl 7.76 does, so a failure never leaves the
+    /// title's stale value behind. The handle check comes first: a null
+    /// handle has no out parameter to write.
+    #[test]
+    fn a_failed_get_clears_the_out_pointer() {
+        let u = curl_url();
+        let mut out = 0x1234usize as *mut c_char;
+        assert_eq!(curl_url_get(u, URL, &mut out, 0), CURLUE_NO_HOST);
+        assert!(out.is_null(), "an empty handle's URL nulls *out");
+
+        let mut out = 0x1234usize as *mut c_char;
+        assert_eq!(curl_url_get(u, 99, &mut out, 0), CURLUE_UNKNOWN_PART);
+        assert!(out.is_null(), "an unknown part nulls *out");
+        curl_url_cleanup(u);
+
+        let mut out = 0x1234usize as *mut c_char;
+        assert_eq!(
+            curl_url_get(std::ptr::null_mut(), URL, &mut out, 0),
+            CURLUE_BAD_HANDLE
+        );
+        assert_eq!(out as usize, 0x1234, "the handle check writes nothing");
+    }
+
+    /// The 7.76 header (`curl.h:2877`, `:2907-2931`) has
+    /// `CURLVERSION_NOW = CURLVERSION_NINTH` (8), and its struct continues
+    /// past `quic_version` with `cainfo`, `capath`, `zstd_ver_num`,
+    /// `zstd_version` and `hyper_version`. A caller indexing by that header
+    /// reads the whole allocation, so the x86-64 layout is pinned here.
+    #[test]
+    fn version_info_matches_the_7_76_ninth_layout() {
+        use std::mem::{offset_of, size_of};
+        assert_eq!(size_of::<VersionInfo>(), 192);
+        assert_eq!(offset_of!(VersionInfo, age), 0);
+        assert_eq!(offset_of!(VersionInfo, version), 8);
+        assert_eq!(offset_of!(VersionInfo, version_num), 16);
+        assert_eq!(offset_of!(VersionInfo, host), 24);
+        assert_eq!(offset_of!(VersionInfo, features), 32);
+        assert_eq!(offset_of!(VersionInfo, ssl_version), 40);
+        assert_eq!(offset_of!(VersionInfo, ssl_version_num), 48);
+        assert_eq!(offset_of!(VersionInfo, libz_version), 56);
+        assert_eq!(offset_of!(VersionInfo, protocols), 64);
+        assert_eq!(offset_of!(VersionInfo, ares), 72);
+        assert_eq!(offset_of!(VersionInfo, ares_num), 80);
+        assert_eq!(offset_of!(VersionInfo, libidn), 88);
+        assert_eq!(offset_of!(VersionInfo, iconv_ver_num), 96);
+        assert_eq!(offset_of!(VersionInfo, libssh_version), 104);
+        assert_eq!(offset_of!(VersionInfo, brotli_ver_num), 112);
+        assert_eq!(offset_of!(VersionInfo, brotli_version), 120);
+        assert_eq!(offset_of!(VersionInfo, nghttp2_ver_num), 128);
+        assert_eq!(offset_of!(VersionInfo, nghttp2_version), 136);
+        assert_eq!(offset_of!(VersionInfo, quic_version), 144);
+        assert_eq!(offset_of!(VersionInfo, cainfo), 152);
+        assert_eq!(offset_of!(VersionInfo, capath), 160);
+        assert_eq!(offset_of!(VersionInfo, zstd_ver_num), 168);
+        assert_eq!(offset_of!(VersionInfo, zstd_version), 176);
+        assert_eq!(offset_of!(VersionInfo, hyper_version), 184);
+        let info = curl_version_info(0);
+        // SAFETY: `curl_version_info` answers a process-lifetime static.
+        unsafe {
+            assert_eq!((*info).age, 8, "CURLVERSION_NINTH");
+            assert!((*info).cainfo.is_null());
+            assert!((*info).capath.is_null());
+            assert_eq!((*info).zstd_ver_num, 0);
+            assert!((*info).zstd_version.is_null());
+            assert!((*info).hyper_version.is_null());
+        }
     }
 }

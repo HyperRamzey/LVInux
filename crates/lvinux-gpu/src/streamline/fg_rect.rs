@@ -32,6 +32,16 @@ const SCAN_PERCENT: u32 = 30;
 /// Rows of difference two detections may have and still be the same.
 const TOLERANCE: u32 = 2;
 const SLOTS: usize = 3;
+// A copy's slot comes from the frame counter: with one slot every present
+// would rewrite the buffer the read-back two presents later reads.
+const _: () = assert!(SLOTS > 1);
+
+/// The slot a copy goes to. `frame` advances once per copy that was recorded,
+/// so the slots fill in order and a slot is rewritten only after [`SLOTS`]
+/// presents.
+fn slot_index(frame: u64) -> usize {
+    frame as usize % SLOTS
+}
 
 /// Rows `top..bottom` of the display (bottom not included).
 pub(crate) type Band = (u32, u32);
@@ -280,6 +290,21 @@ impl Bars {
         self.band
     }
 
+    /// The context the copies were taken for is gone and everything sent has
+    /// run: the slots, the buffers kept while a list might still use them,
+    /// and the zero buffer go, and the detection starts afresh for the next
+    /// context. The alternative, growing `kept` across resizes, holds every
+    /// size the window ever had.
+    pub(crate) fn release(&mut self) {
+        self.slots.clear();
+        self.kept.clear();
+        self.zero = None;
+        self.frame = 0;
+        self.hysteresis.reset();
+        self.band = None;
+        self.logged = None;
+    }
+
     /// Logs a change of the band (and the first time, with the texture sizes).
     pub(crate) fn note(&mut self, size: [u32; 2], depth: [u32; 2], motion: [u32; 2]) {
         if self.logged != Some(self.band) {
@@ -395,7 +420,7 @@ impl Bars {
         // (The depth plane of a depth-stencil format is 4 bytes a texel in the buffer, or 8: what the footprint says.)
         let dbpp = if dd.Width > 0 && drow >= dd.Width { (drow / dd.Width) as u32 } else { dbpp_nominal };
         let size = align(mend, 512);
-        let index = self.frame as usize % SLOTS;
+        let index = slot_index(self.frame);
         if self.slots.get(index).is_none_or(|s| s.size != size) {
             let Some(buffer) = host.read_back_buffer(size) else { return };
             let fresh = Slot { buffer, size, layout: None };
@@ -403,7 +428,9 @@ impl Bars {
                 let old = std::mem::replace(&mut self.slots[index], fresh);
                 self.kept.push(old.buffer);
             } else {
-                self.slots.resize_with(index, || Slot { buffer: fresh.buffer.clone(), size: 0, layout: None });
+                // `frame` advances once per copy: a slot is only ever appended
+                // at the end. A gap would leave slots aliasing one buffer.
+                debug_assert_eq!(index, self.slots.len(), "slots are filled in order");
                 self.slots.push(fresh);
             }
         }
@@ -682,5 +709,76 @@ mod tests {
         assert!(depth_texel(DXGI_FORMAT_D32_FLOAT).is_some());
         assert!(depth_texel(DXGI_FORMAT_R8G8B8A8_UNORM).is_none());
         assert!(motion_texel(DXGI_FORMAT_R16G16_FLOAT).is_some());
+    }
+
+    /// The copy's slot comes from the frame counter, so slots fill in order
+    /// and a fourth copy reuses the first slot instead of growing the vector.
+    #[test]
+    fn slots_fill_in_order_and_wrap() {
+        assert_eq!(slot_index(0), 0);
+        assert_eq!(slot_index(SLOTS as u64 - 1), SLOTS - 1);
+        assert_eq!(slot_index(SLOTS as u64), 0, "the fourth copy reuses the first slot");
+        let mut filled = 0usize;
+        for frame in 0..(SLOTS as u64 * 3) {
+            let index = slot_index(frame);
+            assert!(index < SLOTS, "frame {frame}");
+            assert!(index <= filled, "frame {frame}");
+            if index == filled {
+                filled += 1;
+            }
+        }
+        assert_eq!(filled, SLOTS, "no index is skipped, so the vector never has a gap");
+    }
+
+    /// A context retire (a resize, a movie) drops what the old context's
+    /// copies were kept in; keeping them holds every size the window had.
+    #[test]
+    fn release_drops_the_buffers_kept_for_the_old_context() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, IDXGIAdapter, IDXGIFactory4, DXGI_CREATE_FACTORY_FLAGS};
+
+        let mut device = None;
+        // SAFETY: WARP and the out pointer are for this test.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let adapter: IDXGIAdapter = factory.EnumWarpAdapter().unwrap();
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).unwrap();
+        }
+        let device: ID3D12Device = device.unwrap();
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Alignment: 0,
+            Width: 256,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+        };
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: a default-heap buffer of that description, and our out pointer.
+        unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made).unwrap() };
+        let buffer: ID3D12Resource = made.unwrap();
+
+        let mut bars = Bars::new();
+        bars.frame = 7;
+        bars.band = Some((10, 20));
+        for _ in 0..CONSISTENT {
+            bars.hysteresis.feed(Some((10, 20)));
+        }
+        bars.kept.push(buffer.clone());
+        bars.slots.push(Slot { buffer, size: 256, layout: None });
+
+        bars.release();
+
+        assert!(bars.kept.is_empty(), "a retire keeps no old read-back buffer");
+        assert!(bars.slots.is_empty());
+        assert!(bars.zero.is_none());
+        assert_eq!(bars.frame, 0, "the next context's copies start at the first slot");
+        assert_eq!(bars.band(), None);
+        assert_eq!(bars.hysteresis.active(), None);
     }
 }

@@ -107,6 +107,9 @@ mod lds_loop_tests;
 #[cfg(test)]
 mod legacy_mul_tests;
 mod lower;
+/// `LVINUX_MESH_EXACT=1`: the plan that proves a mesh program's own output
+/// counts and where the call goes ([`meshexact::plan`]).
+mod meshexact;
 #[cfg(test)]
 mod paired_lower_tests;
 #[cfg(all(test, windows))]
@@ -403,6 +406,68 @@ pub fn hw_rt_lift() -> bool {
     *ON.get_or_init(|| !std::env::var_os("LVINUX_HW_RT_LIFT").is_some_and(|v| v == "0"))
 }
 
+/// `LVINUX_HW_RT_OMM_SM69=1` (off by default; exactly `1`, as `asked_for!`):
+/// with [`hw_rt`], a lifted `RayQuery` is allocated as SM 6.9's
+/// `dx.op.allocateRayQuery2(constRayFlags, RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS)`
+/// instead of `dx.op.allocateRayQuery(constRayFlags)`, and the module is
+/// stamped SM 6.9 / DXIL 1.9. Such a query consults the opacity micromap of
+/// an OMM-linked acceleration structure without the pre-SM6.9 pipeline-state
+/// flag (absent from vkd3d-proton 3.2) or the device-global NVAPI sticky bit
+/// (`target/nogo-audit.md` N5, `target/omm-gate.md` addendum 3). Only the
+/// caller's host gate may turn it on, through [`with_omm_sm69`]: an ungated
+/// 6.9 stamp can fail pipeline creation on a host without
+/// `VK_KHR_opacity_micromap` (or, natively, a 1.9 validator).
+pub fn omm_sm69_asked() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| std::env::var_os("LVINUX_HW_RT_OMM_SM69").is_some_and(|v| v == "1"))
+}
+
+thread_local! {
+    /// [`with_omm_sm69`]'s route for the translation on this thread (off:
+    /// every translation that did not ask for it, the offline one included).
+    static OMM_SM69: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with the SM 6.9 opacity-micromap route on or off: the caller
+/// passes [`omm_sm69_asked`] and its host gate together. A [`Shader`] made
+/// inside that lifts a `RayQuery` allocates it with
+/// `dx.op.allocateRayQuery2` and the flag, and stamps its module SM 6.9 /
+/// DXIL 1.9 ([`shader::stamp`]); one without a `RayQuery` is SM 6.6, byte
+/// for byte, either way. The route is part of a translation: the shader
+/// cache keys on it (`lvinux-gpu`'s does).
+pub fn with_omm_sm69<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    let before = OMM_SM69.replace(on);
+    let out = f();
+    OMM_SM69.set(before);
+    out
+}
+
+/// [`with_omm_sm69`]'s route for the translation on this thread.
+pub(crate) fn omm_sm69_route() -> bool {
+    OMM_SM69.get()
+}
+
+/// Whether a validator that answers `IDxcVersionInfo::GetVersion` with
+/// `(major, minor)` accepts a module whose `dx.valver` is `[1, 9]`: DXC's
+/// rule (`lib/DxilValidation/DxilValidation.cpp`, `ValidateValidatorVersion`)
+/// is `MajorVer == CurMajor && MinorVer <= CurMinor`, both read from
+/// `dx.valver` and the validator's own pair. The validator's `GetVersion`
+/// answers from that same `GetValidationVersion`
+/// (`tools/clang/tools/dxcvalidator/dxcvalidator.cpp`,
+/// `DxcValidator::GetVersion`), so this is the acceptance test itself, not a
+/// proxy. A 1.8 `dxil.dll` rejects the route's container
+/// (`MetaVersionSupported`), and a 2.x one would too (the major must match).
+pub(crate) const fn validator_takes_dxil_1_9(major: u32, minor: u32) -> bool {
+    major == shader::SM69_DXIL_MAJOR && minor >= shader::SM69_DXIL_MINOR
+}
+
+// The predicate's boundary, pinned: 1.8 rejects, 1.9 takes, a later 1.x
+// takes, and a different major takes neither (DXC's rule).
+const _: () = assert!(!validator_takes_dxil_1_9(1, 8));
+const _: () = assert!(validator_takes_dxil_1_9(1, 9));
+const _: () = assert!(validator_takes_dxil_1_9(1, 10));
+const _: () = assert!(!validator_takes_dxil_1_9(2, 9));
+
 /// What became of a compute program's ray queries with [`hw_rt`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RayQueries {
@@ -455,7 +520,8 @@ pub fn memory_near() -> bool {
 
 /// Whether the structure builder's accesses through its root views stay near
 /// them, and a size in a structure's header that cannot be one counts as none
-/// (`LVINUX_BVH_BOUNDS=0`: neither). Part of the translation: the shader
+/// (the size is a count of 64-byte nodes, so a real one is below `1<<20`;
+/// `LVINUX_BVH_BOUNDS=0`: neither). Part of the translation: the shader
 /// cache keys on it.
 pub fn builder_bounds() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -960,6 +1026,20 @@ mod mesh_link;
 pub use mesh_link::{link_mesh, link_pixel, mesh_link_enabled, mesh_requires_link};
 mod water_tile_append;
 
+/// A program in the form it is translated in: a pixel program without its
+/// kills' early-outs ([`crate::ir::without_kill_outs`]), any other as it is.
+/// The console's compiler kills pixels in whole-quad mode, and a lane that is
+/// not live reaches the end without its final export, which discards it; taken
+/// lane by lane, the early-out sent the helper lanes of the quads along every
+/// triangle edge home before they sampled, at a wrong mip (the wireframe on
+/// windshields; longroad `84f08fb`, 2026-12-03).
+pub fn pixel_form(p: ir::Program, stage: HwStage) -> ir::Program {
+    match stage == HwStage::Ps {
+        true => ir::without_kill_outs(&p).unwrap_or(p),
+        false => p,
+    }
+}
+
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
@@ -981,7 +1061,7 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     if lower::host_max_wave() == 32 && c.digest == water_tile_append::CONTAINER_ID {
         water_tile_append::rewrite(&mut native)?;
     }
-    let p = crate::spill::build(&native)?;
+    let p = pixel_form(crate::spill::build(&native)?, native.stage);
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
     let st = structure::structure(&p);
@@ -1265,6 +1345,10 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     /// The group barriers of the last program lowered on this thread (`emit_program_plain`).
     static TEST_GROUP_BARRIERS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// The wave size of the last program lowered on this thread (`emit_program_plain`; the
+    /// outer `Some` is "a program was lowered", the inner the wave size it chose).
+    pub(crate) static TEST_WAVE_SIZE: std::cell::Cell<Option<Option<u32>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// `LVINUX_WAVE_WIDE_FALLBACK=0`: a wave64 compute program no other form lowers on a 32-lane
@@ -2387,6 +2471,8 @@ fn emit_program_plain(
     }, c.digest)?;
     #[cfg(test)]
     TEST_GROUP_BARRIERS.set(l.group_barriers);
+    #[cfg(test)]
+    TEST_WAVE_SIZE.set(Some(l.wave_size));
     let counted = match early {
         EarlyDepth::NotAsked => None,
         EarlyDepth::Given => Some(0),
@@ -2956,6 +3042,87 @@ mod tests {
         let sfi0 = host.part(FourCC::SFI0).unwrap().data;
         let features = u64::from_le_bytes(sfi0.try_into().unwrap());
         assert_ne!(features & 0x200, 0, "SFI0 {features:#x}: no StencilRef");
+    }
+
+    /// A pixel program's kill early-out is left out before structuring
+    /// ([`pixel_form`]). The console's compiler kills pixels in whole-quad
+    /// mode and leaves the program at once only when no lane of the wave is
+    /// left, so taken lane by lane the early-out sent the helper lanes home
+    /// before they sampled, at a wrong mip (the wireframe on windshields;
+    /// longroad `84f08fb`, 2026-12-03). Every lane goes on, and the exports
+    /// discard the lanes the kills left ([`crate::ir::without_kill_outs`]).
+    #[test]
+    fn a_pixel_kill_keeps_its_quads() {
+        let words = [
+            0x7E06_02F2u32, // 0:  v_mov_b32 v3, 1.0
+            0x7E10_0280,    // 4:  v_mov_b32 v8, 0
+            0xBE86_037E,    // 8:  s_mov_b32 s6, exec_lo            (live)
+            0xBEFE_097E,    // 12: s_wqm_b32 exec_lo, exec_lo
+            0x7C28_10F2,    // 16: v_cmpx_gt_f32 exec_lo, 1.0, v8   (the lanes to kill)
+            0x8A06_7E06,    // 20: s_andn2_b32 s6, s6, exec_lo
+            0xBF84_0007,    // 24: s_cbranch_scc0 -> 56             (no lane left)
+            0xBE81_0906,    // 28: s_wqm_b32 s1, s6
+            0x877E_017E,    // 32: s_and_b32 exec_lo, exec_lo, s1
+            0xF800_100F,    // 36: exp mrt0, v3, v3, v3, v3
+            0x0303_0303,
+            0xF800_181F, // 44: exp mrt1, v3, v3, v3, v3 done vm
+            0x0303_0303,
+            0xBF81_0000, // 52: s_endpgm
+            0xBEFE_0306, // 56: s_mov_b32 exec_lo, s6
+            0xF800_1890, // 60: exp null off, off, off, off done vm
+            0x0000_0000,
+            0xBF81_0000, // 68: s_endpgm
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 16,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Ps {
+                inputs: vec![],
+                input_addr: 0,
+                db_shader_control: 0,
+                patches: vec![],
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let raw = ir::build(&native.patched_code(), false, 16).unwrap();
+        assert!(
+            raw.blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .any(|i| i.name() == "s_cbranch_scc0"),
+            "the fixture's early-out"
+        );
+        let p = pixel_form(raw, HwStage::Ps);
+        assert!(
+            p.blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .all(|i| i.name() != "s_cbranch_scc0"),
+            "the kill's early-out is left out"
+        );
+        let target = |row: u32| SigElement {
+            name: "SV_Target".into(),
+            index: row,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(row),
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        };
+        let osg1 = container::signature(&[target(0), target(1)], false);
+        let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
+        let c = Container::parse(&bytes).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let out = emit(&c, &native, &p, &st, &io, &res).unwrap();
+        assert_eq!(out.stage, HwStage::Ps);
     }
 
     /// Which pixel programs keep the console's early depth test: those whose
@@ -6116,5 +6283,26 @@ mod barycentric_tests {
                 "{err}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod validator_version_tests {
+    use super::validator_takes_dxil_1_9;
+
+    /// The native leg of the SM 6.9 gate: `dxil.dll`'s validator accepts a
+    /// `dx.valver` of `[1, 9]` only when its own version takes it. The
+    /// boundary is DXC's rule, so the gate and the validator cannot
+    /// disagree about a version.
+    #[test]
+    fn a_validator_before_1_9_does_not_take_the_sm_6_9_stamp() {
+        assert!(
+            !validator_takes_dxil_1_9(1, 8),
+            "1.8 rejects dx.valver [1, 9]"
+        );
+        assert!(validator_takes_dxil_1_9(1, 9), "1.9 is the first that takes it");
+        assert!(validator_takes_dxil_1_9(1, 10), "a later 1.x takes it");
+        assert!(!validator_takes_dxil_1_9(2, 9), "the major must match");
+        assert!(!validator_takes_dxil_1_9(0, 9));
     }
 }

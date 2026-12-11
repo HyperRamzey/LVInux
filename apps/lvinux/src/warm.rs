@@ -63,28 +63,29 @@ fn done_names<'a>(text: &'a str, marks: &str) -> HashSet<&'a str> {
     text.lines().filter_map(|line| line.split_once(' ').filter(|(of, _)| *of == marks).map(|(_, name)| name)).collect()
 }
 
-/// Writes the done lines for `taken` only when the library save reported success: a mark
-/// promises the saved `host-pipelines.bin` has the pipeline, and a later pass trusts it. On
-/// a failed save nothing is written, and the folder and the count of unmarked pipelines are
-/// said instead.
+/// Writes the done lines for `taken` unless the library save failed: a mark promises the
+/// saved `host-pipelines.bin` has the pipeline, and a later pass trusts it. A save with
+/// nothing new to write (`Kept::Already`) keeps the file as it was, so its marks are true
+/// too; only a failed save writes nothing, saying the file and the count instead.
 fn write_marks(
-    saved: bool,
+    kept: known::Kept,
     taken: &[usize],
     names: &std::collections::HashMap<usize, String>,
     marks: &str,
     out: &mut impl Write,
-    library_dir: &Path,
+    library_file: &Path,
 ) -> std::io::Result<()> {
-    if saved {
-        for name in taken.iter().filter_map(|n| names.get(n)) {
-            writeln!(out, "{marks} {name}")?;
+    match kept {
+        known::Kept::Written | known::Kept::Already => {
+            for name in taken.iter().filter_map(|n| names.get(n)) {
+                writeln!(out, "{marks} {name}")?;
+            }
         }
-    } else {
-        eprintln!(
+        known::Kept::Failed => eprintln!(
             "host pipeline library not saved to {}: {} pipelines left unmarked",
-            library_dir.display(),
+            library_file.display(),
             taken.len()
-        );
+        ),
     }
     Ok(())
 }
@@ -364,6 +365,13 @@ fn library_folder(pipelines: &Path, shared_dir: Option<std::ffi::OsString>) -> P
     }
 }
 
+/// The library's file, where a user can find it: `host-pipelines.bin` in the
+/// pipelines folder, or in `LVINUX_LIBRARY_DIR` when that names one
+/// (`library::library_dir`). The done marks stay in the pipelines folder.
+fn library_file(shaders: &Path, shared_dir: Option<std::ffi::OsString>) -> PathBuf {
+    library_folder(&shaders.with_file_name("pipelines"), shared_dir).join(LIBRARY_FILE)
+}
+
 /// `LVINUX_WARM_SHARED=1`: `warm --used` stores what it makes in the host pipeline library
 /// (`host-pipelines.bin`) and marks it done without the program's path (default: off).
 fn shared_on() -> bool {
@@ -402,8 +410,9 @@ fn fill_library(
     const SAVE_EVERY: usize = 1000;
     let began = Instant::now();
     let cfg = lvinux_core::Config::load()?;
-    let library_dir = cfg.cache_subdir("shaders")?;
-    known::use_library(library_dir.clone());
+    let shaders = cfg.cache_subdir("shaders")?;
+    known::use_library(shaders.clone());
+    let library_file = library_file(&shaders, std::env::var_os("LVINUX_LIBRARY_DIR"));
     let threads = std::env::var("LVINUX_WARM_LIBRARY_THREADS")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
@@ -414,8 +423,8 @@ fn fill_library(
     let flush = || {
         // Taken before the save: everything in the list was stored before it was put there.
         let taken = std::mem::take(&mut *lock(&pending));
-        let saved = known::keep_library();
-        let _ = write_marks(saved, &taken, names, marks, &mut *lock(done_out), &library_dir);
+        let kept = known::keep_library();
+        let _ = write_marks(kept, &taken, names, marks, &mut *lock(done_out), &library_file);
     };
     println!("host pipeline library: making {} pipelines on {threads} threads", made.len());
     std::thread::scope(|s| {
@@ -468,8 +477,8 @@ fn library_workers(jobs: Option<usize>, pipelines: usize) -> usize {
 pub fn into_library(jobs: Option<usize>) -> Result<()> {
     let dir = folder()?;
     let cfg = lvinux_core::Config::load()?;
-    let library_dir = cfg.cache_subdir("shaders")?;
-    known::use_library(library_dir.clone());
+    let shaders = cfg.cache_subdir("shaders")?;
+    known::use_library(shaders.clone());
     let keys = known::keys(&dir);
     let read = |file: &str| std::fs::read_to_string(dir.join(file)).unwrap_or_default();
     let (bad, early, slow) = (read("warm-bad.txt"), read("early-pipelines.txt"), read("slow-pipelines.txt"));
@@ -505,16 +514,19 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
             });
         }
     });
-    let saved = known::keep_library();
+    let kept = known::keep_library();
     let (made, total) = (made.load(Ordering::Relaxed), all.len());
-    if saved {
-        println!("{made} of {total} in the pipeline library in {:.0} s", began.elapsed().as_secs_f64());
-    } else {
-        // What this pass made is in this process only: say so rather than report it kept.
-        eprintln!(
-            "the pipeline library was not saved to {}: {made} of {total} made this pass are not kept",
-            library_dir.display()
-        );
+    match kept {
+        known::Kept::Written | known::Kept::Already => {
+            println!("{made} of {total} in the pipeline library in {:.0} s", began.elapsed().as_secs_f64());
+        }
+        known::Kept::Failed => {
+            // What this pass made is in this process only: say so rather than report it kept.
+            eprintln!(
+                "the pipeline library was not saved to {}: {made} of {total} made this pass are not kept",
+                library_file(&shaders, std::env::var_os("LVINUX_LIBRARY_DIR")).display()
+            );
+        }
     }
     Ok(())
 }
@@ -631,19 +643,6 @@ mod tests {
         assert_eq!(library_workers(Some(0), 1), 1);
     }
 
-    /// A mark promises the saved library has the pipeline: without a save none is
-    /// written, so a later pass makes those pipelines again instead of trusting them.
-    #[test]
-    fn marks_are_written_only_after_a_save() {
-        let names: std::collections::HashMap<usize, String> = [(1, "a".to_owned()), (2, "b".to_owned())].into();
-        let mut saved = Vec::new();
-        write_marks(true, &[1, 2], &names, "m", &mut saved, std::path::Path::new("lib")).unwrap();
-        assert_eq!(String::from_utf8(saved).unwrap(), "m a\nm b\n");
-        let mut unsaved = Vec::new();
-        write_marks(false, &[1, 2], &names, "m", &mut unsaved, std::path::Path::new("lib")).unwrap();
-        assert!(unsaved.is_empty(), "{}", String::from_utf8_lossy(&unsaved));
-    }
-
     #[test]
     fn used_list_ignores_empty_lines() {
         assert!(!super::used_list_has_pipelines("", 1));
@@ -749,5 +748,37 @@ mod tests {
         assert_ne!(a, mark_fingerprint("driver2+samplers", "p", "card", false));
         assert_ne!(a, mark_fingerprint("driver+samplers", "p2", "card", false));
         assert_ne!(a, mark_fingerprint("driver+samplers", "p", "card2", false));
+    }
+
+    /// A save with nothing new to write is not a failed save: the marks are
+    /// written, so a warm cache stops re-making and re-reporting pipelines it
+    /// already stored (two cache folders sharing one `LVINUX_LIBRARY_DIR`).
+    #[test]
+    fn marks_are_written_when_the_library_was_saved_or_already_held_them() {
+        let names =
+            std::collections::HashMap::from([(0usize, "aa".to_owned()), (1usize, "bb".to_owned())]);
+        let file = Path::new("G:\\lib\\host-pipelines.bin");
+        for kept in [known::Kept::Written, known::Kept::Already] {
+            let mut out = Vec::new();
+            write_marks(kept, &[0, 1], &names, "fp", &mut out, file).unwrap();
+            assert_eq!(String::from_utf8(out).unwrap(), "fp aa\nfp bb\n", "{kept:?}");
+        }
+        let mut out = Vec::new();
+        write_marks(known::Kept::Failed, &[0, 1], &names, "fp", &mut out, file).unwrap();
+        assert!(out.is_empty(), "a failed save must not mark");
+    }
+
+    /// The messages name the library's file, not the shaders folder beside it.
+    #[test]
+    fn the_library_file_is_where_the_library_saves_it() {
+        let shaders = Path::new("cache").join("shaders");
+        assert_eq!(
+            library_file(&shaders, None),
+            Path::new("cache").join("pipelines").join(LIBRARY_FILE)
+        );
+        assert_eq!(
+            library_file(&shaders, Some("shared".into())),
+            Path::new("shared").join(LIBRARY_FILE)
+        );
     }
 }

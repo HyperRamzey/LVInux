@@ -32,6 +32,19 @@
 //! groups per dimension, in x 2^20 ([`widest`]), and 2^20 per dispatch, one-dimensional mesh
 //! dispatches, the budget) cut legitimate work beyond them; raise them if
 //! the title needs more.
+//!
+//! With `LVINUX_DIRECT_INDIRECT=1`, after a 120-frame warm-up, a draw's,
+//! indexed draw's or dispatch's records are executed where the title has
+//! them instead ([`direct_alternative`]): scoped UAV barriers that order
+//! earlier shader writes, a transition to `INDIRECT_ARGUMENT` before the
+//! execution and back after it, in place of the clamp pass and its scratch
+//! copy. Mesh dispatches (the console's one-dimensional records, which the
+//! clamp floors), spans with no 32-bit `ExecuteIndirect` offset, copies in
+//! the card's memory and the `LVINUX_NARROW_BARRIERS` modes that put
+//! enhanced barriers on host buffers stay clamped ([`Route`]); the switch is
+//! off by default (ReTerry 0fd1694, 2026-12-07: the same records with and
+//! without the pass). The frame line counts what ran direct, clamped, and
+//! fell back ([`direct_line`]).
 
 #[cfg(test)]
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -416,7 +429,7 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
 }
 
 /// Minimum record byte stride for a supported PC indirect argument `kind`.
-fn min_stride(kind: u32) -> Option<u32> {
+const fn min_stride(kind: u32) -> Option<u32> {
     match kind {
         0 => Some(16),
         1 => Some(20),
@@ -426,20 +439,449 @@ fn min_stride(kind: u32) -> Option<u32> {
 }
 
 /// Validates record alignment and returns the scratch byte size `stride * records`.
-fn validate_layout(
+const fn validate_layout(
     (kind, stride, records): (u32, u32, u32),
     src_offset: u64,
     count_offset: Option<u64>,
 ) -> Option<u64> {
-    let min = min_stride(kind)?;
-    if stride < min || !stride.is_multiple_of(4) || !src_offset.is_multiple_of(4) {
+    let min = match min_stride(kind) {
+        Some(min) => min,
+        None => return None,
+    };
+    if stride < min || stride % 4 != 0 || src_offset % 4 != 0 {
         return None;
     }
-    if count_offset.is_some_and(|off| !off.is_multiple_of(4)) {
+    if let Some(off) = count_offset
+        && off % 4 != 0
+    {
         return None;
     }
-    let bytes = u64::from(stride).checked_mul(u64::from(records))?;
-    (bytes <= u64::from(u32::MAX)).then_some(bytes)
+    let bytes = match (stride as u64).checked_mul(records as u64) {
+        Some(bytes) => bytes,
+        None => return None,
+    };
+    if bytes <= u32::MAX as u64 {
+        Some(bytes)
+    } else {
+        None
+    }
+}
+
+/// The frames a run clamps before `LVINUX_DIRECT_INDIRECT` executes the
+/// title's arguments where they are: upstream's warm-up (ReTerry 0fd1694
+/// runs direct once past frame 120). Frames are [`crate::frame::current`]'s,
+/// frame waits that ended.
+const WARMUP_FRAMES: u64 = 120;
+
+/// Whether the title's indirect arguments are executed where they are,
+/// without the clamp's copy (`LVINUX_DIRECT_INDIRECT=1`; off by default so a
+/// run clamps unless asked).
+///
+/// The clamp reads the records on the card, bounds them and copies them into
+/// a scratch buffer; a direct execution submits the title's own buffer to
+/// `ExecuteIndirect`, scoped UAV barriers and one transition to
+/// `INDIRECT_ARGUMENT` before it and back after it, in place of a compute
+/// dispatch and its scratch copy. Nothing runs direct before
+/// [`WARMUP_FRAMES`].
+///
+/// What the clamp also does is bound records the title left garbage (a pass
+/// we drop or translate wrongly leaves whatever the memory held): a direct
+/// execution runs what the bytes say. Upstream's synced mode measured the
+/// same records with and without the pass and found the clamp was not what
+/// the water surface needed, a missing `EXECUTE_INDIRECT` sync was (ReTerry
+/// 0fd1694, 2026-12-07). The switch stays off for an A/B in which the
+/// title's own argument passes are known to be translated.
+fn direct() -> bool {
+    crate::asked_for!("LVINUX_DIRECT_INDIRECT")
+}
+
+/// What an indirect execution does with its arguments ([`route`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Route {
+    /// Today's path: the clamp pass copies bounded records into the scratch
+    /// buffer. The switch is off, or the warm-up is not over.
+    Clamped = 0,
+    /// The switch and the warm-up want direct, but the record cannot be
+    /// proven safe where it is, so the clamp still runs. Mesh dispatches
+    /// (their console records are one word, which the clamp floors and
+    /// spreads), a span with no 32-bit `ExecuteIndirect` offset, a copy in
+    /// the card's memory (its read state does not decay to `COMMON`), and a
+    /// [`crate::host::place`] barrier mode that puts enhanced barriers on
+    /// host buffers (a resource cannot take both kinds in one list).
+    Fallback = 1,
+    /// The title's own arguments are executed by `ExecuteIndirect`.
+    Direct = 2,
+}
+
+/// What an execution of `kind` does with its arguments, `proved` when
+/// [`direct_layout`] named them, under `asked` (`LVINUX_DIRECT_INDIRECT`)
+/// on frame `frame`, `carded` for a copy in the card's memory and `narrow`
+/// for a barrier mode that puts enhanced barriers on host buffers.
+const fn route(asked: bool, frame: u64, kind: u32, proved: bool, carded: bool, narrow: bool) -> Route {
+    if !asked || frame < WARMUP_FRAMES {
+        return Route::Clamped;
+    }
+    if kind == 10 || !proved || carded || narrow {
+        return Route::Fallback;
+    }
+    Route::Direct
+}
+
+/// `route`'s `carded` for the two buffers an execution reads: the arguments
+/// and, when the title gives one, the count. The clamp reads the count on
+/// the card too, so a copy of either in the card's memory is a copy whose
+/// read state does not decay to `COMMON` ([`direct_begin`]) and stays
+/// clamped ([`Route::Fallback`]).
+const fn any_carded(args: bool, count: bool) -> bool {
+    args || count
+}
+
+/// Of the indirect executions [`direct_alternative`] weighed since the last
+/// frame line: by [`Route`]'s discriminant (`0` clamped, `1` fallen back,
+/// `2` direct; a test pins the order).
+static ROUTES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+fn note_route(route: Route) {
+    ROUTES[route as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The direct indirect frame line: per frame of the last `frames`, the
+/// executions [`direct_alternative`] weighed and what it did with them.
+/// Called from the frame line beside `crate::indirect::merge::line`
+/// (`crate::host`).
+pub(crate) fn direct_line(frames: f64) {
+    let [clamped, fallback, ran_direct] = std::array::from_fn::<f64, 3, _>(|i| {
+        ROUTES[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames
+    });
+    if clamped + fallback + ran_direct == 0.0 {
+        return;
+    }
+    tracing::info!(
+        "indirect executions per frame: {ran_direct:.0} direct (LVINUX_DIRECT_INDIRECT: {}), {clamped:.0} clamped \
+         (the switch off, or the first {WARMUP_FRAMES} frames), {fallback:.0} fell back to the clamp (mesh \
+         dispatches, spans with no 32-bit offset, card copies, or LVINUX_NARROW_BARRIERS)",
+        if direct() { "on" } else { "off" }
+    );
+}
+
+/// The arguments of one direct `ExecuteIndirect` ([`direct_alternative`]):
+/// the host copy the title's records are in, the offset `ExecuteIndirect`
+/// reads them at, and the count buffer when the title gives one (the
+/// execution's own count offset comes from the count's shadow, in
+/// `crate::draw`).
+pub(crate) struct Direct {
+    pub(crate) buffer: ID3D12Resource,
+    pub(crate) offset: u64,
+    pub(crate) count: Option<ID3D12Resource>,
+}
+
+/// The offset and bytes a direct execution submits for `src_offset`, or
+/// `None` when it cannot name them.
+///
+/// The clamp passes `src_offset` to its shader as a 32-bit offset, and
+/// where the span runs past 4 GiB it rebases into the buffer's GPU address
+/// instead ([`record_clamp`]). A direct execution has no second address to
+/// rebase into: `ExecuteIndirect` takes a 32-bit offset and the buffer, so
+/// such a span stays clamped. The count buffer's own offset has the same
+/// 32-bit limit.
+const fn direct_layout(
+    spec: (u32, u32, u32),
+    src_offset: u64,
+    count_offset: Option<u64>,
+) -> Option<(u32, u64)> {
+    let bytes = match validate_layout(spec, src_offset, count_offset) {
+        Some(bytes) => bytes,
+        None => return None,
+    };
+    let end = match src_offset.checked_add(bytes) {
+        Some(end) => end,
+        None => return None,
+    };
+    if end > u32::MAX as u64 {
+        return None;
+    }
+    if let Some(at) = count_offset {
+        let end = match at.checked_add(4) {
+            Some(end) => end,
+            None => return None,
+        };
+        if end > u32::MAX as u64 {
+            return None;
+        }
+    }
+    Some((src_offset as u32, bytes))
+}
+
+/// Whether a [`crate::host::place`] mode records enhanced barriers on host
+/// buffers on the list. A resource cannot take enhanced barriers and the
+/// legacy state transitions [`direct_begin`] records within one command
+/// list, so any of these refuses direct execution.
+fn narrow_buffers() -> bool {
+    crate::host::place::narrow_legacy()
+        || crate::host::place::narrow_groups()
+        || crate::host::place::narrow_place()
+}
+
+/// [`bound`]'s alternative with `LVINUX_DIRECT_INDIRECT=1`: the title's
+/// arguments executed where they are, with no clamp pass and no copy.
+/// `None` leaves the caller to clamp, as [`Route::Clamped`] and
+/// [`Route::Fallback`] do (mesh dispatches always: their console records are
+/// one word, which the clamp floors and spreads).
+///
+/// The caller refreshes the host copy first, as the clamp path does, and
+/// marks the execution so it is never held back to join a run
+/// (`crate::indirect::merge`): [`direct_begin`] and [`direct_end`] close
+/// around it.
+pub(crate) fn direct_alternative(
+    list: &HostList,
+    args: &crate::shadow::Shadow,
+    address: u64,
+    count: Option<(&crate::shadow::Shadow, u64)>,
+    spec: (u32, u32, u32),
+) -> Option<Direct> {
+    let offset = args.offset(address);
+    let count_offset = count.map(|(shadow, at)| shadow.offset(at));
+    let layout = direct_layout(spec, offset, count_offset);
+    let route = route(
+        direct(),
+        crate::frame::current(),
+        spec.0,
+        layout.is_some(),
+        any_carded(args.carded(), count.is_some_and(|(shadow, _)| shadow.carded())),
+        narrow_buffers(),
+    );
+    note_route(route);
+    if route != Route::Direct {
+        return None;
+    }
+    // `route` proved the layout for `Direct`, so this cannot be `None`; `?`
+    // rather than `expect` keeps a title thread panic-free.
+    let (offset, _) = layout?;
+    list.keep(&args.buffer);
+    if let Some((shadow, _)) = count {
+        list.keep(&shadow.buffer);
+    }
+    Some(Direct {
+        buffer: args.buffer.clone(),
+        offset: u64::from(offset),
+        count: count.map(|(shadow, _)| shadow.buffer.clone()),
+    })
+}
+
+/// Whether a direct execution's count buffer is a resource of its own: the
+/// argument buffer's barriers cover it when it is not.
+const fn count_distinct(args: usize, count: Option<usize>) -> bool {
+    match count {
+        Some(count) => count != args,
+        None => false,
+    }
+}
+
+/// The buffers [`direct_begin`] and [`direct_end`] move: the arguments and,
+/// unless it is the same resource, the count.
+fn direct_buffers(direct: &Direct) -> [Option<&ID3D12Resource>; 2] {
+    let count = direct.count.as_ref();
+    let distinct = count_distinct(
+        direct.buffer.as_raw() as usize,
+        count.map(|buffer| buffer.as_raw() as usize),
+    );
+    [Some(&direct.buffer), if distinct { count } else { None }]
+}
+
+/// Moves the buffers of `direct` to `INDIRECT_ARGUMENT` for the execution
+/// about to be recorded, after scoped UAV barriers that order earlier shader
+/// writes to them (`wait`: the same [`crate::draw::State::wait_needed`] the
+/// clamp path asks, so a wait the title itself recorded is not repeated).
+/// [`direct_end`] must follow the execution: the buffers go back to
+/// `COMMON`, where the layer's implicit promotion finds them.
+///
+/// `COMMON` is the state the caller leaves a host copy in: the refresh's
+/// copies go into a prelude list and a `COPY_DEST` decays to `COMMON` when
+/// it has run, and a title barrier on a buffer is turned into a UAV wait by
+/// `crate::list` rather than a transition. A copy in the card's memory can
+/// stay in a read state, which does not decay, so it falls back
+/// ([`Route::Fallback`]).
+///
+/// Called immediately before `ExecuteIndirect`, so a path that gives up
+/// between deciding and executing never leaves a buffer in the state.
+pub(crate) fn direct_begin(list: &ID3D12GraphicsCommandList, direct: &Direct, wait: bool) {
+    for buffer in direct_buffers(direct).into_iter().flatten() {
+        let mut barriers: [D3D12_RESOURCE_BARRIER; 2] = std::array::from_fn(|_| uav_barrier());
+        let mut len = 0usize;
+        if wait {
+            barriers[len] = uav_barrier_for(buffer);
+            len += 1;
+        }
+        barriers[len] = transition(
+            buffer,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+        );
+        len += 1;
+        // SAFETY: an open list; the buffer is the caller's, kept alive on
+        // the list by `direct_alternative`.
+        unsafe { crate::barstat::rb(list, &barriers[..len]) };
+    }
+}
+
+/// Moves the buffers of `direct` back to `COMMON` once the execution that
+/// read them as arguments is recorded: later work finds the state it left.
+pub(crate) fn direct_end(list: &ID3D12GraphicsCommandList, direct: &Direct) {
+    for buffer in direct_buffers(direct).into_iter().flatten() {
+        let barrier = transition(
+            buffer,
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            D3D12_RESOURCE_STATE_COMMON,
+        );
+        // SAFETY: an open list; the buffer is the caller's, kept alive on
+        // the list by `direct_alternative`.
+        unsafe { crate::barstat::rb(list, &[barrier]) };
+    }
+}
+
+/// Sabotage, one at a time, each turning one of these red (the crate's test
+/// build is broken by other lanes at HEAD, so each was also run through a
+/// `python3 -c` mirror of the expressions below):
+/// - `route`'s `!asked` dropped: `the_warm_up_...` fails on its switch-off case;
+/// - `frame < WARMUP_FRAMES` -> `false`: the same test fails at frame 0;
+/// - `kind == 10` dropped from `route`: `mesh_and_unproven_...` fails on the mesh case;
+/// - `!proved`, `carded` or `narrow` dropped in turn: its case there fails;
+/// - `direct_layout`'s `src_offset.checked_add(bytes)? > u64::from(u32::MAX)` dropped:
+///   `a_direct_layout_...` gets `Some` for the 4 GiB span;
+/// - its count `at.checked_add(4)? > u64::from(u32::MAX)` dropped: the same for the count;
+/// - `count_distinct`'s `count != args` dropped: `only_a_distinct_...` fails on the same resource;
+/// - `any_carded`'s `count` dropped (back to `args` only): `a_carded_count_...` fails on the
+///   card-memory count, and `direct_alternative` would admit `Direct` with the count carded;
+/// - a `Route` discriminant changed: `the_route_counters_...` fails.
+#[cfg(test)]
+mod direct_tests {
+    use super::*;
+
+    const DRAW: u32 = 0;
+    const INDEXED: u32 = 1;
+    const DISPATCH: u32 = 2;
+    const MESH: u32 = 10;
+
+    #[test]
+    fn the_warm_up_clamps_every_frame_before_it_ends() {
+        for frame in [0, 1, 60, WARMUP_FRAMES - 1] {
+            assert_eq!(route(true, frame, DRAW, true, false, false), Route::Clamped, "frame {frame}");
+        }
+        // The switch off clamps whatever the frame.
+        assert_eq!(route(false, WARMUP_FRAMES * 10, DISPATCH, true, false, false), Route::Clamped);
+        // The warm-up over, a proven draw runs direct, and stays direct.
+        assert_eq!(route(true, WARMUP_FRAMES, DRAW, true, false, false), Route::Direct);
+        assert_eq!(route(true, WARMUP_FRAMES + 1, INDEXED, true, false, false), Route::Direct);
+    }
+
+    #[test]
+    fn mesh_and_unproven_records_fall_back_to_the_clamp() {
+        let after = |kind, proved, carded, narrow| {
+            route(true, WARMUP_FRAMES, kind, proved, carded, narrow)
+        };
+        assert_eq!(after(MESH, true, false, false), Route::Fallback, "mesh dispatches");
+        assert_eq!(after(DRAW, false, false, false), Route::Fallback, "no layout");
+        assert_eq!(after(DRAW, true, true, false), Route::Fallback, "a card-memory copy");
+        assert_eq!(after(DRAW, true, false, true), Route::Fallback, "narrow barriers");
+        assert_eq!(after(DISPATCH, true, false, false), Route::Direct);
+    }
+
+    #[test]
+    fn a_direct_layout_names_a_32_bit_offset_and_a_span() {
+        assert_eq!(direct_layout((DRAW, 16, 3), 64, None), Some((64, 48)));
+        // The count buffer's own offset must fit as well.
+        assert_eq!(direct_layout((DISPATCH, 12, 2), 8, Some(1 << 20)), Some((8, 24)));
+        // A span that ends past 4 GiB has no 32-bit offset: clamped. Both
+        // offsets are 4-byte aligned, so only the 4 GiB bound can refuse them.
+        assert_eq!(direct_layout((DRAW, 16, 1), u64::from(u32::MAX) - 7, None), None);
+        assert_eq!(direct_layout((DISPATCH, 12, 1), 0, Some(u64::from(u32::MAX) - 3)), None);
+        // Records the clamp cannot prove stay clamped.
+        assert_eq!(direct_layout((7, 16, 1), 0, None), None, "unknown kind");
+        assert_eq!(direct_layout((DRAW, 12, 1), 0, None), None, "short stride");
+        assert_eq!(direct_layout((DRAW, 16, 1), 6, None), None, "unaligned offset");
+    }
+
+    #[test]
+    fn only_a_distinct_count_buffer_is_a_barrier_target() {
+        assert!(!count_distinct(0x1_0000, None), "no count buffer");
+        assert!(!count_distinct(0x1_0000, Some(0x1_0000)), "the same resource");
+        assert!(count_distinct(0x1_0000, Some(0x2_0000)), "another resource");
+    }
+
+    #[test]
+    fn a_carded_count_buffer_falls_back_to_the_clamp() {
+        // `ExecuteIndirect` reads the count on the card as well; a copy of
+        // it in the card's memory is in a read state that does not decay to
+        // `COMMON` (`direct_begin`), so it cannot run direct either.
+        assert!(!any_carded(false, false), "two host copies");
+        assert!(any_carded(true, false), "arguments in the card's memory");
+        assert!(any_carded(false, true), "count in the card's memory");
+        assert!(any_carded(true, true), "both in the card's memory");
+        assert_eq!(
+            route(true, WARMUP_FRAMES, DISPATCH, true, any_carded(false, true), false),
+            Route::Fallback,
+            "a card-memory count stays clamped"
+        );
+        assert_eq!(
+            route(true, WARMUP_FRAMES, DISPATCH, true, any_carded(false, false), false),
+            Route::Direct,
+            "host copies run direct"
+        );
+    }
+
+    #[test]
+    fn the_route_counters_are_the_names_in_the_frame_line() {
+        // `note_route` indexes `ROUTES` by `route as usize`, and
+        // `direct_line` names the three counters in this order.
+        assert_eq!(Route::Clamped as usize, 0);
+        assert_eq!(Route::Fallback as usize, 1);
+        assert_eq!(Route::Direct as usize, 2);
+    }
+
+    // Compile-time mirror of the six tests above: the Windows test binary
+    // cannot run on a Linux host, so each invariant is also a `const`
+    // assertion. A perturbation of `route`, `direct_layout`,
+    // `count_distinct`, `any_carded` or a `Route` discriminant fails the
+    // test build (`cargo xwin test -p lvinux-gpu --lib --no-run --locked
+    // --target x86_64-pc-windows-msvc`) with the message below; that build
+    // failure is the sabotage evidence.
+    const _: () = {
+        // `the_warm_up_clamps_every_frame_before_it_ends`
+        assert!(matches!(route(true, 0, DRAW, true, false, false), Route::Clamped), "warm-up: frame 0 must clamp");
+        assert!(matches!(route(true, 60, DRAW, true, false, false), Route::Clamped), "warm-up: frame 60 must clamp");
+        assert!(matches!(route(true, WARMUP_FRAMES - 1, DRAW, true, false, false), Route::Clamped), "warm-up: the last warm-up frame must clamp");
+        assert!(matches!(route(false, WARMUP_FRAMES * 10, DISPATCH, true, false, false), Route::Clamped), "warm-up: the switch off must clamp");
+        assert!(matches!(route(true, WARMUP_FRAMES, DRAW, true, false, false), Route::Direct), "warm-up: the first frame past it runs direct");
+        assert!(matches!(route(true, WARMUP_FRAMES + 1, INDEXED, true, false, false), Route::Direct), "warm-up: and stays direct");
+        // `mesh_and_unproven_records_fall_back_to_the_clamp`
+        assert!(matches!(route(true, WARMUP_FRAMES, MESH, true, false, false), Route::Fallback), "fallback: mesh records stay clamped");
+        assert!(matches!(route(true, WARMUP_FRAMES, DRAW, false, false, false), Route::Fallback), "fallback: an unproven layout stays clamped");
+        assert!(matches!(route(true, WARMUP_FRAMES, DRAW, true, true, false), Route::Fallback), "fallback: a card-memory copy stays clamped");
+        assert!(matches!(route(true, WARMUP_FRAMES, DRAW, true, false, true), Route::Fallback), "fallback: narrow barriers stay clamped");
+        assert!(matches!(route(true, WARMUP_FRAMES, DISPATCH, true, false, false), Route::Direct), "fallback: a proven dispatch runs direct");
+        // `a_direct_layout_names_a_32_bit_offset_and_a_span`
+        assert!(matches!(direct_layout((DRAW, 16, 3), 64, None), Some((64, 48))), "layout: a draw span");
+        assert!(matches!(direct_layout((DISPATCH, 12, 2), 8, Some(1 << 20)), Some((8, 24))), "layout: a dispatch span and its count");
+        assert!(direct_layout((DRAW, 16, 1), u32::MAX as u64 - 7, None).is_none(), "layout: a span past 4 GiB");
+        assert!(direct_layout((DISPATCH, 12, 1), 0, Some(u32::MAX as u64 - 3)).is_none(), "layout: a count past 4 GiB");
+        assert!(direct_layout((7, 16, 1), 0, None).is_none(), "layout: an unknown kind");
+        assert!(direct_layout((DRAW, 12, 1), 0, None).is_none(), "layout: a short stride");
+        assert!(direct_layout((DRAW, 16, 1), 6, None).is_none(), "layout: an unaligned offset");
+        // `only_a_distinct_count_buffer_is_a_barrier_target`
+        assert!(!count_distinct(0x1_0000, None), "count: no count buffer");
+        assert!(!count_distinct(0x1_0000, Some(0x1_0000)), "count: the same resource is not a second target");
+        assert!(count_distinct(0x1_0000, Some(0x2_0000)), "count: another resource");
+        // `a_carded_count_buffer_falls_back_to_the_clamp`
+        assert!(!any_carded(false, false), "count: two host copies run direct");
+        assert!(any_carded(true, false), "count: card-memory arguments fall back");
+        assert!(any_carded(false, true), "count: a card-memory count falls back");
+        assert!(matches!(route(true, WARMUP_FRAMES, DISPATCH, true, any_carded(false, true), false), Route::Fallback), "count: a card-memory count stays clamped");
+        assert!(matches!(route(true, WARMUP_FRAMES, DISPATCH, true, any_carded(false, false), false), Route::Direct), "count: host copies run direct");
+        // `the_route_counters_are_the_names_in_the_frame_line`
+        assert!(Route::Clamped as usize == 0, "route order: Clamped is counter 0");
+        assert!(Route::Fallback as usize == 1, "route order: Fallback is counter 1");
+        assert!(Route::Direct as usize == 2, "route order: Direct is counter 2");
+    };
 }
 
 /// Records, in `list`, the non-destructive clamp of up to `records` records of
@@ -761,6 +1203,13 @@ pub(super) fn pre_clamp_barriers<const N: usize>(
     before: D3D12_RESOURCE_STATES,
     waits: bool,
 ) -> ([D3D12_RESOURCE_BARRIER; N], usize) {
+    // `uavs` deduplicates into `N` - 1 slots and `dst` takes the last; a
+    // caller that widens the slice without widening `N` fails here, in
+    // debug and test builds, instead of writing past `out` and `seen`.
+    debug_assert!(
+        uavs.len() < N,
+        "pre_clamp_barriers::<N> has room for N - 1 uavs and the destination"
+    );
     let mut out = std::array::from_fn(|_| uav_barrier());
     let mut len = 0usize;
     if waits {

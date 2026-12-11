@@ -53,10 +53,6 @@ pub enum Note {
     Other = 2,
     /// The slot went back to the title's pool: its first word is a link.
     Freed = 3,
-    /// A link of a pool's free list into a slot just released (the pool
-    /// hooks): the store is a call to `lvinux-gpu`, which checks the slot is
-    /// free and stores through our view; nothing is noted.
-    Link = 4,
 }
 
 /// An instruction of a patched span: left as it is (`Plain`, which must not
@@ -155,8 +151,7 @@ impl Site {
 
 /// The bytes a table row records, read from `there`: the image's bytes at the row's window,
 /// as many as its `len`. None when the image shows anything else. [`Site::window`]'s rules,
-/// given the row's parts one by one, for the pool hooks' places — which are windows of their
-/// own and not sites.
+/// given the row's parts one by one.
 fn recorded(len: u16, digest: u64, tls: &[Tls], there: &[u8]) -> Option<Vec<u8>> {
     if there.len() != usize::from(len) {
         return None;
@@ -232,9 +227,6 @@ pub fn sites() -> Vec<Site> {
 /// The stores of the frame allocator's users, made by a generator from the
 /// title's code (see the file).
 mod frame_users;
-
-/// The pool hooks' places, made by a script from the title's code.
-mod pool_users;
 
 /// The sites [`sites`] adds to renderer port #2's.
 const OWN: [Site; 31] = [
@@ -831,20 +823,6 @@ fn decode(code: &[u8]) -> Option<Store<'_>> {
 }
 
 impl Store<'_> {
-    /// The registers the address is made of: its base and its index (by
-    /// number).
-    fn regs(&self) -> (Option<u8>, Option<u8>) {
-        let m = self.code[self.modrm];
-        let (mode, rm) = (m >> 6, m & 7);
-        if rm != 4 {
-            return (Some(rm | u8::from(self.b) << 3), None);
-        }
-        let sib = self.code[self.modrm + 1];
-        let base = (!(sib & 7 == 5 && mode == 0)).then_some(sib & 7 | u8::from(self.b) << 3);
-        let index = sib >> 3 & 7 | u8::from(self.x) << 3;
-        (base, (index != 4).then_some(index))
-    }
-
     /// `lea reg, [the store's address]` (`reg` one of the first eight).
     fn lea(&self, reg: u8) -> Vec<u8> {
         let m = self.code[self.modrm];
@@ -992,7 +970,6 @@ const ANY: u8 = 48;
 /// the same store through our view, then the notes; outside, the store as it
 /// was. `slow` is the code that asks for a block's way to our view. Every
 /// register is put back; the flags too if `flags`.
-#[allow(clippy::too_many_arguments)] // the cells, the slow call and the mirror each come from the caller
 fn hooked(
     asm: &mut Asm,
     store: &Store,
@@ -1001,11 +978,7 @@ fn hooked(
     cells: usize,
     slow: usize,
     mirror: usize,
-    link: usize,
 ) -> Option<()> {
-    if note == Note::Link {
-        return link_call(asm, store, link);
-    }
     // Three of rax, rcx, rdx, rbx, rsi, rdi that the store does not read.
     let free: Vec<u8> = [0u8, 1, 2, 3, 6, 7]
         .into_iter()
@@ -1100,65 +1073,6 @@ fn hooked(
     Some(())
 }
 
-/// `vmovdqu` of ymm0 to ymm15 to (`op` 7Fh) or from (6Fh) `[rsp + 32 + 32k]`.
-fn ymm_all(asm: &mut Asm, op: u8) {
-    for k in 0..16u8 {
-        asm.put(&[
-            0xc5,
-            if k < 8 { 0xfe } else { 0x7e },
-            op,
-            0x84 | (k & 7) << 3,
-            0x24,
-        ]);
-        asm.put(&(32 + 32 * u32::from(k)).to_le_bytes());
-    }
-}
-
-/// A store of 4 bytes made a call of `link(address, value)` (`extern "system"`),
-/// every register, the vector registers whole and the flags put back. Not
-/// for an address made with rdx, rbp or the stack pointer (the call's frame
-/// changes them before the address is taken).
-fn link_call(asm: &mut Asm, store: &Store, link: usize) -> Option<()> {
-    let source = store.source?;
-    let (base, index) = store.regs();
-    if store.size != 4
-        || link == 0
-        || [base, index]
-            .into_iter()
-            .flatten()
-            .any(|r| matches!(r, 2 | 4 | 5))
-    {
-        return None;
-    }
-    asm.put(&[0x9c]); // pushfq
-    asm.put(&[0x55, 0x48, 0x89, 0xe5]); // push rbp ; mov rbp, rsp
-    asm.put(&[
-        0x50, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53,
-    ]); // push rax, rcx, rdx, r8-r11
-    asm.put(&[0x48, 0x83, 0xe4, 0xe0]); // and rsp, -32
-    asm.put(&[0x48, 0x81, 0xec, 0x20, 0x02, 0, 0]); // sub rsp, 32 + 16 * 32
-    ymm_all(asm, 0x7f);
-    // The value in edx (rbp's from where it was pushed), then the address in rcx.
-    if source == 5 {
-        asm.put(&[0x8b, 0x55, 0x00]); // mov edx, [rbp]
-    } else {
-        let rex = if source >= 8 { vec![0x44] } else { vec![] };
-        asm.put(&rex);
-        asm.put(&[0x89, 0xc0 | (source & 7) << 3 | 2]); // mov edx, source
-    }
-    asm.put(&store.lea(1));
-    asm.put(&[0x48, 0xb8]); // mov rax, link
-    asm.put(&(link as u64).to_le_bytes());
-    asm.put(&[0xff, 0xd0]); // call rax
-    ymm_all(asm, 0x6f);
-    asm.put(&[0x48, 0x8d, 0x65, 0xc8]); // lea rsp, [rbp-56]
-    asm.put(&[
-        0x41, 0x5b, 0x41, 0x5a, 0x41, 0x59, 0x41, 0x58, 0x5a, 0x59, 0x58,
-    ]); // pop r11-r8, rdx, rcx, rax
-    asm.put(&[0x5d, 0x9d]); // pop rbp ; popfq
-    Some(())
-}
-
 /// The code the stubs call for a block's way to our view: the block's number
 /// is on the stack above the return address, and what to add comes back in
 /// its place. It calls `resolve` (`extern "system" fn(u64) -> u64`) with every
@@ -1215,7 +1129,7 @@ fn stub(
     slow: usize,
     mirror: usize,
 ) -> Option<Vec<u8>> {
-    stub_with(site, window, window, at, to, cells, slow, mirror, 0)
+    stub_with(site, window, window, at, to, cells, slow, mirror)
 }
 
 /// The register a `mov r64, gs:[58h]` at the start of `code` loads: the title's load of its
@@ -1243,9 +1157,8 @@ fn tls_call(code: &[u8], at: usize) -> Option<usize> {
 
 /// [`stub`], with `table` the window as the site's row describes it (its bytes, read back by
 /// [`Site::window`]) and `found` the image's bytes at the same place (the title's, but for the
-/// TLS-array loads `crate::tls` redirected, which the stub calls the same thunk for), and
-/// `link` the function [`Note::Link`] stores call.
-#[allow(clippy::too_many_arguments)] // `stub`'s, and what the pool hooks and the TLS add
+/// TLS-array loads `crate::tls` redirected, which the stub calls the same thunk for).
+#[allow(clippy::too_many_arguments)] // `stub`'s, and the mirror and the TLS add
 fn stub_with(
     site: &Site,
     table: &[u8],
@@ -1255,7 +1168,6 @@ fn stub_with(
     cells: usize,
     slow: usize,
     mirror: usize,
-    link: usize,
 ) -> Option<Vec<u8>> {
     let span = table.get(site.span..site.span + site.span_len())?;
     let now = found.get(site.span..site.span + site.span_len())?;
@@ -1301,16 +1213,7 @@ fn stub_with(
                 if store.code.len() != n {
                     return None;
                 }
-                hooked(
-                    &mut asm,
-                    &store,
-                    note,
-                    site.flags_live,
-                    cells,
-                    slow,
-                    mirror,
-                    link,
-                )?;
+                hooked(&mut asm, &store, note, site.flags_live, cells, slow, mirror)?;
             }
         }
         offset += insn.len();
@@ -1421,7 +1324,7 @@ pub unsafe fn apply(
             ));
         };
         let (Some(body), Some(jump)) = (
-            stub_with(site, &table, there, at, to, cells, slow_at, mirror, 0),
+            stub_with(site, &table, there, at, to, cells, slow_at, mirror),
             crate::console_insn::jump(at, to),
         ) else {
             return Err(format!(
@@ -1481,171 +1384,6 @@ pub unsafe fn apply(
         "heap hooks: the title's stores into its view heap go through our view and are noted (LVINUX_HEAP_HOOKS)"
     );
     Ok((made.into_iter().map(|m| m.0).collect(), mirror))
-}
-
-/// What the pool hooks' places became: the stubs (as [`apply`]'s), and the
-/// mirror of the special pool's place the stubs compare first.
-#[derive(Debug, Clone)]
-pub struct PoolHooked {
-    pub stubs: Vec<Hooked>,
-    pub mirror: usize,
-}
-
-/// The pool hooks (`LVINUX_POOL_HOOKS=1`; `lvinux-gpu`'s `pool_hooks`), all
-/// of them or none: the general pools' fill (`memcpy` at +0x4f3f877) becomes a
-/// call of `copy` (`extern "system" fn(dest, src, len) -> dest`); the two free
-/// lists' links calls of `link(address, value)`; the special pool's stores
-/// stores through our view, noted in the cells at `special` (whose way to our
-/// view `resolve` gives), the switch's cases by its table's entries. What became
-/// of them, or why none was hooked (a place whose window differs is named with
-/// the tag found there, never with the title's bytes).
-///
-/// # Safety
-/// As [`apply`]'s; `copy`, `link` and `resolve` stay valid while the image runs.
-#[cfg(windows)]
-pub unsafe fn apply_pools(
-    base: usize,
-    size: usize,
-    special: usize,
-    resolve: usize,
-    link: usize,
-    copy: usize,
-) -> Result<PoolHooked, String> {
-    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-    use windows_sys::Win32::System::Memory::{
-        PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualProtect,
-    };
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let there = |at: usize, len: usize| -> Option<&[u8]> {
-        // SAFETY: inside the mapped image (checked).
-        (at.checked_add(len)? <= size)
-            .then(|| unsafe { std::slice::from_raw_parts((base + at) as *const u8, len) })
-    };
-    let mut differ = Vec::new();
-    let mut check = |name: &str, at: usize, len: u16, digest: u64, tls: &[Tls]| {
-        match there(at, usize::from(len)) {
-            Some(found) if recorded(len, digest, tls, found).is_some() => {}
-            Some(found) => differ.push(format!(
-                "{name} (title+{at:#x}: {len} bytes whose BLAKE3-64 is {:016x}, not the recorded {digest:016x})",
-                Site::tag(found)
-            )),
-            None => differ.push(format!("{name} (title+{at:#x}: outside the image)")),
-        }
-    };
-    let (copy_at, copy_len, copy_digest, copy_tls, call) = pool_users::COPY;
-    check("pool copy", copy_at, copy_len, copy_digest, copy_tls);
-    for s in pool_users::LINKS.iter().chain(pool_users::SPECIAL) {
-        check(s.name, s.window, s.len, s.digest, s.tls);
-    }
-    let (table_at, table_len, table_digest) = pool_users::TABLE;
-    check("pool switch table", table_at, table_len, table_digest, &[]);
-    for (_, s) in pool_users::CASES {
-        check(s.name, s.window, s.len, s.digest, s.tls);
-    }
-    if !differ.is_empty() {
-        return Err(format!(
-            "the title's bytes differ at {} places (another build?): {}",
-            differ.len(),
-            differ.join(", ")
-        ));
-    }
-    if !std::is_x86_feature_detected!("avx") {
-        return Err("the CPU has no AVX, which the stubs keep the vector registers with".into());
-    }
-    let place = room(base, 1 << 20).ok_or("no room for code near the title's")?;
-    let mirror = place;
-    let slow_at = place + 64;
-    let slow = slow(slow_at, resolve).ok_or("the call's code could not be made")?;
-    let tramp = (slow_at + slow.len()).next_multiple_of(16);
-    // mov rax, copy ; jmp rax
-    let mut jump_copy = vec![0x48, 0xb8];
-    jump_copy.extend((copy as u64).to_le_bytes());
-    jump_copy.extend([0xff, 0xe0]);
-    let mut used = (tramp - place + jump_copy.len()).next_multiple_of(16);
-    let mut code: Vec<(usize, Vec<u8>)> = vec![(slow_at, slow), (tramp, jump_copy)];
-    let mut stubs = Vec::new();
-    let mut make =
-        |s: &Site, used: &mut usize, code: &mut Vec<(usize, Vec<u8>)>| -> Result<usize, String> {
-            let (at, to) = (base + s.window + s.span, place + *used);
-            let here = there(s.window, usize::from(s.len)).ok_or("outside the image")?;
-            // As in the heap's own sites: the title's bytes, from the image, once the
-            // tag says they are the ones this row stands for.
-            let table = s.window(here).ok_or("not the recorded bytes")?;
-            let body =
-                stub_with(s, &table, here, at, to, special, slow_at, mirror, link).ok_or_else(|| {
-                    format!(
-                        "{} (title+{:#x}): not a store the stubs take",
-                        s.name, s.window
-                    )
-                })?;
-            *used += body.len().next_multiple_of(16);
-            stubs.push(Hooked {
-                name: s.name,
-                span: s.window + s.span,
-                stub: to,
-                len: body.len(),
-            });
-            code.push((to, body));
-            Ok(to)
-        };
-    let mut spans = Vec::new();
-    for s in pool_users::LINKS.iter().chain(pool_users::SPECIAL) {
-        let to = make(s, &mut used, &mut code)?;
-        let jump = crate::console_insn::jump(base + s.window + s.span, to).ok_or("out of reach")?;
-        spans.push((base + s.window + s.span, s.span_len(), jump));
-    }
-    let table = base + pool_users::TABLE.0;
-    let mut entries = Vec::new();
-    for (index, s) in pool_users::CASES {
-        let to = make(s, &mut used, &mut code)?;
-        let rel = i32::try_from(to as i64 - table as i64)
-            .map_err(|_| "the switch's table cannot reach the stubs")?;
-        entries.push((table + 4 * index, rel));
-    }
-    let call_at = base + copy_at + call;
-    let rel = i32::try_from(tramp as i64 - (call_at + 5) as i64)
-        .map_err(|_| "the copy's call cannot reach its stub")?;
-    if used > 1 << 20 {
-        return Err("no room for code near the title's".into());
-    }
-    for (at, body) in &code {
-        // SAFETY: our own code memory, which nothing runs yet.
-        unsafe { std::ptr::copy_nonoverlapping(body.as_ptr(), *at as *mut u8, body.len()) };
-    }
-    // SAFETY (all below): the title's code and its table, which nothing runs
-    // yet, each made writable for this and put back.
-    let write = |at: usize, bytes: &[u8], protect: u32| -> Result<(), String> {
-        let mut old = 0;
-        unsafe {
-            if VirtualProtect(at as *const _, bytes.len(), protect, &mut old) == 0 {
-                return Err(format!(
-                    "Windows would not make title+{:#x} writable",
-                    at - base
-                ));
-            }
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len());
-            VirtualProtect(at as *const _, bytes.len(), old, &mut old);
-            FlushInstructionCache(GetCurrentProcess(), at as *const _, bytes.len());
-        }
-        Ok(())
-    };
-    for (at, len, jump) in spans {
-        let mut bytes = vec![0x90; len];
-        bytes[..5].copy_from_slice(&jump);
-        write(at, &bytes, PAGE_EXECUTE_READWRITE)?;
-    }
-    for (at, rel) in entries {
-        write(at, &rel.to_le_bytes(), PAGE_READWRITE)?;
-    }
-    let mut call_bytes = vec![0xe8];
-    call_bytes.extend(rel.to_le_bytes());
-    write(call_at, &call_bytes, PAGE_EXECUTE_READWRITE)?;
-    tracing::info!(
-        stubs = stubs.len(),
-        code = used,
-        "pool hooks: the pools' fill, their free lists' links and the special pool's stores are hooked (LVINUX_POOL_HOOKS)"
-    );
-    Ok(PoolHooked { stubs, mirror })
 }
 
 /// Bytes of code memory for the stubs.
@@ -1753,9 +1491,9 @@ mod tests {
     }
 
     /// The shapes the tables patch, as code we wrote: a record store of the table fillers, the
-    /// frame allocator's own stores, a slot given back to its pool, a pool's free-list link (whose
-    /// flags the title reads after), a span with a branch to move, a window with a TLS-array load,
-    /// and a case too short for the jump: test material for `Site::window` and for the stubs.
+    /// frame allocator's own stores, a slot given back to its pool, a span with a branch to
+    /// move, and a window with a TLS-array load: test material for `Site::window` and for the
+    /// stubs.
     pub(super) fn fixtures() -> Vec<(Site, Vec<u8>)> {
         let mut all = Vec::new();
         let mut put = |window: &[u8], tls, span, insns: &'static [Insn], flags, name| {
@@ -1802,16 +1540,6 @@ mod tests {
             false,
             "slot given back",
         );
-        // mov [r14], ebp ; lea rdx, [r12+r*8+200h] — a free list's link, and the flags the title
-        // reads after it.
-        put(
-            &[0x41, 0x89, 0x2e, 0x49, 0x8d, 0x94, 0x14, 0x00, 0x00, 0x02, 0x00],
-            &[],
-            0,
-            &[Insn::Store(3, Note::Link), Insn::Plain(8)],
-            true,
-            "free list's link",
-        );
         // mov [rbx], rdx ; jmp rel32 — a store and a branch that moves with the stub.
         put(
             &[0x48, 0x89, 0x13, 0xe9, 0x00, 0x01, 0x00, 0x00],
@@ -1837,16 +1565,6 @@ mod tests {
             ],
             false,
             "tls window",
-        );
-        // mov word ptr [rsi+2], ax — a case too short for a jump of its own (the special pool's
-        // switch reaches it through its table).
-        put(
-            &[0x66, 0x89, 0x46, 0x02],
-            &[],
-            0,
-            &[Insn::Store(4, Note::Record)],
-            false,
-            "case of the switch",
         );
         // mov qword ptr [r14], 0 ; mov [r14+8], rbx — a node's first two words, filled.
         put(
@@ -2139,12 +1857,7 @@ mod tests {
         assert!(stub(&site, &window, 0x1_4000_0000, 0x1_3ff0_0000, 0, 0, 0).is_some());
     }
 
-    /// A pool's free-list link, as `lvinux-gpu` gives it to the pool hooks. Only its place is
-    /// of use here: the stubs of the fixtures are made, never run.
-    extern "system" fn no_link(_: u64, _: u32) {}
-
-    /// Each fixture's span becomes a stub, and the stub goes back to where the span ends. (The
-    /// store given back to a pool is made a call of the pool's link, so a link is named.)
+    /// Each fixture's span becomes a stub, and the stub goes back to where the span ends.
     #[test]
     fn every_fixture_site_has_a_stub() {
         let (base, place) = (0x1_4000_0000usize, 0x1_3ff0_0000usize);
@@ -2159,7 +1872,6 @@ mod tests {
                 0x7ff6_1234_5678,
                 place,
                 place + 0x80,
-                no_link as *const () as usize,
             )
             .unwrap_or_else(|| panic!("{}", site.name));
             // Back to the title's code after the span.
@@ -2276,8 +1988,8 @@ mod tests {
         );
         let at = base + site.window + site.span;
         let (to, cells, mirror) = (place + 0x100, 0x7ff6_1234_5678, place + 0x80);
-        let plain = stub_with(site, window, window, at, to, cells, place, mirror, 0).unwrap();
-        let redirected = stub_with(site, window, &found, at, to, cells, place, mirror, 0)
+        let plain = stub_with(site, window, window, at, to, cells, place, mirror).unwrap();
+        let redirected = stub_with(site, window, &found, at, to, cells, place, mirror)
             .unwrap_or_else(|| panic!("{}", site.name));
         // A call of the thunk is longer than the load it replaces, and the stub's own branches
         // reach across it: what the two stubs owe each other is the sequences, and the length.
@@ -2367,13 +2079,6 @@ mod stub_tests {
     extern "system" fn resolve(block: u64) -> u64 {
         ASKED.store(block, std::sync::atomic::Ordering::Relaxed);
         ANSWER.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// The pool hooks' link, as `lvinux-gpu` makes it when the slot lies in
-    /// none of its regions: the store at the title's address.
-    extern "system" fn link(at: u64, value: u32) {
-        // SAFETY: the test's title memory, which the site's store writes.
-        unsafe { (at as *mut u32).write_unaligned(value) };
     }
 
     /// The registers a run starts with and ends with (by number; the stack
@@ -2632,10 +2337,6 @@ mod stub_tests {
             for &(reg, offset) in over {
                 regs[reg] = t + offset;
             }
-            // The special pool's switch: its fresh slot in rsi.
-            if site.name.starts_with("special pool slot index") {
-                regs[6] = t + 0x600;
-            }
             if generated(site) {
                 let setup = frame_users::SETUP
                     .iter()
@@ -2703,17 +2404,7 @@ mod stub_tests {
             // The window's bytes, as `apply` would have read them from the image.
             let window = &retarget(site, window, place, code + 0x3f000);
             let span = &window[site.span..site.span + site.span_len()];
-            // (A span too short for the jump, a case of the special pool's switch, which the
-            // title reaches through its table: five nops before it, where the hooked run jumps
-            // to the stub, which goes back after the span.)
-            let short = span.len() < 5;
-            let padded: Vec<u8> = if short {
-                [0x90; 5].iter().chain(span).copied().collect()
-            } else {
-                span.to_vec()
-            };
-            let (body, at) = harness(&padded);
-            let at_span = at + if short { 5 } else { 0 };
+            let (body, at) = harness(span);
             // SAFETY: the test's code memory, written before it runs.
             unsafe { std::ptr::copy_nonoverlapping(body.as_ptr(), place as *mut u8, body.len()) };
             if n > 0 {
@@ -2722,19 +2413,18 @@ mod stub_tests {
                     site,
                     window,
                     window,
-                    place + at_span,
+                    place + at,
                     to,
                     &raw const *heap.cells as usize,
                     slow_at,
                     heap.mirror.as_ptr() as usize,
-                    link as *const () as usize,
                 )
                 .unwrap();
                 let jump = crate::console_insn::jump(place + at, to).unwrap();
                 // SAFETY: as above.
                 unsafe {
                     std::ptr::copy_nonoverlapping(stub.as_ptr(), to as *mut u8, stub.len());
-                    std::ptr::write_bytes((place + at) as *mut u8, 0x90, padded.len());
+                    std::ptr::write_bytes((place + at) as *mut u8, 0x90, span.len());
                     std::ptr::copy_nonoverlapping(jump.as_ptr(), (place + at) as *mut u8, 5);
                 }
             }
@@ -2759,18 +2449,11 @@ mod stub_tests {
         // SAFETY: the test's code memory.
         unsafe { std::ptr::copy_nonoverlapping(body.as_ptr(), slow_at as *mut u8, body.len()) };
         // (The generated sites the generator's harness could run with its setup.)
-        // (And the pool hooks' places.)
-        let pools = pool_users::LINKS
-            .iter()
-            .chain(pool_users::SPECIAL)
-            .copied()
-            .chain(pool_users::CASES.iter().map(|c| c.1));
         let windows = super::tests::title_windows().expect("the title's windows, for this test");
         let mut missing = 0;
         for site in sites()
             .into_iter()
             .filter(|s| !generated(s) || frame_users::TESTED.contains(&s.window))
-            .chain(pools)
         {
             let Some(window) = windows.get(&site.window) else {
                 missing += 1; // (a window the private copy of them does not have)
@@ -2803,23 +2486,6 @@ mod stub_tests {
                 status(&plain, &before),
                 "{name}: hooked"
             );
-            if site
-                .insns
-                .iter()
-                .any(|i| matches!(i, Insn::Store(_, Note::Link)))
-            {
-                // A free list's link: the call, as the title's store, nothing noted.
-                same(
-                    &title_hooked,
-                    &title_plain,
-                    &format!("{name}: the link at the title's address"),
-                );
-                assert!(
-                    heap.slots.iter().all(|&b| b == 0) && heap.cells.any == 0,
-                    "{name}: nothing noted"
-                );
-                continue;
-            }
             assert_eq!(
                 status(&off, &quiet),
                 status(&plain, &before),

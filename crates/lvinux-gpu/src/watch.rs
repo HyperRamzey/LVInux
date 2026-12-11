@@ -4592,12 +4592,47 @@ pub fn title_memory_freed_gathered<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// The gather scopes [`title_memory_freed_gathered`] drained on this thread so
+/// far: the test seam, as [`set_range_lock`] is, for the entries that must run
+/// their unmaps inside one (`crates/lvinux-hle/src/modules/xmem.rs`,
+/// `XMemMapPhysicalPagesScatter`, upstream `6bd653a`).
+#[doc(hidden)]
+pub fn gathered_batches() -> u64 {
+    #[cfg(windows)]
+    {
+        GATHERED.with(|g| g.get())
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+/// Forces the gather scopes on (`true`) or back to the switch (`false`) on
+/// this thread, so a test of an entry that must gather
+/// (`crates/lvinux-hle/src/modules/xmem.rs`'s `XMemMapPhysicalPagesScatter`)
+/// does not inherit `LVINUX_HW_RT_FREED_GATHERED` from the caller's
+/// environment: the seam [`gathered_batches`] counts. Thread-scoped, because
+/// the scope is created and dropped on the thread that enters the entry.
+#[doc(hidden)]
+pub fn set_freed_gathered_forced(on: bool) {
+    #[cfg(windows)]
+    FREED_GATHERED_FORCED.with(|f| f.set(on));
+    #[cfg(not(windows))]
+    let _ = on;
+}
+
 #[cfg(windows)]
 thread_local! {
     /// While [`title_memory_notes_gathered`] runs on this thread (how deep),
     /// the ranges [`title_memory_unmapping`] was told, for the ray tracing's
     /// tables at its end at once (`crate::hwrt::freed_gathered`).
     static FREED: std::cell::RefCell<(usize, Vec<(u64, u64)>)> = const { std::cell::RefCell::new((0, Vec::new())) };
+    /// The gather scopes that drained on this thread ([`gathered_batches`]).
+    static GATHERED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// [`set_freed_gathered_forced`]: this thread only, so a test does not
+    /// read `LVINUX_HW_RT_FREED_GATHERED` from the caller's environment.
+    static FREED_GATHERED_FORCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// [`FREED`] for the time it lives; the outermost hands the ranges to the
@@ -4609,7 +4644,7 @@ struct FreedGathered(bool);
 #[cfg(windows)]
 impl FreedGathered {
     fn begin() -> Self {
-        let on = crate::hwrt::freed_gathered();
+        let on = FREED_GATHERED_FORCED.with(|f| f.get()) || crate::hwrt::freed_gathered();
         if on {
             FREED.with(|f| f.borrow_mut().0 += 1);
         }
@@ -4626,7 +4661,12 @@ impl Drop for FreedGathered {
         let freed = FREED.with(|f| {
             let mut f = f.borrow_mut();
             f.0 -= 1;
-            if f.0 == 0 { std::mem::take(&mut f.1) } else { Vec::new() }
+            if f.0 == 0 {
+                GATHERED.with(|g| g.set(g.get() + 1));
+                std::mem::take(&mut f.1)
+            } else {
+                Vec::new()
+            }
         });
         if !freed.is_empty() {
             crate::hwrt::title_memory_freed_many(&freed);

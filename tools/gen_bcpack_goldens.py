@@ -18,16 +18,29 @@ def fnv(data):
     return value
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--fixture', required=True, type=Path)
-    parser.add_argument('--check', action='store_true')
-    args = parser.parse_args()
-    cases = {bc: [] for bc in range(1, 8)}
-    for line in args.fixture.read_text(encoding='utf-8').splitlines():
+def unique_records(lines):
+    """The fixture's records, byte-identical duplicates collapsed.
+
+    The upstream fixture emitted fourteen byte-identical duplicates, one
+    endpoint/index pair per BC1..BC7, which docs/bcpack.md records. Keeping
+    the first occurrence preserves the checked-in case order.
+    """
+    seen = set()
+    records = []
+    for line in lines:
         if not line or line.startswith('#'):
             continue
-        bc, name, packed, expected = line.split()
+        record = tuple(line.split())
+        if record in seen:
+            continue
+        seen.add(record)
+        records.append(record)
+    return records
+
+
+def build_cases(records):
+    cases = {bc: [] for bc in range(1, 8)}
+    for bc, name, packed, expected in records:
         bc = int(bc)
         assert name.replace('-', '').replace('_', '').isalnum()
         raw, wanted = bytes.fromhex(packed), bytes.fromhex(expected)
@@ -39,7 +52,17 @@ def main():
         parts += [f'            "{packed[i:i+128]}",\n' for i in range(0, len(packed), 128)]
         parts += ['        ),\n    },\n']
         cases[bc].append(''.join(parts))
-    assert sum(map(len, cases.values())) == 1076
+    return cases
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--fixture', required=True, type=Path)
+    parser.add_argument('--check', action='store_true')
+    args = parser.parse_args()
+    records = unique_records(args.fixture.read_text(encoding='utf-8').splitlines())
+    cases = build_cases(records)
+    assert sum(map(len, cases.values())) == 1062
     directory = ROOT / 'crates/lvinux-formats/src/bcpack_goldens'
     directory.mkdir(exist_ok=True)
     for bc, entries in cases.items():
@@ -49,8 +72,8 @@ def main():
             assert path.read_text(encoding='utf-8') == text, f'stale: {path}'
         else:
             path.write_text(text, encoding='utf-8', newline='\n')
-    print('BCPack: 1,076 synthetic inputs and independent output hashes verified' if args.check
-          else 'BCPack: generated 1,076 synthetic inputs and independent output hashes')
+    print('BCPack: 1,062 synthetic inputs and independent output hashes verified' if args.check
+          else 'BCPack: generated 1,062 synthetic inputs and independent output hashes')
 
 
 if __name__ == '__main__':

@@ -102,13 +102,13 @@ impl Config {
             Some(v) if !v.is_empty() => std::env::split_paths(&v)
                 .filter(|p| !p.as_os_str().is_empty())
                 .collect(),
-            _ => file.test_titles,
+            _ => file.test_titles.into_iter().filter(|p| !p.as_os_str().is_empty()).collect(),
         };
         let cache_dir = env_path("LVINUX_CACHE_DIR")
-            .or(file.cache_dir)
+            .or(file.cache_dir.filter(|p| !p.as_os_str().is_empty()))
             .map_or_else(|| default_dir("cache"), Ok)?;
         let data_dir = env_path("LVINUX_DATA_DIR")
-            .or(file.data_dir)
+            .or(file.data_dir.filter(|p| !p.as_os_str().is_empty()))
             .map_or_else(|| default_dir("data"), Ok)?;
         let directory = file.physical_pages_dir.filter(|p| !p.as_os_str().is_empty());
         let physical_pages_dir = match env("LVINUX_FILE_BACKED_PAGES").filter(|v| !v.is_empty()) {
@@ -125,21 +125,13 @@ impl Config {
             );
         }
         Ok(Config {
-            game_dir: env_path("LVINUX_GAME_DIR").or(file.game_dir),
+            game_dir: env_path("LVINUX_GAME_DIR").or(file.game_dir.filter(|p| !p.as_os_str().is_empty())),
             physical_pages_dir,
             cache_dir,
             data_dir,
             test_titles,
             source,
         })
-    }
-
-    /// The game directory, or a helpful error if it is not configured.
-    pub fn require_game_dir(&self) -> Result<&Path> {
-        self.game_dir.as_deref().context(
-            "no game directory configured: set LVINUX_GAME_DIR or [paths].game_dir in \
-             lvinux.toml (see lvinux.example.toml)",
-        )
     }
 
     /// Returns `<cache>/<sub>`, creating it, after checking the asset policy.
@@ -374,6 +366,62 @@ mod tests {
         let env = |k: &str| (k == "LVINUX_TEST_TITLES").then(OsString::new);
         let cfg = Config::resolve(file, None, env).unwrap();
         assert_eq!(cfg.test_titles, vec![PathBuf::from("from-file")]);
+    }
+
+    #[test]
+    fn empty_file_cache_dir_falls_back_to_the_default() {
+        let file = FilePaths {
+            cache_dir: Some(PathBuf::new()),
+            ..Default::default()
+        };
+        let cfg = Config::resolve(file, None, |_| None).unwrap();
+        assert_eq!(cfg.cache_dir, default_dir("cache").unwrap());
+        assert!(
+            !cfg.cache_dir.as_os_str().is_empty(),
+            "an empty cache_dir in the file left the root empty"
+        );
+    }
+
+    #[test]
+    fn empty_file_data_dir_falls_back_to_the_default() {
+        let file = FilePaths {
+            data_dir: Some(PathBuf::new()),
+            ..Default::default()
+        };
+        let cfg = Config::resolve(file, None, |_| None).unwrap();
+        assert_eq!(cfg.data_dir, default_dir("data").unwrap());
+        assert!(
+            !cfg.data_dir.as_os_str().is_empty(),
+            "an empty data_dir in the file left the root empty"
+        );
+    }
+
+    #[test]
+    fn empty_file_cache_dir_from_home_does_not_bail_or_use_the_cwd() {
+        // The reviewer started from $HOME: an empty file `cache_dir` used to
+        // become an empty root, which resolves to the cwd, so the default data
+        // dir lay "inside the cache" and resolution bailed at the data/cache
+        // check; from anywhere else the cache root silently became the cwd.
+        let file = FilePaths {
+            cache_dir: Some(PathBuf::new()),
+            ..Default::default()
+        };
+        let cfg = Config::resolve(file, None, |_| None).unwrap();
+        assert_eq!(cfg.cache_dir, default_dir("cache").unwrap());
+        assert_eq!(cfg.data_dir, default_dir("data").unwrap());
+        assert_ne!(cfg.cache_dir, std::env::current_dir().unwrap());
+    }
+
+    #[test]
+    fn empty_file_values_are_unset() {
+        let file = FilePaths {
+            game_dir: Some(PathBuf::new()),
+            test_titles: vec![PathBuf::new(), "a".into()],
+            ..Default::default()
+        };
+        let cfg = Config::resolve(file, None, |_| None).unwrap();
+        assert_eq!(cfg.game_dir, None);
+        assert_eq!(cfg.test_titles, vec![PathBuf::from("a")]);
     }
 
     #[test]

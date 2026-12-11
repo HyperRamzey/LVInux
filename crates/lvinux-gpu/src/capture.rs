@@ -373,6 +373,17 @@ fn read_back_of(
     crate::screenshot::read_back(device, list, texture, sub)
 }
 
+/// The bytes [`save_read_back`]'s rows occupy: the last row ends at
+/// `RowPitch * (Height - 1) + Width * 4` (the `GetCopyableFootprints` total
+/// for the 8-bit formats this path takes), not at `RowPitch * Height` — the
+/// pitch is 256-aligned, so a row narrower than it leaves that longer slice
+/// past the buffer — and never past `allocated`, the buffer's own width
+/// (`screenshot::save` clamps the same way).
+fn read_len(width: u32, height: u32, pitch: usize, allocated: u64) -> usize {
+    let rows = (height as usize).saturating_sub(1);
+    (pitch * rows + width as usize * 4).min(allocated as usize)
+}
+
 /// Saves a frame read back by [`read_back`] (8-bit color only).
 pub(crate) fn save_read_back(
     frame: u64,
@@ -390,12 +401,14 @@ pub(crate) fn save_read_back(
     };
     let mut data = std::ptr::null_mut();
     // SAFETY: the copy finished (every submission is waited for); the
-    // mapping spans the footprint's rows.
+    // mapping spans the footprint's rows, cut at the last row's unpadded end
+    // ([`read_len`]) and clamped to the buffer `GetCopyableFootprints` sized
+    // (the pitch is 256-aligned, so `RowPitch * Height` overruns it).
     unsafe {
         if buffer.Map(0, None, Some(&mut data)).is_err() {
             return;
         }
-        let len = f.RowPitch as usize * f.Height as usize;
+        let len = read_len(f.Width, f.Height, f.RowPitch as usize, buffer.GetDesc().Width);
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
         save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
         buffer.Unmap(0, None);
@@ -409,6 +422,60 @@ pub(crate) fn save_read_back(
 pub(crate) fn ahead() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LVINUX_CAPTURE_AHEAD").is_some_and(|v| v == "1"))
+}
+
+/// What a presented frame's capture is: read back on a list of its own and
+/// waited for ([`save_read_back`]), or on the list the present sends ahead
+/// and saved by [`save_after`] once that flight has finished.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Plan {
+    /// Not read back: no capture asked for this frame.
+    None,
+    /// Read back on the frame's own list, waited for; saved at once.
+    Now,
+    /// Read back on the list sent ahead; saved once its flight has finished.
+    Ahead,
+}
+
+impl Plan {
+    /// `wanted`: the frame is to be saved ([`wanted`]). `listed`: its draws
+    /// are traced, so its rows are wanted at once ([`listed`]). `ahead`:
+    /// saved frames go with their present ([`ahead`]). `late_free`: this
+    /// present can send a list ahead ([`crate::host::late_free_present`]).
+    /// `immediate`: a screenshot ([`crate::screenshot`]) or a test's present
+    /// read asked for the frame now.
+    ///
+    /// A wanted frame with `LVINUX_CAPTURE_AHEAD=1` is the one case that is
+    /// both captured and sent ahead: its read-back rides the ahead list (the
+    /// present's `slot`) and [`save_after`] waits for that flight. Everything
+    /// else that is captured — a listed frame, a screenshot, a wanted frame
+    /// without the switch — takes a list of its own and is waited for. A
+    /// wanted frame with no list to send (`late_free` off, as in a present of
+    /// the old way) is read on its own list too.
+    pub(crate) fn decide(wanted: bool, listed: bool, ahead: bool, late_free: bool, immediate: bool) -> Plan {
+        let read_now = immediate || listed || (wanted && !ahead);
+        if read_now || wanted {
+            if read_now || !late_free {
+                Plan::Now
+            } else {
+                Plan::Ahead
+            }
+        } else {
+            Plan::None
+        }
+    }
+
+    /// Whether the frame is read back at all.
+    pub(crate) fn read(self) -> bool {
+        !matches!(self, Plan::None)
+    }
+
+    /// Whether the read-back runs on a list of the frame's own, waited for,
+    /// rather than on the list sent ahead. An uncaptured frame sends its list
+    /// ahead all the same.
+    pub(crate) fn read_now(self) -> bool {
+        matches!(self, Plan::Now)
+    }
 }
 
 /// Saves frame `frame`, read back into `buffer`, once submission `flown` has
@@ -528,13 +595,19 @@ fn dump_one(
     let Some((buffer, footprint)) = read else { return };
     let f = footprint.Footprint;
     let mut data = std::ptr::null_mut();
-    // SAFETY: the copy finished; the mapping spans the footprint's rows.
+    // SAFETY: the copy finished; the mapping spans the footprint's rows,
+    // clamped to the buffer `GetCopyableFootprints` sized (the pitch is
+    // 256-aligned, so `RowPitch * Height` overruns it). That size is the
+    // last row's unpadded end for every format dumped here; [`read_len`]'s
+    // `Width * 4` fits only the 8-bit colour path, while these targets go
+    // up to 16 bytes a pixel.
     unsafe {
         if buffer.Map(0, None, Some(&mut data)).is_err() {
             return;
         }
         let pitch = f.RowPitch as usize;
-        let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * f.Height as usize);
+        let len = (pitch * f.Height as usize).min(buffer.GetDesc().Width as usize);
+        let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
         // A 24-bit depth plane comes back as 32-bit words: which depth values
         // (low 24 bits) and which top bytes it holds, the most common first.
         if matches!(d.Format.0, 44..=47) {
@@ -968,6 +1041,56 @@ mod tests {
         assert!(!requests.contains(46));
     }
 
+    /// The bug this pins: with `LVINUX_CAPTURE_AHEAD=1` a wanted frame's
+    /// read-back was gated on the same "read now" that forbade the ahead
+    /// list, so no image reached `save_after`. The decision now reads it on
+    /// the list sent ahead and defers the save to its flight.
+    #[test]
+    fn a_wanted_frame_with_capture_ahead_is_read_back_on_the_list_sent_ahead() {
+        let plan = super::Plan::decide(true, false, true, true, false);
+        assert_eq!(plan, super::Plan::Ahead);
+        assert!(plan.read());
+        assert!(!plan.read_now());
+    }
+
+    /// A wanted frame without the ahead switch is read back at once on a list
+    /// of its own, waited for; a listed one too, and their rows are saved
+    /// immediately.
+    #[test]
+    fn a_wanted_frame_without_capture_ahead_or_a_listed_one_is_read_back_now() {
+        for listed in [false, true] {
+            let plan = super::Plan::decide(true, listed, false, true, false);
+            assert_eq!(plan, super::Plan::Now, "listed: {listed}");
+            assert!(plan.read());
+            assert!(plan.read_now());
+        }
+        // A listed frame keeps the immediate path even with capture ahead.
+        let listed = super::Plan::decide(true, true, true, true, false);
+        assert_eq!(listed, super::Plan::Now);
+        assert!(listed.read_now());
+        // A screenshot (or a test's present read) does too.
+        let shot = super::Plan::decide(false, false, true, true, true);
+        assert_eq!(shot, super::Plan::Now);
+        assert!(shot.read());
+        assert!(shot.read_now());
+        // With no list to send ahead, even a wanted frame is read on its own.
+        let old_way = super::Plan::decide(true, false, true, false, false);
+        assert_eq!(old_way, super::Plan::Now);
+        assert!(old_way.read_now());
+    }
+
+    /// A frame nobody wanted is not read back; the present sends its list
+    /// ahead as before.
+    #[test]
+    fn a_frame_nobody_wanted_is_not_captured() {
+        for (ahead, late_free) in [(true, true), (false, true), (true, false)] {
+            let plan = super::Plan::decide(false, false, ahead, late_free, false);
+            assert_eq!(plan, super::Plan::None, "ahead: {ahead}, late_free: {late_free}");
+            assert!(!plan.read());
+            assert!(!plan.read_now());
+        }
+    }
+
     #[test]
     fn signed_normal_targets_keep_negative_channels_dark() {
         // Two synthetic normals on separate rows, including inter-row padding.
@@ -989,6 +1112,22 @@ mod tests {
                 Some(vec![0, 63, 0, 255, 255, 0, 0, 255])
             );
         }
+    }
+
+    /// The capture slice ends at the last row's unpadded end, the size
+    /// `GetCopyableFootprints` gives the read-back buffer, not at
+    /// `RowPitch * Height`: the pitch is 256-aligned, so the longer slice
+    /// runs past the buffer whenever a row is narrower than the pitch.
+    #[test]
+    fn a_read_back_slice_ends_at_the_last_rows_unpadded_end() {
+        // Measured on a 210x210 BGRA8 frame, RowPitch 1024: the buffer is
+        // 214,856 bytes (1024 * 209 + 210 * 4), where 1024 * 210 is 215,040.
+        assert_eq!(super::read_len(210, 210, 1024, 214_856), 214_856);
+        assert_ne!(super::read_len(210, 210, 1024, 214_856), 215_040);
+        // The clamp: a buffer narrower than the rows still bounds the slice.
+        assert_eq!(super::read_len(210, 210, 1024, 1_000), 1_000);
+        // A one-row frame is the unpadded row alone.
+        assert_eq!(super::read_len(64, 1, 256, 256), 256);
     }
 
     #[test]

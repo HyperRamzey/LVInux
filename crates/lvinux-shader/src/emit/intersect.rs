@@ -25,6 +25,11 @@
 //!
 //! Each lane reads only the dwords its node's kind needs: 28 for a 32-bit
 //! box node, 16 for a 16-bit one, 10 for a triangle.
+//!
+//! Shadow-ray programs are recognised by a byte search for
+//! `CS_RaytraceShadows` over the whole container ([`occlusion_program`]):
+//! none of the container's parts is known here to hold the program's source
+//! name, so that assumption and its risk are stated there.
 
 use super::{Attr, Bin, Fields, Inst, Lower, Operand, Reg, Term, V, Why, flags, pred};
 use crate::bvh;
@@ -46,6 +51,12 @@ thread_local! {
     /// ([`bvh_miss`]).
     pub(in crate::emit) static TEST_MISS: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    /// The tests' way to force `LVINUX_SHADOW_RAYS_LIT` on or off
+    /// ([`shadow_rays_lit`]) independently of the ambient environment, which
+    /// the process caches in a `OnceLock`. `None` reads the environment, as a
+    /// run does.
+    pub(in crate::emit) static TEST_SHADOW_RAYS_LIT: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
 }
 
 thread_local! {
@@ -71,6 +82,18 @@ pub(in crate::emit) fn note_program(container: &[u8]) {
 /// title's filter, a regular grid of white dots on walls, skin and clothes in
 /// the shade (run v10v, a balcony at dusk). `LVINUX_SHADOW_RAYS_LIT=1`: as
 /// before, its rays miss too.
+///
+/// The name is searched as raw bytes over the whole container: no part of the
+/// containers this tree can inspect carries the program's source name as a
+/// field. `dxbc.rs` declares the `ILDN`/`ILDB` parts but nothing in the tree
+/// parses them (their contents are unknown here), the asset policy keeps the
+/// title's containers out of the repository, and the pipeline's
+/// `dead_rt_kind` (`lvinux-gpu`) finds `CS_RaytraceVBuffer` the same way. The
+/// bytes are the title's own spelling of the program, so this is evidence,
+/// not proof: a container carrying them for another reason would be read as
+/// shadow rays, and every ray it traces would be forced occluded while the
+/// structures are not built. `intersect_tests.rs` pins the two shapes that can
+/// be checked here (name present, name absent).
 pub(in crate::emit) fn occlusion_program(container: &[u8]) -> bool {
     const NAME: &[u8] = b"CS_RaytraceShadows";
     !shadow_rays_lit() && container.windows(NAME.len()).any(|w| w == NAME)
@@ -78,8 +101,16 @@ pub(in crate::emit) fn occlusion_program(container: &[u8]) -> bool {
 
 /// `LVINUX_SHADOW_RAYS_LIT=1`: shadow rays miss every node as other rays do
 /// while the structures are not built ([`occlusion_program`]). Part of the
-/// translation: the shader cache keys on it.
+/// translation: the shader cache keys on it. Unit tests force either answer
+/// through [`TEST_SHADOW_RAYS_LIT`], so a test's expectation does not depend on
+/// the environment it happens to run in.
 fn shadow_rays_lit() -> bool {
+    #[cfg(test)]
+    {
+        if let Some(forced) = TEST_SHADOW_RAYS_LIT.with(std::cell::Cell::get) {
+            return forced;
+        }
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LVINUX_SHADOW_RAYS_LIT").is_some_and(|v| v == "1"))
 }
@@ -417,7 +448,23 @@ impl<'a> Lower<'a> {
         } else {
             self.memory(low, high, guard, false)
         };
-        let mapped = self.page_there.expect("memory says");
+        // `memory` and `memory_near` both set `page_there`; the field is shared
+        // with `memory_near_words`, so nothing encodes that precondition. A
+        // future path reaching here without one reads as "no copy of the page"
+        // (zeros, and the host is asked to fetch it) instead of panicking on a
+        // title thread, and says so once.
+        let mapped = match self.page_there {
+            Some(mapped) => mapped,
+            None => {
+                static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+                WARNED.get_or_init(|| {
+                    eprintln!(
+                        "lvinux-shader: bvh_memory: no page-there predicate after a title-memory look; treating the page as absent"
+                    );
+                });
+                self.s.m.bool(false)
+            }
+        };
         (handle, byte, mapped)
     }
 

@@ -174,6 +174,15 @@ fn every_opcode_translate_or_refuse_never_panic() {
         "census: {ok} translated, {refused} refused, {} panicked",
         panics.len()
     );
+    // The support floor on this tree at this commit (2026-12-09, this
+    // checkout's opcode tables): 546 of the 1,232 entries translate and 686
+    // are refused by name. Without it a wholesale regression only moves the
+    // counters the line above prints.
+    assert!(ok >= 546, "only {ok} opcodes translated (546 on this tree)");
+    assert!(
+        refused <= 686,
+        "{refused} opcodes refused (686 on this tree)"
+    );
     assert!(
         wrong_name.is_empty(),
         "the decoder names these differently:\n{}",

@@ -181,6 +181,10 @@ impl RetryGate {
 }
 
 fn fill() {
+    debug_assert!(
+        CARD_WANTED.load(Ordering::Relaxed),
+        "fill starts only from want_card, which sets CARD_WANTED"
+    );
     crate::cores::keep_off_the_frames_cores("lvinux-ahead");
     #[cfg(windows)]
     {
@@ -235,17 +239,18 @@ fn fill() {
         }
         let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner()).len();
         let card = CARD.lock().unwrap_or_else(|e| e.into_inner()).len();
-        let card_wanted = CARD_WANTED.load(Ordering::Relaxed);
+        // The card side is wanted here: `fill` starts only from `want_card`,
+        // which sets `CARD_WANTED` before the thread exists (`card_if_ready`
+        // is the path that must not start it).
         // On the card only while it has room to spare: a store there must not take what
         // textures need (seven tenths of the budget; the title's own copies stop at eight).
-        let card_room = card_wanted
-            && host.video_memory().is_none_or(|[budget, used, ..]| used + SIZE <= budget / 100 * 70);
+        let card_room = host.video_memory().is_none_or(|[budget, used, ..]| used + SIZE <= budget / 100 * 70);
         let (more_shared, more_card) = (
             shared < want && !ram_high,
             card < want && card_room && !ram_high && !card_high,
         );
         if !more_shared && !more_card {
-            if !said && shared >= want && (card >= want || !card_room) && card_wanted {
+            if !said && shared >= want && (card >= want || !card_room) {
                 said = true;
                 tracing::info!(
                     "buffers of 64 KiB made ahead (LVINUX_BUFFERS_AHEAD={}): {} the CPU maps, {} on the card, in store {:.1} s after \

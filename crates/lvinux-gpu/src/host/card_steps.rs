@@ -1027,6 +1027,14 @@ enum To {
     Buffer(ID3D12Resource, u64),
 }
 
+/// The state [`record`] leaves the buffer between in after a level's
+/// `barriers` batch: readable as a copy source and as constants. A reused
+/// [`Own`] must find its buffer so when it comes back out of [`POOL`], and
+/// [`reuse`] closes it to the common state its first level assumes.
+const BETWEEN_LEFT: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
+    D3D12_RESOURCE_STATE_COPY_SOURCE.0 | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER.0,
+);
+
 /// Records a level of what [`stage`] describes into `list` (open): `reads`
 /// are copied into `between` (source, offset in it, offset in `between`,
 /// bytes), then `writes` out of it (destination, offset in it, offset in
@@ -1056,7 +1064,7 @@ fn record(
         }
     }
     let both = |b: &ID3D12Resource| dests.iter().any(|d| d.as_raw() == b.as_raw());
-    let constants = source | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+    let constants = BETWEEN_LEFT;
     let mut barriers = vec![transition(between, dest, constants)];
     barriers.extend(sources.iter().map(|b| transition(b, source, if both(b) { dest } else { common })));
     let done: Vec<D3D12_RESOURCE_BARRIER> = dests.iter().map(|b| transition(b, dest, common)).collect();
@@ -1095,6 +1103,10 @@ struct Own {
     between: ID3D12Resource,
     /// What the buffer between held, read back ([`late`]).
     back: Option<ID3D12Resource>,
+    /// The state its last use left `between` in: [`BETWEEN_LEFT`] once a
+    /// level ran, common while none did ([`reuse`] closes it before the next
+    /// use records).
+    left: D3D12_RESOURCE_STATES,
 }
 
 // SAFETY: D3D12 objects are free-threaded, and the list is touched by one
@@ -1593,6 +1605,29 @@ impl Taken {
     }
 }
 
+/// Takes an [`Own`] back out of [`POOL`] for another submission: its list
+/// reset for recording, and the buffer between closed from the state
+/// [`record`] left it in ([`BETWEEN_LEFT`]) to the common one the next
+/// use's first level assumes. That level copies into it relying on the
+/// copy's implicit promotion from the common state, and its `barriers`
+/// batch declares `COPY_DEST` for it; a buffer still in the constants
+/// state is not promoted, so the copy and the barrier would both name a
+/// state the resource never was in. A buffer no level touched stays common.
+fn reuse(mut own: Own) -> Own {
+    own.list.reset();
+    if own.left != D3D12_RESOURCE_STATE_COMMON {
+        // SAFETY: an open, empty list; a live buffer.
+        unsafe {
+            crate::barstat::rb(
+                &own.list.list,
+                &[transition(&own.between, own.left, D3D12_RESOURCE_STATE_COMMON)],
+            );
+        }
+        own.left = D3D12_RESOURCE_STATE_COMMON;
+    }
+    own
+}
+
 impl Host {
     /// With flights in the air: if what keeps `runs` from being prepared
     /// now is reads of title memory that can all be done on the card
@@ -1795,7 +1830,7 @@ impl Host {
             end = (end + len).next_multiple_of(256);
         }
         spent.next("steps on the card: the list");
-        let Some(own) = self.own_list() else {
+        let Some(mut own) = self.own_list() else {
             return Err("no host list or buffer for it");
         };
         // First every refresh, then the writes: the bytes compared with are
@@ -1882,6 +1917,10 @@ impl Host {
             }
             let first_uav = (level == 0).then_some(later_uav.as_slice());
             record(first_uav, &own.list.list, &own.between, &reads, &writes);
+        }
+        if levels > 0 {
+            // The last level's `barriers` batch left it readable as constants.
+            own.left = BETWEEN_LEFT;
         }
         // What the fills read, read back ([`late`]): each place once, and
         // where its bytes are in the buffer between.
@@ -1992,14 +2031,13 @@ impl Host {
     fn own_list(&self) -> Option<Own> {
         let pooled = POOL.lock().unwrap_or_else(|e| e.into_inner()).pop();
         if let Some(own) = pooled {
-            own.list.reset();
-            return Some(own);
+            return Some(reuse(own));
         }
         let between = self.uav_buffer(BETWEEN)?;
         name(&between, || "copies of title memory on the card".into());
         let list = self.new_list().ok()?;
         let back = if late::on() { self.read_back_buffer(BETWEEN) } else { None };
-        Some(Own { list, between, back })
+        Some(Own { list, between, back, left: D3D12_RESOURCE_STATE_COMMON })
     }
 }
 
@@ -3287,6 +3325,38 @@ void main(uint3 tid : SV_DispatchThreadID) {
         let got_l1 = unsafe { std::slice::from_raw_parts(dst_l1_ptr.cast::<u32>(), 4) };
         assert_eq!(got_l0, &[0x1122_3344, 0x5566_7788, 0x99aa_bbcc, 0xddee_ff00]);
         assert_eq!(got_l1, &[0x0102_0304, 0x0506_0708, 0x090a_0b0c, 0x0d0e_0f10]);
-        POOL.lock().unwrap().push(own);
+
+        // The next submission takes the landed `Own` back out of `POOL`
+        // ([`own_list`]) and records through it again, as the pool is for.
+        // The use above left `between` readable as constants (the last
+        // level's `barriers` batch); level 0 of a reuse copies into it
+        // relying on the copy's implicit promotion from the common state,
+        // which only holds when the pooled buffer was closed ([`reuse`]).
+        // Without that, the copy and the `barriers` batch's `COPY_DEST`
+        // declaration name a state the buffer never was in: with the debug
+        // layer (`--features diagnostics`, `LVINUX_D3D12_DEBUG=1`) that is
+        // a message here, and the copied bytes are not to be trusted.
+        let own = {
+            // Push and take back under one lock, so another test's
+            // `own_list` cannot take this `Own` in between.
+            let mut pool = POOL.lock().unwrap();
+            pool.push(own);
+            pool.pop().expect("the `Own` just pushed is the one taken back")
+        };
+        let own = super::reuse(own);
+        let next: [u32; 4] = [0x0bad_f00d, 0x1234_5678, 0x9abc_def0, 0xfeed_face];
+        // SAFETY: 16-byte mappings of the two shared buffers, written before
+        // the copy is submitted.
+        unsafe {
+            std::ptr::copy_nonoverlapping(next.as_ptr().cast::<u8>(), src_l0_ptr, 16);
+            std::ptr::write_bytes(dst_l0_ptr, 0, 16);
+        }
+        record(Some(&[]), &own.list.list, &own.between, &[(&src_l0, 0, 0, 16)], &[(&dst_l0, 0, 0, 16)]);
+        own.list.close();
+        host.execute(&[&own.list]);
+        assert_eq!(host.log_messages(), None);
+        // SAFETY: `host.execute` waited for the list.
+        let got = unsafe { std::slice::from_raw_parts(dst_l0_ptr.cast::<u32>(), 4) };
+        assert_eq!(got, &next);
     }
 }

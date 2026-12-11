@@ -176,9 +176,19 @@ const SETTINGS: &[(&str, &str)] = &[
     ("LVINUX_WC_NO_BACK_MIN_BYTES", "1024"),
 ];
 
-/// Settings a start keeps from its surroundings; every other
-/// `LVINUX_...` variable is cleared before the settings are put in (a
-/// restart from the menu inherits the last run's).
+/// Settings a start keeps from its surroundings. Every other `LVINUX_...`
+/// variable of a previous start is cleared before this start's settings are
+/// put in (a restart from the menu inherits the last run's environment), so
+/// that the previous run does not decide this one: its own choices, and what
+/// it changed while it played (a save folder, an exposure, a menu switch read
+/// at every use), are gone.
+///
+/// A switch the player gave is not a previous start's. The first start of a
+/// chain carries the `LVINUX_...` names of its own environment (see
+/// [`carried_switches`]), so `LVINUX_HW_RT=1 lvinux play` reaches the loader's
+/// `hwrt` and `LVINUX_KEEP_RAM_GB=24 lvinux play` reaches [`keep_ram`], both
+/// read after `prepare`; only [`ONE_SHOT`], which `main` reads before it, is
+/// not carried. A restart inherits the record and keeps carrying them.
 ///
 /// `LVINUX_HOME` and `LVINUX_ADAPTER` are read again after the clearing:
 /// the cache and save folders (`Config::load` in `run`), the restart the F1
@@ -208,11 +218,71 @@ const KEPT: &[&str] = &[
     "LVINUX_MENU_MOUSE",
     "LVINUX_VEHICLE_AUTO_CENTER",
     "LVINUX_PROMPTS",
+    // HDR stays opt-in: no `SETTINGS` entry sets any of these, so a start
+    // must keep the player's HDR configuration from its surroundings (a
+    // restart from the menu inherits the last run's environment; docs/hdr.md).
+    "LVINUX_HDR",
+    "LVINUX_HDR_MIN_NITS",
+    "LVINUX_HDR_MAX_NITS",
+    "LVINUX_HDR_FULL_NITS",
+    "LVINUX_HDR_PAPER_WHITE",
+    "LVINUX_HDR_OUTPUT",
+    "LVINUX_HDR_KDE_CONFIG",
 ];
 
-/// A `LVINUX_...` variable (in any case, as Windows reads the names) that is not a kept path.
-fn stale_switch(name: &str) -> bool {
-    name.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("LVINUX_")) && !KEPT.iter().any(|kept| name.eq_ignore_ascii_case(kept))
+/// The switches a start carries from the player's own environment: the
+/// `LVINUX_...` names it held before this start's settings were put in,
+/// separated by spaces. [`prepare`] writes it into the environment so that a
+/// restart the F1 menu starts (which inherits this process's environment)
+/// keeps them.
+const CARRIED: &str = "LVINUX_MENU_CARRIED";
+
+/// `LVINUX_...` names `main` reads before [`prepare`] puts the settings in
+/// (`Command::Play`): one start's own actions, never carried into the next —
+/// a carried `LVINUX_CLEAR_SHADERS=1` would clear the shader cache at every
+/// restart, and a carried `LVINUX_PRELOAD=1` would preload again at each.
+const ONE_SHOT: [&str; 2] = ["LVINUX_PRELOAD", "LVINUX_CLEAR_SHADERS"];
+
+/// A `LVINUX_...` name, in any case, as Windows reads the names.
+fn is_switch(name: &str) -> bool {
+    name.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("LVINUX_"))
+}
+
+/// A `LVINUX_...` variable of the surroundings that is the last start's, not
+/// one the player gave: the only ones a start clears. A kept name stays, a
+/// carried name stays, and a name this start's settings set is not cleared
+/// either — the settings are put in after the clearing, and Windows reads the
+/// names without case, so their value is the one left.
+fn stale_switch(name: &str, carried: &[String], settings: &BTreeMap<String, String>) -> bool {
+    is_switch(name)
+        && !KEPT.iter().any(|kept| name.eq_ignore_ascii_case(kept))
+        && !carried.iter().any(|kept| name.eq_ignore_ascii_case(kept))
+        && !settings.keys().any(|set| name.eq_ignore_ascii_case(set))
+}
+
+/// The switches this start carries from the player's own environment.
+///
+/// `record`: the [`CARRIED`] value of the environment this start inherits, if
+/// there is one (a restart from the menu inherits this process's). Without
+/// one — the first start of a chain, from a shell or from
+/// `scripts\play-foxhound.ps1` — the surroundings are the player's own, and
+/// every `LVINUX_...` switch in them is carried save the one-shot actions of
+/// [`ONE_SHOT`] and the names this start's settings set themselves (a menu
+/// choice or `--set` wins over the surroundings, as it does over the menu
+/// file; those names are put in from the settings).
+fn carried_switches(
+    record: Option<&str>,
+    names: impl Iterator<Item = String>,
+    settings: &BTreeMap<String, String>,
+) -> Vec<String> {
+    if let Some(record) = record {
+        return record.split_whitespace().map(str::to_owned).collect();
+    }
+    names
+        .filter(|name| is_switch(name))
+        .filter(|name| !ONE_SHOT.iter().any(|one| name.eq_ignore_ascii_case(one)))
+        .filter(|name| !settings.keys().any(|set| name.eq_ignore_ascii_case(set)))
+        .collect()
 }
 
 const FG_TYPES: [&str; 4] = ["auto", "dlss", "fsr", "fsr4"];
@@ -330,8 +400,12 @@ pub(crate) fn clear_shaders() -> Result<()> {
 }
 
 /// Deletes `SHADER_FOLDERS` in `cache` and returns how many bytes their files
-/// held. A folder that is not there is not an error.
-fn clear_shaders_in(cache: &Path) -> std::io::Result<u64> {
+/// held. A folder that is not there is not an error. A cache inside a source
+/// tree is refused before anything is deleted: every other cache path checks
+/// the asset policy first (`Config::cache_subdir`), and this one deletes.
+fn clear_shaders_in(cache: &Path) -> Result<u64> {
+    lvinux_core::ensure_outside_repo(cache)
+        .with_context(|| format!("refusing to clear the shader cache in {}", cache.display()))?;
     fn size(dir: &Path) -> u64 {
         let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
         entries
@@ -1023,6 +1097,40 @@ pub(crate) fn get_d3d12() -> Result<()> {
     fetch_d3d12(&d3d12_dir()?)
 }
 
+/// What the answers about the shader model make of a start.
+#[derive(Debug, PartialEq, Eq)]
+enum Model {
+    /// The runtime runs what the translated shaders need.
+    Run,
+    /// Windows 10's own Direct3D 12 reports enough and refuses the root
+    /// signatures the translated shaders need: run, saying it may close.
+    RunOnWindows10,
+    /// Below what the shaders need: stop, naming the model that was answered.
+    Stop((u32, u32)),
+    /// No answer either way: run, as it always did (the host's log says why).
+    NoAnswer,
+}
+
+/// The fresh answer decides: the fetch may have replaced the runtime since
+/// `found` was asked, and an answer from before it may never pass a start the
+/// runtime now refuses (Windows 10 that did not take Microsoft's runtime
+/// still reports 6.5: #1035). `found` stands in only when the fresh probe gave
+/// no answer. `windows_10`: Windows 10 without Microsoft's runtime, whose own
+/// Direct3D 12 reports 6.6+ and still refuses these root signatures.
+fn decide_model(
+    found: Option<(u32, u32)>,
+    fresh: Option<(u32, u32)>,
+    windows_10: bool,
+    needed: (u32, u32),
+) -> Model {
+    match fresh.or(found) {
+        None => Model::NoAnswer,
+        Some(model) if model < needed => Model::Stop(model),
+        Some(_) if windows_10 => Model::RunOnWindows10,
+        Some(_) => Model::Run,
+    }
+}
+
 /// Makes sure the GPU runs the translated shaders' model (6.6) before the
 /// title starts: where Windows' own Direct3D 12 does not (Windows 10),
 /// Microsoft's newer runtime is fetched beside this program, after asking.
@@ -1056,6 +1164,9 @@ fn check_shader_model() -> Result<()> {
     if found.is_some_and(|found| found >= needed) && !windows_10 {
         return Ok(());
     }
+    // The answer from after the fetch: `Some(answer)` when the fetch was made
+    // (the answer may be `None`: not even then could a device be made).
+    let mut fresh = None;
     if !had {
         match found {
             Some(found) if found < needed => {
@@ -1089,7 +1200,9 @@ fn check_shader_model() -> Result<()> {
                 Ok(()) => {
                     // This process is yet to load Direct3D 12: it asks for the file now there.
                     crate::match_d3d12_core();
-                    match shader_model().map(|(model, _)| model) {
+                    let now = shader_model().map(|(model, _)| model);
+                    fresh = Some(now);
+                    match now {
                         Some(now) if now >= needed => {
                             println!("Shader model {}.{} with Microsoft's runtime. Starting the game.", now.0, now.1);
                             return Ok(());
@@ -1104,29 +1217,31 @@ fn check_shader_model() -> Result<()> {
             }
         }
     }
-    if found.is_some_and(|found| found >= needed) {
-        println!("Starting with Windows 10's own Direct3D 12: the game may close at the start.");
-        println!("`lvinux get-d3d12` fetches Microsoft's newer runtime later.");
-        return Ok(());
-    }
-    // No answer either way: the start goes on, as it always did, and the host's log says why.
-    let Some(now) = shader_model().map(|(model, _)| model).or(found) else { return Ok(()) };
-    if now >= needed {
-        return Ok(());
-    }
-    anyhow::bail!(
-        "this PC's Direct3D 12 runs shader model {}.{}{on}, and the game needs 6.6: every shader would be \
-         refused and the game would close at once. {}",
-        now.0,
-        now.1,
-        if to.join("D3D12Core.dll").is_file() {
-            runtime_in_place_advice(crate::windows_build())
-        } else {
-            "`lvinux get-d3d12` fetches Microsoft's newer runtime into D3D12 beside lvinux.exe; \
-             or use Windows 11"
-                .to_owned()
+    // The answer after the fetch; without one, ask now. The fresh answer
+    // decides: the fetch replaces the runtime this process loads, so the answer
+    // from before it may not pass a start the runtime now refuses.
+    let fresh = fresh.unwrap_or_else(|| shader_model().map(|(model, _)| model));
+    match decide_model(found, fresh, windows_10, needed) {
+        Model::Run | Model::NoAnswer => Ok(()),
+        Model::RunOnWindows10 => {
+            println!("Starting with Windows 10's own Direct3D 12: the game may close at the start.");
+            println!("`lvinux get-d3d12` fetches Microsoft's newer runtime later.");
+            Ok(())
         }
-    )
+        Model::Stop(now) => anyhow::bail!(
+            "this PC's Direct3D 12 runs shader model {}.{}{on}, and the game needs 6.6: every shader would be \
+             refused and the game would close at once. {}",
+            now.0,
+            now.1,
+            if to.join("D3D12Core.dll").is_file() {
+                runtime_in_place_advice(crate::windows_build())
+            } else {
+                "`lvinux get-d3d12` fetches Microsoft's newer runtime into D3D12 beside lvinux.exe; \
+                 or use Windows 11"
+                    .to_owned()
+            }
+        ),
+    }
 }
 
 /// What to do when Microsoft's runtime is beside lvinux.exe and the card still runs below 6.6,
@@ -1402,7 +1517,11 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     println!("Log: {}", log.display());
     s.insert("LVINUX_LOG_FILE".to_owned(), log.to_string_lossy().into_owned());
 
-    let leftover = leftovers(std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()));
+    let names: Vec<String> = std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()).collect();
+    let record_in = std::env::var(CARRIED).ok();
+    let carried = carried_switches(record_in.as_deref(), names.iter().cloned(), &s);
+    let leftover = leftovers(names.iter().cloned(), &carried, &s);
+    let record = carried.join(" ");
     // SAFETY: the first thing this process does: no other thread of ours runs yet.
     unsafe {
         for k in leftover {
@@ -1411,6 +1530,9 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         for (k, v) in &s {
             std::env::set_var(k, v);
         }
+        // Not in `s`: the record of the player's switches, for the restarts
+        // this process starts (they inherit its environment).
+        std::env::set_var(CARRIED, record);
     }
     keep_ram();
     Ok(Ready { exe, series_s, warmup_mark })
@@ -1506,12 +1628,16 @@ fn restart_args(o: &Play) -> String {
     args.join(" ")
 }
 
-/// The `LVINUX_...` variables to clear: every one but the kept paths.
+/// The `LVINUX_...` variables to clear: the last start's, not this one's.
 /// Names compare without case, as Windows reads them: a differently cased
 /// leftover would survive the clearing and still answer the settings'
 /// lookups.
-fn leftovers(names: impl Iterator<Item = String>) -> Vec<String> {
-    names.filter(|k| stale_switch(k)).collect()
+fn leftovers(
+    names: impl Iterator<Item = String>,
+    carried: &[String],
+    settings: &BTreeMap<String, String>,
+) -> Vec<String> {
+    names.filter(|k| stale_switch(k, carried, settings)).collect()
 }
 
 /// After a start that went wrong in a window of its own (a double click):
@@ -1544,6 +1670,47 @@ mod tests {
         // Again, with nothing left to clear.
         assert_eq!(clear_shaders_in(&cache).unwrap(), 0);
         let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    /// The delete is refused inside the source tree before anything is
+    /// removed, as `Config::cache_subdir` refuses to make such a cache.
+    #[test]
+    fn clearing_a_cache_inside_the_repository_is_refused() {
+        let inside = Path::new(env!("CARGO_MANIFEST_DIR")).join("cache-not-cleared");
+        let err = clear_shaders_in(&inside).unwrap_err();
+        assert!(format!("{err:#}").contains("source tree"), "{err:#}");
+        assert!(!inside.exists());
+    }
+
+    /// The answer from after the fetch decides, and the answer from before it
+    /// may never pass a start that a lower fresh answer refuses (#1035: Windows
+    /// 10 fetched Microsoft's runtime, still reported 6.5, and the title closed).
+    #[test]
+    fn the_fresh_shader_model_decides_over_the_one_from_before_the_fetch() {
+        let needed = (6, 6);
+        let high = (6, 8);
+        let low = (6, 5);
+        let cases = [
+            (Some(high), Some(high), false, Model::Run),
+            (Some(high), Some(low), false, Model::Stop(low)),
+            (Some(low), Some(high), false, Model::Run),
+            (Some(low), Some(low), false, Model::Stop(low)),
+            (Some(high), Some(high), true, Model::RunOnWindows10),
+            (Some(high), Some(low), true, Model::Stop(low)),
+            (Some(low), Some(high), true, Model::RunOnWindows10),
+            (Some(high), None, false, Model::Run),
+            (Some(low), None, false, Model::Stop(low)),
+            (None, None, false, Model::NoAnswer),
+            (None, Some(low), false, Model::Stop(low)),
+            (Some(low), Some(needed), false, Model::Run),
+        ];
+        for (found, fresh, windows_10, want) in cases {
+            assert_eq!(
+                decide_model(found, fresh, windows_10, needed),
+                want,
+                "found {found:?}, fresh {fresh:?}, windows_10 {windows_10}"
+            );
+        }
     }
 
     #[test]
@@ -1606,9 +1773,9 @@ mod tests {
         }
     }
 
-    /// The clearing takes every `LVINUX_...` variable however it is
-    /// cased, and leaves the kept paths: Windows reads the names without
-    /// case, so `lvinux_framegen` would answer a `LVINUX_FRAMEGEN`
+    /// The clearing takes every `LVINUX_...` variable of a previous start
+    /// however it is cased, and leaves the kept paths: Windows reads the names
+    /// without case, so `lvinux_framegen` would answer a `LVINUX_FRAMEGEN`
     /// lookup and survive the settings.
     #[test]
     fn a_differently_cased_lvinux_leftover_is_cleared_too() {
@@ -1619,11 +1786,71 @@ mod tests {
             "OTHER_LVINUX",
             "lvinux_lowercase",
         ];
-        let gone = leftovers(names.into_iter().map(String::from));
+        let gone = leftovers(names.into_iter().map(String::from), &[], &BTreeMap::new());
         assert_eq!(
             gone,
             ["lvinux_framegen", "LVInux_Fps", "lvinux_lowercase"]
         );
+    }
+
+    /// A switch the player gives at launch is read after `prepare` (`keep_ram`
+    /// here, the loader's `hwrt` and detail switches in `run`), so it must
+    /// survive the clearing; only the one-shot actions `main` reads first are
+    /// dropped. The F1 menu's restarts inherit the record and carry it on.
+    #[test]
+    fn a_switch_given_at_launch_survives_the_clearing() {
+        let settings = BTreeMap::new();
+        let surroundings: Vec<String> = ["LVINUX_HW_RT", "LVINUX_KEEP_RAM_GB", "LVINUX_PRELOAD"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        // The first start of a chain: a shell (or `scripts\play-foxhound.ps1`)
+        // gives the surroundings, and there is no record yet.
+        let carried = carried_switches(None, surroundings.iter().cloned(), &settings);
+        assert_eq!(carried, ["LVINUX_HW_RT", "LVINUX_KEEP_RAM_GB"], "preload acts on one start only");
+        let gone = leftovers(surroundings.iter().cloned(), &carried, &settings);
+        assert_eq!(gone, ["LVINUX_PRELOAD"]);
+
+        // A restart inherits the record, and with it the player's switches; the
+        // last start's own settings and its runtime values are cleared.
+        let record = carried.join(" ");
+        let restart: Vec<String> = ["LVINUX_HW_RT", "LVINUX_KEEP_RAM_GB", "LVINUX_DLSS", "LVINUX_SAVE_DATA"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let carried = carried_switches(Some(&record), restart.iter().cloned(), &settings);
+        let gone = leftovers(restart.iter().cloned(), &carried, &settings);
+        assert_eq!(gone, ["LVINUX_DLSS", "LVINUX_SAVE_DATA"]);
+    }
+
+    /// A menu choice or `--set` is put in after the clearing, so it takes its
+    /// value from this start's settings even where a previous start wrote the
+    /// name; a name it does not set is the previous start's and goes.
+    #[test]
+    fn the_settings_of_a_start_win_over_the_last_starts_environment() {
+        // The last start had 80; `--set LVINUX_TEXTURE_ROOM_PERCENT=70` now.
+        let mut env = BTreeMap::from([("LVINUX_TEXTURE_ROOM_PERCENT".to_owned(), "80".to_owned())]);
+        let settings = BTreeMap::from([("LVINUX_TEXTURE_ROOM_PERCENT".to_owned(), "70".to_owned())]);
+        for k in leftovers(env.keys().cloned(), &[], &settings) {
+            env.remove(&k);
+        }
+        for (k, v) in &settings {
+            env.insert(k.clone(), v.clone());
+        }
+        assert_eq!(env["LVINUX_TEXTURE_ROOM_PERCENT"], "70");
+        // A switch the menu turned off is not in this start's settings: the
+        // environment the restart inherited must not turn it back on.
+        assert!(stale_switch("LVINUX_FRAMEGEN", &[], &settings));
+    }
+
+    /// A path the last start wrote, or wrote while it played, is cleared; the
+    /// path settings a start keeps (`KEPT`) are not.
+    #[test]
+    fn a_path_of_the_last_start_is_cleared() {
+        for name in ["LVINUX_LOG_FILE", "LVINUX_MENU_FILE", "LVINUX_SAVE_DATA", "LVINUX_SAVE_SHARE"] {
+            assert!(stale_switch(name, &[], &BTreeMap::new()), "{name}");
+        }
+        assert!(!stale_switch("LVINUX_HOME", &[], &BTreeMap::new()));
     }
 
     #[test]
@@ -1717,11 +1944,40 @@ mod tests {
 
     #[test]
     fn play_keeps_the_storage_paths_when_resetting_switches() {
+        let none = BTreeMap::new();
         for name in ["LVINUX_HOME", "LVINUX_Home", "LVINUX_CACHE_DIR", "LVINUX_DATA_DIR"] {
-            assert!(!stale_switch(name), "{name}");
+            assert!(!stale_switch(name, &[], &none), "{name}");
         }
-        assert!(stale_switch("LVINUX_PRELOAD"));
-        assert!(stale_switch("LVINUX_LOG_FILE"));
+        assert!(stale_switch("LVINUX_PRELOAD", &[], &none));
+        assert!(stale_switch("LVINUX_LOG_FILE", &[], &none));
+    }
+
+    /// HDR is opt-in: `SETTINGS` names none of the seven switches, so a start
+    /// must keep the player's HDR configuration from its surroundings (a
+    /// restart from the menu inherits the last run's environment, docs/hdr.md).
+    /// Every other `LVINUX_...` name is still cleared.
+    #[test]
+    fn play_keeps_the_hdr_switches_when_resetting_switches() {
+        let hdr = [
+            "LVINUX_HDR",
+            "LVINUX_HDR_MIN_NITS",
+            "LVINUX_HDR_MAX_NITS",
+            "LVINUX_HDR_FULL_NITS",
+            "LVINUX_HDR_PAPER_WHITE",
+            "LVINUX_HDR_OUTPUT",
+            "LVINUX_HDR_KDE_CONFIG",
+        ];
+        let none = BTreeMap::new();
+        for name in hdr {
+            assert!(!stale_switch(name, &[], &none), "{name}");
+            // Windows reads environment names case-insensitively.
+            assert!(!stale_switch(name.to_ascii_lowercase().as_str(), &[], &none), "{name} lowercased");
+            assert!(SETTINGS.iter().all(|(k, _)| *k != name), "{name} stays opt-in");
+        }
+        // Not a blanket `LVINUX_HDR_*` exemption: only the seven names above.
+        assert!(stale_switch("LVINUX_HDR_UNKNOWN", &[], &none));
+        assert!(stale_switch("LVINUX_PRELOAD", &[], &none));
+        assert!(!stale_switch("NOT_LVINUX_HDR", &[], &none));
     }
 
     /// A start names vkd3d-proton's shader cache under the same

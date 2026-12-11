@@ -4,6 +4,31 @@
 //! planes on Series S; a title with a dynamic resolution presents part of
 //! its texture (`D3D12XBOX_PRESENT_PLANE_PARAMETERS::pSrcViewRects`).
 //!
+//! An HDR10 (PQ / BT.2020) present composes differently: the scene is
+//! decoded from PQ, the second plane is the SDR interface (gamma 2.2,
+//! BT.709, premultiplied) lifted to the interface's paper white and taken
+//! to BT.2020, the two are blended in linear light and the result is
+//! re-encoded to PQ (`ps_pq`, Darner `compose.rs:126-131`). The interface
+//! is the SDR plane: the queue promotes the HDR10 plane to the base even
+//! when it was presented second (`queue.rs`, `plane_order`). No upstream
+//! fork branches on the second plane's own colour-space word, so a second
+//! plane tagged HDR10 is treated as that SDR interface too (Darner
+//! `compose.rs:216-224`, Retterry `compose.rs:80-87`, LARP
+//! `planes.rs:62-74`). With no HDR10
+//! present the two colour-space constants stay zero and `ps` runs exactly
+//! as it did before HDR existed — unless the base plane is tagged HDR10
+//! and the chain refused it: the run stays SDR, so `ps` decodes the PQ
+//! scene to BT.709 at BT.2408's 203-nit graphics white (mode 2,
+//! [`output_constants`]) rather than showing PQ codes as gamma 2.2.
+//!
+//! scRGB (FP16, word 1) is linear light at 80 nits per unit, so an SDR
+//! interface over it needs its own compose mode: mode 3 decodes the
+//! interface with the same gamma 2.2, expresses it in scRGB's units at the
+//! interface's paper white and blends in linear light without saturating
+//! the scene's highlights (`LVINUX_COMPOSE_SCRGB`, on unless `0`). Before
+//! that mode, `ps` took the straight coded blend: the interface sat at 80
+//! nits and the scene was clamped to 1.0 (`docs/hdr.md`'s scRGB row).
+//!
 //! It also holds the live exposure pass (fidelity plan F3): an EV offset
 //! over the upscaled scene, recorded into the title's list right after DLSS
 //! produced that scene and before the title's interface composite. The
@@ -88,10 +113,151 @@ impl Placement {
 }
 
 /// Root constants: each plane's source and place (8 each), whether there
-/// is a second plane, then the shadow lift.
-const CONSTANTS: u32 = 18;
+/// is a second plane, the shadow lift, the output mode ([`output_constants`]),
+/// then the paper white the mode needs in nits.
+const CONSTANTS: u32 = 20;
 
-const SOURCE: &str = r#"
+// SMPTE ST 2084's constants, written as the standard writes them; the shader
+// below carries the same numbers.
+const PQ_M1: f64 = 2610.0 / 16384.0;
+const PQ_M2: f64 = 2523.0 / 4096.0 * 128.0;
+const PQ_C1: f64 = 3424.0 / 4096.0;
+const PQ_C2: f64 = 2413.0 / 4096.0 * 32.0;
+const PQ_C3: f64 = 2392.0 / 4096.0 * 32.0;
+
+/// BT.2408's graphics white in nits: what a PQ frame is decoded to when the
+/// display stays SDR — the screenshot's tone map and the composer's
+/// refused-chain mode ([`output_constants`]' mode 2) share it.
+pub(crate) const SDR_WHITE_NITS: f32 = 203.0;
+
+/// Linear BT.709 to linear BT.2020, rows applied to a column (r, g, b); the
+/// compose shader carries the same seven digits (Darner `host/hdr.rs:60-64`).
+#[allow(dead_code)] // the tests' oracle; the shader has its own copy
+pub(crate) const P709_TO_P2020: [[f64; 3]; 3] = [
+    [0.6274039, 0.3292830, 0.0433131],
+    [0.0690973, 0.9195404, 0.0113623],
+    [0.0163914, 0.0880133, 0.8955953],
+];
+
+/// Linear BT.2020 to linear BT.709, the inverse of [`P709_TO_P2020`] as the
+/// standard's rounded digits give it (row sums 1.0001, 1.0, 0.9999; the
+/// product with `P709_TO_P2020` is the identity within 5e-5). The mode 2
+/// PQ decode uses it, and the shader carries the same digits.
+pub(crate) const P2020_TO_P709: [[f64; 3]; 3] = [
+    [1.6605, -0.5876, -0.0728],
+    [-0.1246, 1.1329, -0.0083],
+    [-0.0182, -0.1006, 1.1187],
+];
+
+/// SMPTE ST 2084 inverse EOTF: linear light as a fraction of 10000 nits to
+/// the 0 to 1 PQ signal. Non-finite and out-of-range values are clamped.
+pub(crate) fn linear_to_pq(linear: f64) -> f64 {
+    let y = if linear.is_finite() { linear.clamp(0.0, 1.0) } else { 0.0 };
+    let p = y.powf(PQ_M1);
+    ((PQ_C1 + PQ_C2 * p) / (1.0 + PQ_C3 * p)).powf(PQ_M2)
+}
+
+/// The SDR interface's decode, one rule for every consumer: the console's
+/// interface is gamma-2.2-coded BT.709 (the composer's `ps_pq` and mode 3
+/// lift it with `pow(colour, 2.2)`), so the glyph words in `host/font.rs`
+/// decode with this and a menu grey lands on the same light as the title's
+/// own HUD grey at the same 8-bit code.
+pub(crate) fn interface_linear(value: f64) -> f64 {
+    if value.is_finite() { value.clamp(0.0, 1.0).powf(2.2) } else { 0.0 }
+}
+
+/// SMPTE ST 2084 EOTF: the 0 to 1 PQ signal to linear light as a fraction
+/// of 10000 nits. Non-finite and out-of-range values are clamped.
+pub(crate) fn pq_to_linear(pq: f64) -> f64 {
+    let n = if pq.is_finite() { pq.clamp(0.0, 1.0) } else { 0.0 };
+    let p = n.powf(1.0 / PQ_M2);
+    ((p - PQ_C1).max(0.0) / (PQ_C2 - PQ_C3 * p)).powf(1.0 / PQ_M1)
+}
+
+/// Whether a plane carries the HDR10 colour space: the tag the present path
+/// asks the chain to take ([`crate::queue::COLOR_SPACE_HDR10`], the scene's
+/// own colour space, PQ-encoded BT.2020).
+fn plane_is_hdr10(space: Option<u32>) -> bool {
+    space == Some(crate::queue::COLOR_SPACE_HDR10)
+}
+
+/// Whether a plane carries scRGB's word ([`crate::queue::COLOR_SPACE_SCRGB`],
+/// 1): linear light at 80 nits per unit on an FP16 chain.
+fn plane_is_scrgb(space: Option<u32>) -> bool {
+    space == Some(crate::queue::COLOR_SPACE_SCRGB)
+}
+
+/// The output colour space's two root constants: the compose mode and, when
+/// the mode needs one, the interface's paper white in nits.
+///
+/// [18] is the mode: 0 leaves the composer's output byte-identical to
+/// before HDR existed (the SDR path); 1 composes in PQ (an HDR10 chain, so
+/// `paper` is `Some`); 2 is a PQ-tagged plane on a chain that refused
+/// HDR10, so the run stays SDR and the scene is decoded and taken to
+/// BT.709 at BT.2408's [`SDR_WHITE_NITS`] rather than shown as gamma-2.2
+/// codes; 3 is an scRGB (FP16, word 1) chain, whose values are linear
+/// light at 80 nits per unit, so the SDR interface is decoded at its paper
+/// white and expressed in those units ([`crate::host::hdr::paper_white`],
+/// passed as `sc_paper`).
+///
+/// `paper` is [`crate::host::hdr_paper`]: `Some` exactly when this
+/// present's swap chain is R10G10B10A2 with the PQ colour space, and then
+/// the chain's own answer wins whatever the plane's tag says (the mode 1
+/// interface lift is what an SDR plane over a PQ output needs). `sc_chain`
+/// is the base plane's word 1 with the switch on ([`scrgb_compose`]); an
+/// HDR10 chain and an scRGB chain cannot both be true — the chain is made
+/// from the base plane's format, and format 10 pairs with word 1 while 24
+/// pairs with 12 ([`crate::queue::swap_chain_color_space`]) — so the order
+/// below only documents which constant a contradictory call would keep.
+fn output_constants(
+    paper: Option<f32>,
+    plane_hdr10: bool,
+    sc_chain: bool,
+    sc_paper: f32,
+) -> [u32; 2] {
+    match paper {
+        Some(paper) => [1, paper.to_bits()],
+        None if sc_chain => [3, sc_paper.to_bits()],
+        None if plane_hdr10 => [2, SDR_WHITE_NITS.to_bits()],
+        None => [0, 0],
+    }
+}
+
+/// How the last composed frame's values reach the back buffer, as the
+/// screenshot's Float16 conversion needs it ([`crate::screenshot`]): nothing
+/// composed this present (the pre-existing scRGB curve), scRGB's linear
+/// light (colour space 1), or gamma-coded 0..1 values (the SDR path and
+/// mode 2's refused-chain decode).
+pub(crate) const FRAME_NONE: u32 = 0;
+pub(crate) const FRAME_LINEAR: u32 = 1;
+pub(crate) const FRAME_CODED: u32 = 2;
+
+static COMPOSED_SPACE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(FRAME_NONE);
+
+/// [`COMPOSED_SPACE`] as the last composed frame left it.
+pub(crate) fn composed_space() -> u32 {
+    COMPOSED_SPACE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Forgets the composed frame's space: the present being started has not
+/// composed yet ([`crate::screenshot::take`], once a present), so a frame
+/// read back without the composer (a whole-plane copy) keeps the curve.
+pub(crate) fn forget_composed_space() {
+    COMPOSED_SPACE.store(FRAME_NONE, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// [`composed_space`]'s value for a frame [`Composer::record`] is about to
+/// draw: scRGB's word is linear light (1.0 = 80 nits); every other word —
+/// SDR, the refused HDR10 decode, or none — is drawn as gamma-coded values.
+fn composed_space_of(space: Option<u32>) -> u32 {
+    if space == Some(crate::queue::COLOR_SPACE_SCRGB) {
+        FRAME_LINEAR
+    } else {
+        FRAME_CODED
+    }
+}
+
+pub(crate) const SOURCE: &str = r#"
 Texture2D<float4> scene : register(t0);
 Texture2D<float4> over : register(t1);
 SamplerState smooth_ : register(s0);
@@ -99,6 +265,7 @@ cbuffer Planes : register(b0) {
     float4 scene_source; float4 scene_place;
     float4 over_source; float4 over_place;
     uint has_over; float shadow_lift;
+    uint mode; float paper_white;
 };
 struct V { float4 at : SV_Position; float2 uv : TEXCOORD0; };
 V vs(uint id : SV_VertexID) {
@@ -135,13 +302,100 @@ float clean1(float x) {
 float3 clean(float3 x) {
     return float3(clean1(x.r), clean1(x.g), clean1(x.b));
 }
+// A linear chain's scene channels: non-finite becomes 1.0 (the white
+// clean1 picks), but values are NOT saturated -- scRGB light above 1.0 is
+// a highlight the chain can show, and mode 3 must keep it.
+float nan1(float x) {
+#if CLEAN
+    return (asuint(x) & 0x7FFFFFFFu) > 0x7F800000u ? 1.0 : x;
+#else
+    return x;
+#endif
+}
+float3 nan3(float3 x) {
+    return float3(nan1(x.r), nan1(x.g), nan1(x.b));
+}
+// SMPTE ST 2084 (PQ): a signal and linear light as a fraction of 10000 nits.
+static const float PQ_M1 = 0.1593017578125, PQ_M2 = 78.84375;
+static const float PQ_C1 = 0.8359375, PQ_C2 = 18.8515625, PQ_C3 = 18.6875;
+float3 pq_to_linear(float3 n) {
+    float3 p = pow(saturate(n), 1.0 / PQ_M2);
+    return pow(max(p - PQ_C1, 0) / (PQ_C2 - PQ_C3 * p), 1.0 / PQ_M1);
+}
+float3 linear_to_pq(float3 l) {
+    float3 p = pow(saturate(l), PQ_M1);
+    return pow((PQ_C1 + PQ_C2 * p) / (1 + PQ_C3 * p), PQ_M2);
+}
+static const float3x3 BT709_TO_BT2020 = {
+    0.6274039, 0.3292830, 0.0433131,
+    0.0690973, 0.9195404, 0.0113623,
+    0.0163914, 0.0880133, 0.8955953,
+};
+static const float3x3 BT2020_TO_BT709 = {
+    1.6605, -0.5876, -0.0728,
+    -0.1246, 1.1329, -0.0083,
+    -0.0182, -0.1006, 1.1187,
+};
+// A PQ-tagged scene (HDR10, BT.2020) on a chain that refused HDR10: the
+// display stays SDR, so decode PQ to linear light, take it to BT.709 at
+// BT.2408's 203-nit graphics white, and encode gamma 2.2 — the same
+// interface encoding the SDR path below blends the overlay in.
+float3 pq_to_sdr(float3 n) {
+    float3 l = mul(BT2020_TO_BT709, pq_to_linear(clean(n))) * (10000.0 / paper_white);
+    return pow(saturate(max(l, 0.0)), 1.0 / 2.2);
+}
+// An HDR10 scene with the SDR interface (gamma 2.2, BT.709, premultiplied)
+// over it at paper white, blended in linear light and re-encoded as PQ.
+float4 ps_pq(float4 s, float4 o) {
+    // The same display-space lift the SDR path applies to its coded scene:
+    // PQ codes are display-referred too, so the statement lands here and
+    // before the decode. Without it LVINUX_SHADOW_LIFT did nothing on every
+    // HDR10 present while the F1 slider promised it live.
+    float3 coded = clean(s.rgb);
+    float dark = saturate(1.0 - 2.0 * max(coded.r, max(coded.g, coded.b)));
+    coded += shadow_lift * dark * dark;
+    float a = clean1(o.a);
+    float3 colour = a > 0 ? saturate(o.rgb / a) : 0;
+    float3 ui = mul(BT709_TO_BT2020, pow(colour, 2.2)) * (paper_white / 10000.0);
+    float3 l = ui * a + pq_to_linear(coded) * (1 - a);
+    return float4(clean(linear_to_pq(l)), 1);
+}
 float4 ps(V v) : SV_Target {
     float4 s = plane(scene, scene_source, scene_place, v.uv);
+    // Both the PQ path (mode 1) and the scRGB path (mode 3) below read the
+    // overlay: sample it once here, before either branch. Declared inside a
+    // branch it was invisible to the other, and HLSL compiles the whole unit,
+    // so every entry failed with `use of undeclared identifier 'o'`.
+    float4 o = has_over != 0 ? plane(over, over_source, over_place, v.uv) : 0;
+    if (mode == 1) {
+        return ps_pq(s, o);
+    }
+    if (mode == 3) {
+        // An SDR interface over a linear scRGB scene: decode the interface
+        // at its paper white, express it in scRGB's units (1.0 = 80 nits),
+        // blend in linear light, and never saturate the scene's highlights.
+        // The shadow lift is the SDR path's statement, applied to gamma-2.2
+        // code and re-encoded; `dark` weights it away by code 0.5. A raw
+        // linear add would be 0.12 * 80 = 9.6 nits, five times the 1.9 nits
+        // the same 0.12 code lift means on the 203-nit SDR paper white.
+        float3 c = pow(max(nan3(s.rgb), 0.0), 1.0 / 2.2);
+        float dark = saturate(1.0 - 2.0 * max(c.r, max(c.g, c.b)));
+        float3 delta = shadow_lift * dark * dark;
+        s.rgb += pow(c + delta, 2.2) - pow(c, 2.2);
+        float a = clean1(o.a);
+        float3 colour = a > 0 ? saturate(o.rgb / a) : 0;
+        float3 ui = pow(colour, 2.2) * (paper_white / 80.0);
+        float3 l = ui * a + nan3(s.rgb) * (1 - a);
+        return float4(l, 1);
+    }
+    if (mode == 2) {
+        // A PQ scene on a chain that refused HDR10: decode it for SDR.
+        s.rgb = pq_to_sdr(s.rgb);
+    }
     // Preserve bright and saturated highlights. The overlay is blended only
     // afterwards, so opaque phone/interface pixels retain their own colour.
     float dark = saturate(1.0 - 2.0 * max(s.r, max(s.g, s.b)));
     s.rgb += shadow_lift * dark * dark;
-    float4 o = has_over != 0 ? plane(over, over_source, over_place, v.uv) : 0;
     return float4(clean(o.rgb + s.rgb * (1 - clean1(o.a))), 1);
 }
 // One plane alone, unclamped: what a copy into a swap chain of its family
@@ -156,6 +410,14 @@ float4 ps_single(V v) : SV_Target {
 fn clean() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LVINUX_COMPOSE_NAN").is_none_or(|v| v != "0"))
+}
+
+/// Whether an scRGB (FP16, word 1) chain composes its SDR interface in
+/// linear light (`LVINUX_COMPOSE_SCRGB`, on unless `0`): mode 3 of
+/// [`output_constants`] and the glyph white in `host/font.rs`. Off restores
+/// the pre-fix straight blend, which read the interface at 80 nits.
+fn scrgb_compose() -> bool {
+    crate::toggled!("LVINUX_COMPOSE_SCRGB")
 }
 
 pub(crate) struct Composer {
@@ -189,7 +451,7 @@ fn step<T>(what: &str, r: windows::core::Result<T>) -> windows::core::Result<T> 
 }
 
 /// The composer's root signature, as the source's `RS` string once said it:
-/// both planes as one descriptor table at `t0` for the pixel stage, the 18
+/// both planes as one descriptor table at `t0` for the pixel stage, the 20
 /// plane constants at `b0` for the pixel stage, and one linear clamping
 /// sampler at `s0`. Made here and not taken from the shader: Wine's compiler
 /// leaves a `[RootSignature]` out of the code. `ps_single` reads the first
@@ -327,8 +589,10 @@ impl Composer {
     }
 
     /// Draws the first plane alone into a swap chain of `format`: for a
-    /// plane no swap chain can be copied from (the packed float formats).
-    /// [`Composer::record`] is given that plane twice; the second is unread.
+    /// plane no swap chain can be copied from (the packed float formats,
+    /// and the 8-bit `X8` family, 88/92/93, which `host::swap_format` has
+    /// no arm for). [`Composer::record`] is given that plane twice; the
+    /// second is unread.
     pub(crate) fn single(host: &Host, format: DXGI_FORMAT) -> windows::core::Result<Self> {
         Self::with_entry(&host.device, format, "ps_single")
     }
@@ -405,6 +669,9 @@ impl Composer {
         overlay: Option<(&ID3D12Resource, DXGI_FORMAT, Placement)>,
         back: &ID3D12Resource,
         (width, height): (u32, u32),
+        // The base plane's colour space (0x28 of the present), which decides
+        // whether a refused HDR10 chain still gets PQ decoded for SDR.
+        base_space: Option<u32>,
     ) -> windows::core::Result<()> {
         let mut constants = [0u32; CONSTANTS as usize];
         let planes = [Some(base), overlay];
@@ -418,6 +685,31 @@ impl Composer {
         }
         constants[16] = u32::from(overlay.is_some());
         constants[17] = shadow_lift().to_bits();
+        // [18] and [19] are the compose mode and, when the mode needs one,
+        // the interface's paper white; zero and zero is the SDR path.
+        // `hdr_paper` is Some exactly when this present's swap chain is
+        // R10G10B10A2 with the PQ (HDR10) colour space, which the present
+        // path decided before it records this frame; a PQ-tagged plane on a
+        // chain that refused it is mode 2, the SDR decode. A base plane in
+        // scRGB's word on an FP16 chain is mode 3, whose paper white is the
+        // calibration's (read only when the mode needs it, so an SDR present
+        // does not touch the HDR path).
+        let sc_chain = self.format == DXGI_FORMAT_R16G16B16A16_FLOAT
+            && plane_is_scrgb(base_space)
+            && scrgb_compose();
+        let sc_paper =
+            if sc_chain { crate::host::hdr::paper_white() } else { SDR_WHITE_NITS };
+        constants[18..].copy_from_slice(&output_constants(
+            crate::host::hdr_paper(),
+            plane_is_hdr10(base_space),
+            sc_chain,
+            sc_paper,
+        ));
+        // What the back buffer is about to hold, for the screenshot's Float16
+        // conversion ([`composed_space_of`]): scRGB's word is linear light;
+        // every other composed frame is gamma-coded 0..1 values.
+        COMPOSED_SPACE.store(composed_space_of(base_space), std::sync::atomic::Ordering::Relaxed);
+
         while self.views.len() <= slot {
             let heap = unsafe {
                 host.device
@@ -886,6 +1178,368 @@ pub(crate) fn view(d: &D3D12_RESOURCE_DESC) -> Option<DXGI_FORMAT> {
         92 | 93 => Some(DXGI_FORMAT_B8G8R8X8_UNORM),
         10 | 11 | 13 | 24 | 26 | 28 | 31 | 67 | 87 | 88 => Some(d.Format),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod pq_tests {
+    use super::*;
+
+    /// SMPTE ST 2084, table values: nits and the 10-bit full-range code.
+    #[test]
+    fn pq_matches_st_2084() {
+        for (nits, code) in
+            [(80.0, 497), (100.0, 520), (203.0, 594), (400.0, 668), (1000.0, 769), (10000.0, 1023)]
+        {
+            assert_eq!((linear_to_pq(nits / 10000.0) * 1023.0).round() as u32, code, "{nits} nits");
+        }
+    }
+
+    /// The curve round-trips across the whole range in both directions: a
+    /// linear value through PQ and back, and a PQ signal through linear and
+    /// back, within 1e-6. (The worst point is PQ's non-zero zero: code 0
+    /// decodes to linear 0 and re-encodes to 7.31e-7.) Sabotage: change a
+    /// PQ constant or drop the `max(p - PQ_C1, 0)` and a grid point goes red.
+    #[test]
+    fn pq_round_trips_on_a_grid() {
+        for i in 0..=1000 {
+            let x = f64::from(i) / 1000.0;
+            let linear = pq_to_linear(linear_to_pq(x));
+            assert!((linear - x).abs() < 1e-6, "linear {x} -> {linear}");
+            let signal = linear_to_pq(pq_to_linear(x));
+            assert!((signal - x).abs() < 1e-6, "PQ {x} -> {signal}");
+        }
+    }
+
+    /// The gamut matrix on known linear BT.709 colours: the primaries,
+    /// white, and a mid colour. Expected values generated with
+    /// `python3 -c` from the seven digits above (2026-12-08), before this
+    /// test was written. Sabotage: change one digit of `P709_TO_P2020` and
+    /// a case goes red (the shader-source test goes red as well).
+    #[test]
+    fn the_matrix_maps_the_known_primaries() {
+        let apply = |v: [f64; 3]| -> [f64; 3] {
+            std::array::from_fn(|r| (0..3).map(|k| P709_TO_P2020[r][k] * v[k]).sum())
+        };
+        for (given, expected) in [
+            ([1.0, 0.0, 0.0], [0.6274039, 0.0690973, 0.0163914]),
+            ([0.0, 1.0, 0.0], [0.3292830, 0.9195404, 0.0880133]),
+            ([0.0, 0.0, 1.0], [0.0433131, 0.0113623, 0.8955953]),
+            ([1.0, 1.0, 1.0], [1.0, 1.0, 1.0]),
+            ([0.5, 0.25, 0.125], [0.4014368375, 0.2658540375, 0.1421484375]),
+        ] {
+            let actual = apply(given);
+            for (a, e) in actual.iter().zip(expected) {
+                assert!((*a - e).abs() < 1e-9, "{given:?} -> {actual:?}, expected {expected:?}");
+            }
+        }
+    }
+
+    /// The output mode decides the composer's output from three facts: whether
+    /// the chain is presenting HDR10 (the paper white is `Some`), whether the
+    /// base plane is tagged HDR10 (colour space 12), and whether it is tagged
+    /// scRGB (colour space 1) with the switch on. An HDR10 chain composes in
+    /// PQ at its paper white whatever the tag; a PQ-tagged plane on a chain
+    /// that refused HDR10 is decoded to SDR at BT.2408's 203 nits; an scRGB
+    /// chain composes in linear light at the interface's paper white (mode 3,
+    /// the `sc_paper` constant); anything else is the untouched SDR path.
+    ///
+    /// Sabotage: drop the `plane_hdr10` term and the (None, true) row goes
+    /// red; hard-code 203 for the chain and the 260 row goes red; set mode 1
+    /// unconditionally and both SDR rows go red; drop the `sc_chain` arm and
+    /// the scRGB row reads [0, 0]; give mode 3 a fixed 203 and the 260-nit
+    /// scRGB row goes red.
+    #[test]
+    fn the_output_constants_follow_the_chain_and_the_plane() {
+        for ((paper, tagged, sc), expected) in [
+            ((Some(203.0), true, false), [1, 203f32.to_bits()]),
+            ((Some(203.0), false, false), [1, 203f32.to_bits()]),
+            ((Some(260.0), true, false), [1, 260f32.to_bits()]),
+            ((Some(260.0), false, false), [1, 260f32.to_bits()]),
+            ((None, true, false), [2, SDR_WHITE_NITS.to_bits()]),
+            ((None, false, false), [0, 0]),
+            ((None, false, true), [3, 203f32.to_bits()]),
+            ((None, false, true), [3, 260f32.to_bits()]),
+        ] {
+            let sc_paper = expected[1];
+            assert_eq!(
+                output_constants(paper, tagged, sc, f32::from_bits(sc_paper)),
+                expected,
+                "paper {paper:?}, plane tagged {tagged}, scRGB chain {sc}"
+            );
+        }
+        // The HDR10 chain's answer wins over the tag: on an HDR10 chain an
+        // untagged plane still gets the PQ output (its SDR-interface lift).
+        assert_eq!(
+            output_constants(Some(203.0), true, false, SDR_WHITE_NITS),
+            output_constants(Some(203.0), false, false, SDR_WHITE_NITS)
+        );
+        assert_ne!(
+            output_constants(None, true, false, SDR_WHITE_NITS),
+            output_constants(None, false, false, SDR_WHITE_NITS)
+        );
+        // The switch off is the pre-fix path: the scRGB row collapses to the
+        // straight SDR blend.
+        assert_eq!(output_constants(None, false, false, SDR_WHITE_NITS), [0, 0]);
+        // The tags are queue's colour-space words exactly, not any HDR-ish
+        // value.
+        assert!(plane_is_hdr10(Some(crate::queue::COLOR_SPACE_HDR10)));
+        for space in [None, Some(0), Some(1), Some(11), Some(13), Some(0x28)] {
+            assert!(!plane_is_hdr10(space), "{space:?}");
+        }
+        assert!(plane_is_scrgb(Some(crate::queue::COLOR_SPACE_SCRGB)));
+        for space in [None, Some(0), Some(crate::queue::COLOR_SPACE_HDR10), Some(11)] {
+            assert!(!plane_is_scrgb(space), "{space:?}");
+        }
+    }
+
+    /// Mode 3's encode in f64: the interface's gamma 2.2 at its paper white,
+    /// expressed in scRGB's 80-nit units, so white is `paper / 80` (2.5375
+    /// at 203 nits, 3.25 at 260) rather than 1.0, which read as an 80-nit
+    /// interface on an HDR desktop. A mid grey follows the same curve, not
+    /// its code value. Sabotage: use 1.0 as white and the first two
+    /// assertions go red; decode with the exact sRGB curve and the grey goes
+    /// red (0.5431 against 0.5523).
+    #[test]
+    fn an_scrgb_chain_lifts_the_interface_at_its_paper_white() {
+        let white = |paper: f64| interface_linear(1.0) * paper / 80.0;
+        assert_eq!(white(203.0), 2.5375);
+        assert_eq!(white(260.0), 3.25);
+        let grey = interface_linear(0.5) * 203.0 / 80.0;
+        assert!((grey - 0.217_637_6 * 2.5375).abs() < 1e-6, "{grey}");
+        assert!((grey - 0.214_041_1 * 2.5375).abs() > 1e-4, "the grey is the sRGB curve, not gamma 2.2");
+        // The composer and the glyphs share the one decode.
+        assert_eq!(interface_linear(0.5), 0.5f64.powf(2.2));
+        assert_eq!(interface_linear(0.0), 0.0);
+        assert_eq!(interface_linear(1.0), 1.0);
+        assert_eq!(interface_linear(f64::NAN), 0.0, "a NaN code decodes to black, not a panic");
+    }
+
+    /// The shadow lift reaches the PQ path. On HDR10 the scene arrives as PQ
+    /// codes and `ps_pq` returns before the SDR path's blend, so the lift has
+    /// to be applied to the codes there and before the decode; without it
+    /// `LVINUX_SHADOW_LIFT` was inert on every HDR10 present while the live
+    /// F1 slider promised otherwise. Sabotage: delete the `coded +=` line
+    /// from `ps_pq` and this test goes red.
+    #[test]
+    fn the_shadow_lift_reaches_the_pq_path() {
+        let start = SOURCE.find("float4 ps_pq(").expect("the shader lost ps_pq");
+        let end = SOURCE[start..].find("float4 ps(").expect("the shader lost ps") + start;
+        let pq = &SOURCE[start..end];
+        assert!(pq.contains("shadow_lift"), "ps_pq lost the shadow lift");
+        assert!(pq.contains("coded += shadow_lift * dark * dark;"), "the lift is not the SDR path's statement");
+        let lift = pq.find("shadow_lift").expect("no lift");
+        let decode = pq.find("pq_to_linear(coded)").expect("the lift is not applied before the decode");
+        assert!(lift < decode, "the lift must land on the PQ codes, before pq_to_linear");
+        // And mode 3 keeps the scene linear: the highlight-preserving guard,
+        // the 80-nit unit, and the linear blend.
+        assert!(SOURCE.contains("if (mode == 3)"), "the shader lost the scRGB output mode");
+        assert!(SOURCE.contains("paper_white / 80.0"), "the scRGB interface is not scaled to its 80-nit units");
+        assert!(SOURCE.contains("nan3(s.rgb)"), "the scRGB scene lost its non-finite guard");
+        assert!(SOURCE.contains("float3 l = ui * a + nan3(s.rgb) * (1 - a);"), "the scRGB blend changed");
+    }
+
+    /// Mode 3's shadow lift, in f64: the lift is added to gamma-2.2 code and
+    /// the curve is re-encoded, exactly as the SDR path below `ps` does, so
+    /// the visible change is the SDR intent, not a linear add. At black
+    /// `dark` is 1 and the result is `0.12^2.2`; at linear 0.02 it is
+    /// weighted by `dark^2` (0.438394...) to 0.036311..., not the 0.065131
+    /// an unweighted code add would give; at linear 2.0 `dark` is 0 and the
+    /// scene is untouched; lift 0 is the identity. Sabotage: weight with
+    /// `dark` instead of `dark * dark`, add the lift linearly, or drop the
+    /// round trip, and one of these numbers goes red.
+    #[test]
+    fn the_scrgb_shadow_lift_lands_in_code_space() {
+        let lifted = |lin: f64, lift: f64| -> f64 {
+            let c = lin.max(0.0).powf(1.0 / 2.2);
+            let dark = (1.0 - 2.0 * c).clamp(0.0, 1.0);
+            let delta = lift * dark * dark;
+            lin + ((c + delta).powf(2.2) - c.powf(2.2))
+        };
+        // At black the whole code lift lands: `dark == 1`.
+        assert_eq!(lifted(0.0, 0.12), 0.12f64.powf(2.2));
+        // Dark grey: `dark == 0.662113...`, so `dark^2 == 0.438394...`.
+        assert!((lifted(0.02, 0.12) - 0.036_311_180_248_966_5).abs() < 1e-12);
+        assert!((lifted(0.02, 0.12) - (0.02f64.powf(1.0 / 2.2) + 0.12).powf(2.2)).abs() > 1e-3);
+        // Code 0.5 and above is the highlight the slider must not touch.
+        assert_eq!(lifted(2.0, 0.12), 2.0);
+        // A zero lift is the identity across the curve, clamped included.
+        for lin in [0.0, 0.02, 0.1, 1.0, 2.0, 8.0] {
+            assert_eq!(lifted(lin, 0.0), lin, "{lin}");
+        }
+    }
+
+    /// The shader compiles as one unit: `o` is read by the mode-1 call and
+    /// by the mode-3 branch, so its declaration must precede the first
+    /// `if (mode ==`, or dxc fails every entry with `use of undeclared
+    /// identifier 'o'` and every `Composer::new` returns Err. And the mode-3
+    /// shadow lift must sit inside that branch, before the linear blend, or
+    /// `LVINUX_SHADOW_LIFT` stays inert on scRGB presents. Sabotage: move
+    /// the declaration back below its uses, delete a lift statement, or
+    /// move the lift after the blend, and this test goes red.
+    #[test]
+    fn the_shader_declares_the_overlay_before_use_and_lifts_mode_three() {
+        let start = SOURCE.find("float4 ps(V v) : SV_Target {").expect("the shader lost ps");
+        let ps = &SOURCE[start..];
+        let declare = ps
+            .find("float4 o = has_over != 0 ? plane(over, over_source, over_place, v.uv) : 0;")
+            .expect("ps does not declare the overlay");
+        let first_branch = ps.find("if (mode == 1)").expect("the shader lost the PQ output mode");
+        assert!(declare < first_branch, "the overlay is declared after the branch that reads it");
+        assert!(ps.contains("return ps_pq(s, o);"), "mode 1 no longer passes the sampled overlay");
+        let branch = ps.find("if (mode == 3)").expect("the shader lost the scRGB output mode");
+        let end = ps[branch..].find("if (mode == 2)").expect("the shader lost the refused-chain decode") + branch;
+        let mode3 = &ps[branch..end];
+        for statement in [
+            "float3 c = pow(max(nan3(s.rgb), 0.0), 1.0 / 2.2);",
+            "float dark = saturate(1.0 - 2.0 * max(c.r, max(c.g, c.b)));",
+            "float3 delta = shadow_lift * dark * dark;",
+            "s.rgb += pow(c + delta, 2.2) - pow(c, 2.2);",
+        ] {
+            assert!(mode3.contains(statement), "mode 3 lost the shadow-lift statement: {statement}");
+        }
+        let lift = mode3.find("s.rgb += pow(c + delta, 2.2) - pow(c, 2.2);").expect("no mode-3 lift");
+        let blend = mode3.find("float3 l = ui * a + nan3(s.rgb) * (1 - a);").expect("no linear blend");
+        assert!(lift < blend, "the mode-3 lift must land before the linear blend");
+    }
+
+    /// The composed frame's space, as the screenshot's Float16 conversion
+    /// reads it: scRGB's word 1 is linear light; the SDR word, HDR10's word
+    /// and a plane with no word are gamma-coded. Sabotage: treat every word
+    /// as linear and the three coded rows go red.
+    #[test]
+    fn the_composed_space_gates_the_float_conversion() {
+        assert_eq!(composed_space_of(Some(crate::queue::COLOR_SPACE_SCRGB)), FRAME_LINEAR);
+        for space in [None, Some(0), Some(crate::queue::COLOR_SPACE_HDR10), Some(11)] {
+            assert_eq!(composed_space_of(space), FRAME_CODED, "{space:?}");
+        }
+    }
+
+    /// A PQ plane on a chain that refused HDR10 is decoded for SDR at
+    /// BT.2408's 203-nit graphics white: PQ 594 (203 nits) is white, the
+    /// 10,000-nit peak still clips to white, black stays black, and BT.2020
+    /// white is BT.709 white through the inverse matrix. The shader carries
+    /// the same curve and matrix (`the_shader_carries_the_same_numbers`).
+    /// Sabotage: use 10000 as the paper white (the `pq_to_linear` scale) and
+    /// the 594 case drops to near black; drop the BT.2020 matrix and the red
+    /// case goes red.
+    #[test]
+    fn a_refused_chain_decodes_pq_to_sdr() {
+        let decode = |signal: f64| -> u8 {
+            let nits = pq_to_linear(signal) * 10000.0;
+            let sdr = (nits / f64::from(SDR_WHITE_NITS)).powf(1.0 / 2.2);
+            (sdr.clamp(0.0, 1.0) * 255.0).round() as u8
+        };
+        // PQ 594 = 203 nits (the shader-source pair the module already pins).
+        assert_eq!(decode(594.0 / 1023.0), 255);
+        assert_eq!(decode(1023.0 / 1023.0), 255);
+        assert_eq!(decode(0.0), 0);
+        assert_eq!(decode(100.0 / 1023.0), 13);
+        assert_eq!(decode(300.0 / 1023.0), 63);
+        assert_eq!(decode(500.0 / 1023.0), 169);
+        // BT.2020 white stays BT.709 white; the rounded inverse's rows sum
+        // to one within the digits' precision (1.0001, 1.0, 0.9999).
+        for row in P2020_TO_P709 {
+            assert!((row.iter().sum::<f64>() - 1.0).abs() < 2e-4);
+        }
+        // And it inverts the forward matrix within the same precision.
+        for i in 0..3 {
+            for j in 0..3 {
+                let product: f64 =
+                    (0..3).map(|k| P2020_TO_P709[i][k] * P709_TO_P2020[k][j]).sum();
+                let identity = if i == j { 1.0 } else { 0.0 };
+                assert!((product - identity).abs() < 5e-5, "row {i} col {j}: {product}");
+            }
+        }
+        // BT.2020's red primary is outside BT.709: its column has negative
+        // green and blue lobes, which the shader clips with `max(l, 0)`.
+        assert_eq!([P2020_TO_P709[0][0], P2020_TO_P709[1][0], P2020_TO_P709[2][0]], [1.6605, -0.1246, -0.0182]);
+    }
+
+    /// The interface's encode in `ps_pq`, in f64: straight gamma-2.2 BT.709
+    /// white through the BT.2020 matrix, at the present's paper white, then
+    /// PQ. White at 203 nits is code 594 and at 260 nits code 621, so the
+    /// encoded interface follows the present's paper white rather than a
+    /// fixed one. Sabotage: replace `paper_white / 10000.0` in the shader
+    /// with `203.0 / 10000.0` and `the_shader_carries_the_same_numbers`
+    /// goes red; change the curve or matrix here and this test does.
+    #[test]
+    fn paper_white_scales_the_encoded_interface() {
+        let white = [1.0f64; 3];
+        let encode = |paper: f64| -> [u32; 3] {
+            let linear: [f64; 3] = std::array::from_fn(|r| {
+                (0..3).map(|k| P709_TO_P2020[r][k] * white[k].powf(2.2)).sum()
+            });
+            std::array::from_fn(|c| (linear_to_pq(linear[c] * paper / 10000.0) * 1023.0).round() as u32)
+        };
+        assert_eq!(encode(203.0), [594; 3]);
+        assert_eq!(encode(260.0), [621; 3]);
+    }
+
+    /// The curve round-trips and clamps what a shader or a readback may hand
+    /// it: NaN and out-of-range values have defined ends.
+    #[test]
+    fn pq_round_trips_and_clamps() {
+        for linear in [0.0, 0.001, 0.008, 0.0203, 0.1, 1.0] {
+            let round = pq_to_linear(linear_to_pq(linear));
+            assert!((round - linear).abs() < 2e-6, "{linear} -> {round}");
+        }
+        // PQ's zero is code 0, not a zero signal: the curve is offset.
+        assert_eq!(linear_to_pq(f64::NAN), linear_to_pq(0.0));
+        assert_eq!((linear_to_pq(0.0) * 1023.0).round() as u32, 0);
+        assert_eq!(linear_to_pq(2.0), 1.0);
+        assert_eq!(pq_to_linear(-1.0), 0.0);
+        assert_eq!(pq_to_linear(f64::INFINITY), 0.0);
+    }
+
+    /// BT.709 white stays BT.2020 white under the gamut matrix.
+    #[test]
+    fn the_matrix_keeps_white_white() {
+        for row in P709_TO_P2020 {
+            assert!((row.iter().sum::<f64>() - 1.0).abs() < 1e-6);
+        }
+    }
+
+    /// The shader carries the matrices' digits and the curve's constants, and
+    /// its cbuffer has room for the compose mode and paper white.
+    #[test]
+    fn the_shader_carries_the_same_numbers() {
+        assert_eq!(CONSTANTS, 20);
+        let rows = P709_TO_P2020.map(|row| row.map(|v| format!("{v:.7}")).join(", "));
+        for row in &rows {
+            assert!(SOURCE.contains(row.as_str()), "the shader lost the matrix row {row}");
+        }
+        let back = P2020_TO_P709.map(|row| row.map(|v| format!("{v:.4}")).join(", "));
+        for row in &back {
+            assert!(SOURCE.contains(row.as_str()), "the shader lost the inverse row {row}");
+        }
+        for (name, value) in
+            [("PQ_M1", PQ_M1), ("PQ_M2", PQ_M2), ("PQ_C1", PQ_C1), ("PQ_C2", PQ_C2), ("PQ_C3", PQ_C3)]
+        {
+            assert!(SOURCE.contains(&format!("{name} = {value}")), "the shader lost {name} = {value}");
+        }
+        assert!(SOURCE.contains("uint mode; float paper_white;"));
+        assert!(SOURCE.contains("ps_pq"));
+        // The modes: 1 composes in PQ; 2 decodes a PQ scene for a chain that
+        // refused HDR10. Sabotage: drop the `mode == 2` branch and the second
+        // check goes red; decode with the forward matrix and the inverse-row
+        // check above goes red.
+        assert!(SOURCE.contains("if (mode == 1)"), "the shader lost the PQ output mode");
+        assert!(SOURCE.contains("if (mode == 2)"), "the shader lost the refused-chain decode");
+        assert!(SOURCE.contains("pq_to_sdr"), "the shader lost PQ's SDR decode");
+        assert!(
+            SOURCE.contains("mul(BT2020_TO_BT709, pq_to_linear(clean(n)))"),
+            "the decode no longer takes PQ to BT.709"
+        );
+        assert!(SOURCE.contains("* (10000.0 / paper_white)"), "the decode no longer scales by the paper white");
+        assert!(SOURCE.contains("pow(saturate(max(l, 0.0)), 1.0 / 2.2)"), "the decode no longer encodes gamma 2.2");
+        // The interface is the SDR plane: gamma 2.2 straight, BT.2020, at
+        // the present's paper white. Sabotage: hard-code the paper white and
+        // the second check goes red; decode the interface with the PQ curve
+        // (as if it carried a PQ word) and the first does.
+        assert!(SOURCE.contains("pow(colour, 2.2)"), "the interface is no longer decoded as gamma 2.2");
+        assert!(SOURCE.contains("paper_white / 10000.0"), "the interface is no longer scaled by paper white");
+        assert!(SOURCE.contains("mul(BT709_TO_BT2020, "), "the interface is no longer taken to BT.2020");
     }
 }
 
@@ -1415,6 +2069,7 @@ mod tests {
                     Some((&overlay, format, Placement::WHOLE)),
                     &output,
                     (3, 1),
+                    None,
                 )
                 .unwrap();
             crate::barstat::rb(cmds, &[crate::host::transition(
@@ -1499,7 +2154,7 @@ mod tests {
                     cmds.ClearRenderTargetView(rtv, color, Some(&[rect]));
                 }
                 cmds.ResourceBarrier(&[crate::host::transition(&base, target, read)]);
-                composer.record(host, 0, cmds, (&base, format, placement), None, &output, (2, 1)).unwrap();
+                composer.record(host, 0, cmds, (&base, format, placement), None, &output, (2, 1), None).unwrap();
                 cmds.ResourceBarrier(&[crate::host::transition(&output, target, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 let (buffer, footprint) = crate::capture::read_back(&host.device, cmds, &output).unwrap();
                 list.close();
@@ -1565,10 +2220,12 @@ mod signature_tests {
 
     /// The signature made in code is the one the source's `RS` string once
     /// described: param 0 the two plane views as one SRV table for the pixel
-    /// stage, param 1 the 18 plane constants at b0 for the pixel stage, and
-    /// one linear clamping sampler at s0. A wrong constant count binds the
-    /// planes' placements as garbage (the #605 bug), and a wrong visibility
-    /// is refused where the pipeline is made.
+    /// stage, param 1 the 20 plane constants (the 8+8 placements, the
+    /// overlay flag and lift, and the two output colour-space constants) at
+    /// b0 for the pixel stage, and one linear clamping sampler at s0. A
+    /// wrong constant count binds the planes' placements as garbage (the
+    /// #605 bug), and a wrong visibility is refused where the pipeline is
+    /// made.
     #[test]
     fn the_root_signature_matches_the_sources_rs() {
         with_signature_description(|desc| {
@@ -1603,14 +2260,14 @@ mod signature_tests {
                 D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
                     | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
             );
-            // Param 1: the 18 plane constants at b0, pixel stage.
+            // Param 1: the 20 plane constants at b0, pixel stage.
             assert_eq!(params[1].ParameterType, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS);
             assert_eq!(params[1].ShaderVisibility, D3D12_SHADER_VISIBILITY_PIXEL);
             // SAFETY: param 1 is 32-bit constants, asserted above.
             let constants = unsafe { &params[1].Anonymous.Constants };
             assert_eq!(constants.ShaderRegister, 0);
             assert_eq!(constants.RegisterSpace, 0);
-            assert_eq!(constants.Num32BitValues, 18);
+            assert_eq!(constants.Num32BitValues, 20);
             // Static sampler s0: linear, clamp, for every stage.
             let sampler = &samplers[0];
             assert_eq!(sampler.Filter, D3D12_FILTER_MIN_MAG_MIP_LINEAR);

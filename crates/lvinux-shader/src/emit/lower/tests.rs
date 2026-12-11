@@ -10,6 +10,18 @@ pub(super) const S_ENDPGM: u32 = 0xBF81_0000;
 thread_local! {
     pub(super) static INSPECT_OFFSETS: std::cell::Cell<Option<fn(&super::super::bitcode::Module)>> =
         const { std::cell::Cell::new(None) };
+    /// A test's look at the values the lowering left in registers (with the
+    /// program they belong to), for a value that reaches no call: a load's
+    /// extraction, stored to LDS.
+    pub(super) static INSPECT_VALUES: std::cell::Cell<
+        Option<
+            for<'a> fn(
+                &'a super::super::bitcode::Module,
+                &'a ir::Program,
+                &'a std::collections::HashMap<ir::Value, super::Val>,
+            ),
+        >,
+    > = const { std::cell::Cell::new(None) };
 }
 
 
@@ -520,6 +532,404 @@ fn oob_select_one_checks_only_indexed_elements_past_num_records() {
     assert_eq!(checked.selects, offset_only.selects + 2);
 }
 
+/// Lowers a compute program that reads a root SRV descriptor from the
+/// spilled user-data table (`s_buffer_load_dword s8, s[16:19], offset`),
+/// the dword written to LDS so the load is not dead.
+fn lower_root_srv(offset: u32) -> Result<Lowered, crate::ShaderError> {
+    let words = vec![
+        0x8703_FF01,
+        0x0000_00FF, // s_and_b32 s3, s1, 0xff
+        0xBE82_0300, // s_mov_b32 s2, s0
+        0xF404_0001,
+        0xFA00_0000, // s_load_dwordx2 s[0:1], s[2:3], 0
+        0xBE80_03FF | 18 << 16,
+        0, // s_mov_b32 s18, 0
+        0xBE80_03FF | 19 << 16,
+        0, // s_mov_b32 s19, 0
+        0xF420_0208,
+        0xFA00_0000 | offset, // s_buffer_load_dword s8, s[16:19], offset
+        0x7E00_0280,         // v_mov_b32 v0, 0
+        0x7E02_0208,         // v_mov_b32 v1, s8
+        0xD834_0000,
+        0x0000_0100, // ds_write_b32 v0, v1
+        S_ENDPGM,
+    ];
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 256,
+        layout: vec![RootParam {
+            sgprs: 2,
+            ..root(RootType::Descriptor, 16, 0)
+        }],
+        used: vec![UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Descriptor,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 4,
+            dwords: 4,
+            user_data: 16,
+            slot: 0,
+        }],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 1 << 15 | 2 << 1 | 1 << 7,
+            threads: [1, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = spill::build(&native)?;
+    let st = structure::structure(&p)?;
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+    let io = io::raise(&p, &native)?;
+    lower(&Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![],
+        prims: vec![],
+        mesh_stride: 0,
+    })
+}
+
+/// The dword at offset 4 of a structure's header is its size in 64-byte
+/// nodes: `lvinux-gpu`'s `memory.rs` `packed_len` reads the same dword as
+/// `(nodes + 1) * 64` bytes and refuses a structure past `PACKED` (64 MiB),
+/// so a real count is below `STRUCTURE_NODES`. This pins the clamp's value
+/// to the producer's arithmetic: a 1 MiB structure counts 16,384 nodes, not
+/// 1,048,576, and must be kept.
+#[test]
+fn a_structures_header_size_is_a_count_of_64_byte_nodes() {
+    const PACKED: u64 = 64 << 20;
+    let nodes = |bytes: u64| bytes.div_ceil(64);
+    assert_eq!(
+        u64::from(super::STRUCTURE_NODES),
+        PACKED / 64,
+        "the clamp is the node ceiling, not a byte one"
+    );
+    // The most a real header can count, and the two calibrations in this
+    // file: 14 MiB (the greatest seen) and 1 MiB (the review's size).
+    assert!(PACKED / 64 - 1 < u64::from(super::STRUCTURE_NODES));
+    assert!(nodes(14 << 20) < u64::from(super::STRUCTURE_NODES));
+    assert_eq!(nodes(1 << 20), 16_384);
+    assert!(nodes(1 << 20) < u64::from(super::STRUCTURE_NODES));
+}
+
+/// The clamp is emitted for the size dword (offset 4) of a structure read
+/// through a root view, and only there: the compare that zeroes a count no
+/// packed structure can have. `LVINUX_BVH_BOUNDS=0` takes it away with the
+/// bounds.
+#[test]
+fn the_structure_size_dword_is_clamped_at_offset_four() {
+    assert!(super::super::builder_bounds(), "the clamp is on the default path");
+    let size = lower_root_srv(4).unwrap();
+    let first = lower_root_srv(0).unwrap();
+    let beyond = lower_root_srv(8).unwrap();
+    assert_eq!(
+        iult_count(&size),
+        iult_count(&first) + 1,
+        "the size dword carries the clamp's compare"
+    );
+    assert_eq!(size.selects, first.selects + 1, "and its zero");
+    assert_eq!(
+        iult_count(&size),
+        iult_count(&beyond) + 1,
+        "another dword carries neither"
+    );
+    assert_eq!(size.selects, beyond.selects + 1);
+}
+
+/// Lowers a compute program whose global accesses go by an address from a
+/// root constant, which `resource::track` places in title memory
+/// (`resource::MEMORY`): `v0` and `v1` (the lane's address) are that
+/// constant, then `body`.
+fn lower_memory(body: &[u32]) -> Result<Lowered, crate::ShaderError> {
+    let mut words = vec![
+        0x7E00_0200, // v_mov_b32 v0, s0
+        0x7E02_0200, // v_mov_b32 v1, s0
+    ];
+    words.extend_from_slice(body);
+    words.push(S_ENDPGM);
+    lower_with(&words, vec![root(RootType::Constants, 0, 0)], vec![])
+}
+
+/// A byte or half load from title memory reads the dword it sits in, with
+/// its mask 1, as the root path's own read does, and takes the field out of
+/// it: shifted down by the address's place in the dword (its low two bits
+/// times 8) and extended from the field's top bit (the sign for `sbyte` and
+/// `sshort`, zeroes for `ubyte` and `ushort`).
+fn inspect_a_sub_dword_load(
+    m: &super::super::bitcode::Module,
+    p: &ir::Program,
+    vals: &std::collections::HashMap<ir::Value, super::Val>,
+) {
+    use super::super::bitcode::Bin;
+    let reads: Vec<_> = m.call_args("dx.op.rawBufferLoad.f32").collect();
+    let data = reads.last().expect("a data read");
+    assert_eq!(
+        m.int_value(data[4]),
+        Some(1),
+        "one dword read with mask 1: the byte or half sits in it"
+    );
+    let load = p
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .find(|i| i.name().starts_with("global_load_"))
+        .expect("the load instruction");
+    let name = load.name();
+    let (width, signed) = match name.strip_prefix("global_load_") {
+        Some("ubyte") => (8u32, false),
+        Some("sbyte") => (8, true),
+        Some("ushort") => (16, false),
+        Some("sshort") => (16, true),
+        other => panic!("{name}: not a byte or half load ({other:?})"),
+    };
+    let (_, dst) = load.writes.first().copied().expect("the load's destination");
+    let super::Val::I32(x) = vals[&dst] else {
+        panic!("{name}: no value left for the load")
+    };
+    // The field extended from its top bit: shift down to it, back up, extend.
+    let left = i64::from(32 - width);
+    let (op, up, back) = m.bin_operands(x).expect("the field extended");
+    assert_eq!(
+        op,
+        if signed { Bin::AShr } else { Bin::LShr },
+        "{name}: the field extended {}",
+        if signed { "from its sign bit" } else { "with zeroes" }
+    );
+    assert_eq!(m.int_value(back), Some(left), "{name}: from the field's top bit");
+    let (op, down, up2) = m.bin_operands(up).expect("the field shifted back up");
+    assert_eq!(op, Bin::Shl, "{name}");
+    assert_eq!(m.int_value(up2), Some(left), "{name}");
+    // Shifted down by the address's place in the dword: (address & 3) * 8.
+    let (op, dword, shift) = m.bin_operands(down).expect("the field shifted down");
+    assert_eq!(op, Bin::LShr, "{name}");
+    assert!(m.int_value(dword).is_none(), "{name}: the field comes from the dword read");
+    let (op, place, three) = m.bin_operands(shift).expect("the field's place in the dword");
+    assert_eq!(op, Bin::Shl, "{name}");
+    assert_eq!(m.int_value(three), Some(3), "{name}: a place is low bits times 8");
+    let (op, _, low_two) = m.bin_operands(place).expect("the address's low two bits");
+    assert_eq!(op, Bin::And, "{name}");
+    assert_eq!(m.int_value(low_two), Some(3), "{name}");
+    // A known address: byte 2 of the dword is 16 bits up.
+    assert_eq!(m.address_value(place, &[2]), Some(2), "{name}: address 2");
+    assert_eq!(m.address_value(shift, &[2]), Some(16), "{name}: byte 2 is 16 bits up");
+}
+
+/// `global_load_ubyte/sbyte/ushort/sshort` through a title-memory address
+/// are lowered, not refused: the console's byte and half global loads, read
+/// as the root path reads them.
+#[test]
+fn byte_and_half_loads_from_title_memory_read_their_dword() {
+    for (opcode, form) in [
+        (0x008u32, "ubyte"),
+        (0x009, "sbyte"),
+        (0x00a, "ushort"),
+        (0x00b, "sshort"),
+    ] {
+        INSPECT_VALUES.set(Some(inspect_a_sub_dword_load));
+        lower_memory(&[
+            0xDC00_8000 | opcode << 18,
+            0x027D_0000, // global_load_<form> v2, v[0:1], off
+            0xD834_0000,
+            0x0000_0200, // ds_write_b32 v0, v2
+        ])
+        .unwrap_or_else(|e| panic!("global_load_{form} from title memory: {e}"));
+        assert!(INSPECT_VALUES.get().is_none(), "{form}: the hook did not fire");
+    }
+}
+
+/// The `_d16` forms stay refused on title memory, as `flat` refuses them on
+/// the root path (they fill one half of the result and keep the other).
+#[test]
+fn the_d16_forms_stay_refused_on_title_memory() {
+    for opcode in 0x020u32..=0x025 {
+        let e = lower_memory(&[
+            0xDC00_8000 | opcode << 18,
+            0x027D_0000, // a global_load_*_d16 form
+            0xD834_0000,
+            0x0000_0200, // ds_write_b32 v0, v2 (consumes the result)
+        ])
+        .err()
+        .expect("a d16 load stays refused");
+        assert!(
+            matches!(e, crate::ShaderError::Unsupported { what, .. } if what.contains("d16")),
+            "{opcode:#05x}: {e}"
+        );
+    }
+}
+
+/// The `_addtid` forms stay refused on title memory: the console adds the
+/// lane index to the address, which this path does not compute (`flat`
+/// refuses them on the root path too).
+#[test]
+fn the_addtid_forms_stay_refused_on_title_memory() {
+    for (opcode, form) in [(0x016u32, "load"), (0x017, "store")] {
+        let body: &[u32] = if form == "load" {
+            &[
+                0xDC00_8000 | opcode << 18,
+                0x027D_0000, // global_load_dword_addtid v2, v[0:1], off
+                0xD834_0000,
+                0x0000_0200, // ds_write_b32 v0, v2 (consumes the result)
+            ]
+        } else {
+            &[
+                0x7E04_0281, // v_mov_b32 v2, 1
+                0xDC00_8000 | opcode << 18,
+                0x007D_0200, // global_store_dword_addtid v[0:1], v2, off
+            ]
+        };
+        let e = lower_memory(body)
+            .err()
+            .unwrap_or_else(|| panic!("global_{form}_dword_addtid lowered"));
+        assert!(
+            matches!(e, crate::ShaderError::Unsupported { what, .. } if what.contains("addtid")),
+            "{form}: {e}"
+        );
+    }
+}
+
+/// A byte or half store writes its field into the dword holding it: the
+/// dword is read, the field masked in at its place and the dword written
+/// back, the other bytes as read.
+fn inspect_a_sub_dword_store_field(m: &super::super::bitcode::Module, field: i64) {
+    use super::super::bitcode::Bin;
+    // The directory's note for a page without a copy is a store too; the
+    // data's is the one whose value is computed (the field put in).
+    let store = m
+        .call_args("dx.op.rawBufferStore.i32")
+        .find(|args| matches!(m.bin_operands(args[4]), Some((Bin::Or, _, _))))
+        .expect("one dword written back, the field put in");
+    let new = store[4];
+    // The dword written back is read first, from the same view handle and
+    // byte the store writes: a read that was skipped leaves no such load.
+    assert!(
+        m.call_args("dx.op.rawBufferLoad.f32")
+            .any(|args| args[1] == store[1] && args[2] == store[2]),
+        "the dword read first"
+    );
+    let (op, a, b) = m.bin_operands(new).unwrap();
+    assert_eq!(op, Bin::Or, "the field put into the dword read");
+    let (kept, val) = match m.bin_operands(a) {
+        Some((Bin::And, _, _)) => (a, b),
+        _ => (b, a),
+    };
+    let (op, old, _) = m.bin_operands(kept).expect("the dword's other bytes kept");
+    assert_eq!(op, Bin::And, "the dword's other bytes kept");
+    // The kept bytes are the loaded dword's: a stub that keeps a constant
+    // (zero) instead of the dword the load read leaves a constant here.
+    assert!(
+        m.int_value(old).is_none(),
+        "the dword's other bytes are the loaded dword, not a constant"
+    );
+    let (op, x, _) = m.bin_operands(val).expect("the field shifted to its place");
+    assert_eq!(op, Bin::Shl, "the field shifted to its place");
+    let (op, _, mask) = m.bin_operands(x).expect("the value masked to its width");
+    assert_eq!(op, Bin::And, "the value masked to its width");
+    assert_eq!(m.int_value(mask), Some(field), "the field's bits");
+}
+
+fn inspect_a_byte_store(m: &super::super::bitcode::Module) {
+    inspect_a_sub_dword_store_field(m, 0xFF);
+}
+
+fn inspect_a_short_store(m: &super::super::bitcode::Module) {
+    inspect_a_sub_dword_store_field(m, 0xFFFF);
+}
+
+/// `global_store_byte` and `global_store_short` to title memory are lowered
+/// as the read-modify-write of the dword holding the field.
+#[test]
+fn byte_and_half_stores_to_title_memory_keep_the_other_bytes() {
+    for (opcode, inspect, form) in [
+        (0x018u32, inspect_a_byte_store as fn(&super::super::bitcode::Module), "byte"),
+        (0x01a, inspect_a_short_store, "short"),
+    ] {
+        INSPECT_OFFSETS.set(Some(inspect));
+        lower_memory(&[
+            0x7E04_02FF,
+            0x1234_5678, // v_mov_b32 v2, 0x12345678
+            0xDC00_8000 | opcode << 18,
+            0x007D_0200, // global_store_<form> v[0:1], v2, off
+        ])
+        .unwrap_or_else(|e| panic!("global_store_{form} to title memory: {e}"));
+        assert!(INSPECT_OFFSETS.get().is_none(), "{form}: the hook did not fire");
+    }
+}
+
+/// A write whose guard depends on `s_wqm` ("some lane of the quad", lowered
+/// as true) would run for quad lanes the console's mask excludes: it is
+/// refused, not run with different memory contents.
+#[test]
+fn a_write_gated_on_a_wqm_mask_is_refused() {
+    let words = [
+        0x7DA4_0080, // v_cmpx_eq_u32 exec_lo, v0, 0 (EXEC narrowed to a lane compare)
+        0xBEFE_097E, // s_wqm_b32 exec_lo, exec_lo
+        0x7E00_0280, // v_mov_b32 v0, 0
+        0x7E02_0281, // v_mov_b32 v1, 1
+        0xD834_0000,
+        0x0000_0100, // ds_write_b32 v0, v1
+        S_ENDPGM,
+    ];
+    let e = lower_with(&words, vec![], vec![])
+        .err()
+        .expect("a WQM-gated write is refused");
+    assert!(
+        matches!(
+            e,
+            crate::ShaderError::Unsupported {
+                what: "a write gated on a WQM mask",
+                ..
+            }
+        ),
+        "{e}"
+    );
+}
+
+/// A read under a WQM mask stays allowed (derivatives need it), and a
+/// write after the exact mask is restored is exact again.
+#[test]
+fn a_read_under_a_wqm_mask_is_allowed_and_a_restore_clears_it() {
+    let words = [
+        0x7DA4_0080, // v_cmpx_eq_u32 exec_lo, v0, 0
+        0xBE86_037E, // s_mov_b32 s6, exec_lo
+        0xBEFE_097E, // s_wqm_b32 exec_lo, exec_lo
+        0x7E00_0280, // v_mov_b32 v0, 0
+        0xD8D8_0000,
+        0x0200_0000, // ds_read_b32 v2, v0
+        0xBEFE_0306, // s_mov_b32 exec_lo, s6
+        0x7E04_0281, // v_mov_b32 v2, 1
+        0xD834_0000,
+        0x0000_0200, // ds_write_b32 v0, v2
+        S_ENDPGM,
+    ];
+    lower_with(&words, vec![], vec![])
+        .expect("a read under a WQM mask, then a write under the restored one");
+}
+
+/// The atoms keep the dependence, so `s_and_b32 exec_lo, exec_lo, s6` with
+/// `s6` the exact mask reduces `(a | quad) & a` to `a` and the following
+/// write checks clean: the refusal is for a mask that stays quad-wide.
+#[test]
+fn an_and_with_the_exact_mask_takes_the_quad_out_of_the_guard() {
+    let words = [
+        0x7DA4_0080, // v_cmpx_eq_u32 exec_lo, v0, 0
+        0xBE86_037E, // s_mov_b32 s6, exec_lo
+        0xBEFE_097E, // s_wqm_b32 exec_lo, exec_lo
+        0x877E_067E, // s_and_b32 exec_lo, exec_lo, s6 (the exact mask)
+        0x7E00_0280, // v_mov_b32 v0, 0
+        0x7E02_0281, // v_mov_b32 v1, 1
+        0xD834_0000,
+        0x0000_0100, // ds_write_b32 v0, v1
+        S_ENDPGM,
+    ];
+    lower_with(&words, vec![], vec![]).expect("(a | quad) & a is a");
+}
+
 /// Root parameter `slot` in user SGPRs from `user_data` on.
 fn root(root: RootType, user_data: u8, slot: u8) -> RootParam {
     RootParam {
@@ -983,6 +1393,349 @@ fn inspect_computed_sample_offsets(m: &super::super::bitcode::Module, spatial: u
             assert_eq!(m.int_value(unused), None);
         }
     }
+}
+
+/// A compute program's `image_sample` (implicit derivatives): DXIL has no
+/// screen derivatives outside a pixel shader, so the gradients come from the
+/// quad's lanes and the call is `sampleGrad`, not a level-0 `sampleLevel`.
+/// From xmem `49fa1c3` (2026-12-05).
+#[test]
+fn a_compute_sample_takes_gradients_from_its_quad() {
+    let mut words = vec![
+        0xBE84_0300, 0xBE85_0380, // s[4:5] = texture/output table at s0
+        0xBE86_0301, 0xBE87_0380, // s[6:7] = sampler table at s1
+        0xF40C_0202, 0xFA00_0000, // texture descriptor to s[8:15]
+        0xF408_0403, 0xFA00_0000, // sampler descriptor to s[16:19]
+        0xF408_0502, 0xFA00_0040, // output descriptor to s[20:23]
+        0x7E00_02FF, 0.5f32.to_bits(),  // v_mov_b32 v0, 0.5
+        0x7E02_02FF, 0.25f32.to_bits(), // v_mov_b32 v1, 0.25
+    ];
+    words.extend([
+        0xF000_0100 | 0x20 << 18 | 1 << 3,
+        0x0082_0A00, // image_sample v10, v[0:1], s8, s16  (2D)
+        0xE070_0000, 0x8005_0A00, // buffer_store_dword v10, off, s[20:23], 0
+        S_ENDPGM,
+    ]);
+    let (layout, used) = texture_and_uav_tables();
+    INSPECT_OFFSETS.set(Some(|m| {
+        let grads: Vec<_> = m.call_args("dx.op.sampleGrad.f32").collect();
+        assert_eq!(grads.len(), 1, "one sample, one sampleGrad call");
+        let args = grads[0];
+        // The opcode and sixteen parameters: handle, sampler, four coordinates, three
+        // offsets, six gradients, clamp.
+        assert_eq!(args.len(), 17, "opcode and sixteen parameters");
+        assert_eq!(m.call_args("dx.op.sampleLevel.f32").count(), 0, "no level-0 sample");
+        // The coordinates are f32 (the console's dwords bitcast), and the
+        // gradients must be f32 too: `sampleGrad.f32`'s parameter types. An
+        // i32 lane read would type each gradient and its difference as
+        // integers, a signature DXIL does not have.
+        let f32t = m.type_of(args[3]);
+        assert_eq!(
+            m.call_args("dx.op.waveReadLaneAt.f32").count(),
+            6,
+            "three quad lanes for each of two coordinates, read as f32"
+        );
+        assert_eq!(
+            m.call_args("dx.op.waveReadLaneAt.i32").count(),
+            0,
+            "no integer read of a coordinate"
+        );
+        // Each gradient is one quad lane's coordinate minus another's: both sides
+        // come from a lane of this lane's quad, not from the lane's own value.
+        // (A call's arguments start with its opcode: `[opcode, value, lane]`.)
+        let lanes: Vec<_> = m
+            .call_args("dx.op.waveReadLaneAt.f32")
+            .map(|args| args[2])
+            .collect();
+        assert_eq!(lanes.len(), 6, "three quad lanes for each of two coordinates");
+        for lane in &lanes {
+            assert!(m.clears_low_bits(*lane), "lane {lane:?} is not of a quad base");
+        }
+        // The gradients a 2D sample has are computed (from the quad's lanes); the third
+        // dimension it does not have keeps the undef `sampleGrad` wants there.
+        for k in [0, 1, 3, 4] {
+            assert_eq!(m.type_of(args[10 + k]), f32t, "gradient {k} is f32");
+            let (op, a, b) = m
+                .bin_operands(args[10 + k])
+                .unwrap_or_else(|| panic!("gradient {k} is computed: {:?}", args[10 + k]));
+            assert_eq!(op, super::super::bitcode::Bin::Sub, "gradient {k} is a difference");
+            assert_eq!(m.type_of(a), f32t, "gradient {k}'s minuend is f32");
+            assert_eq!(m.type_of(b), f32t, "gradient {k}'s subtrahend is f32");
+            assert!(m.is_call(a, "dx.op.waveReadLaneAt.f32"), "gradient {k} reads a lane");
+            assert!(m.is_call(b, "dx.op.waveReadLaneAt.f32"), "gradient {k} reads a lane");
+        }
+        for k in [2, 5] {
+            assert!(matches!(args[10 + k], super::super::bitcode::V::Const(_)));
+            assert_eq!(m.int_value(args[10 + k]), None, "absent gradient {k} is undef");
+            assert_eq!(m.type_of(args[10 + k]), f32t, "absent gradient {k} is f32 undef");
+        }
+        // No `_cl`: the clamp is undef; no `_o`: the texel offsets are zero.
+        assert_eq!(m.int_value(args[16]), None);
+        for axis in 0..2 {
+            assert_eq!(m.int_value(args[7 + axis]), Some(0), "offset axis {axis}");
+        }
+    }));
+    let l = lower_with(&words, layout, used).unwrap();
+    assert!(l.wave_ops, "the quad's lanes are a wave operation");
+    assert!(INSPECT_OFFSETS.get().is_none(), "the inspection hook did not fire");
+}
+
+/// `s_lshl1_add_u32`..`s_lshl4_add_u32` set SCC to the 32-bit unsigned
+/// carry-out of `(a << shift) + b`: a bit shifted out of `a`, or a wrap in
+/// the add. The old fold compared the result with zero, so an address whose
+/// low dword came out zero took the other CSELECT arm; xmem's blur reads SCC
+/// here to extend a packed coordinate (upstream `49fa1c3`, 2026-12-05).
+#[test]
+fn a_shift_add_sets_scc_from_its_carry() {
+    use super::super::bitcode::Bin;
+    for op in [0x02e_u32, 0x02f, 0x030, 0x031] {
+        // s_lshlN_add_u32 s6, s2, s3: 0x80000000 << N is N bits shifted out.
+        let shift_add = 0x8000_0000 | op << 23 | 6 << 16 | 3 << 8 | 2;
+        let words = [
+            0xBE84_0300, 0xBE85_0380, // s[4:5] = texture/output table at s0
+            0xF408_0502, 0xFA00_0040, // output descriptor to s[20:23]
+            0xBE82_03FF, 0x8000_0000, // s_mov_b32 s2, 0x80000000
+            0xBE83_0380,              // s_mov_b32 s3, 0
+            shift_add,                // s_lshlN_add_u32 s6, s2, s3
+            0x8507_8081,              // s_cselect_b32 s7, 1, 0  (SCC ? 1 : 0)
+            0x7E00_0206,              // v_mov_b32 v0, s6
+            0x7E02_0207,              // v_mov_b32 v1, s7
+            0xE070_0000, 0x8005_0000, // buffer_store_dword v0, off, s[20:23], 0
+            0xE070_0002, 0x8005_0001, // buffer_store_dword v1, off, s[20:23], 0
+            S_ENDPGM,
+        ];
+        let (layout, used) = texture_and_uav_tables();
+        INSPECT_OFFSETS.set(Some(|m| {
+            assert_eq!(m.cmp_count(pred::NE), 1, "the bits shifted out of `a`");
+            assert_eq!(m.cmp_count(pred::IULT), 1, "the wrap of the add");
+            assert_eq!(m.bin_count(Bin::Or), 1, "either one carries");
+            assert_eq!(m.select_count(), 1, "the carry picks the CSELECT's arm");
+        }));
+        lower_with(&words, layout, used).unwrap();
+        assert!(INSPECT_OFFSETS.get().is_none(), "the inspection hook did not fire");
+    }
+}
+
+/// A pixel program's colour exports under one EXEC that is not every lane:
+/// each export discards the lanes outside its guard rather than refusing the
+/// program. The console writes a pixel only where a lane reaches the export
+/// with its EXEC bit set. Both exports share the one mask, so a lane the first
+/// discards is outside the last too; an export under a different mask keeps
+/// the refusal ([`exports_under_different_guards_stay_a_conditional_export`]).
+/// Before, only the last export could be conditional; an earlier one failed
+/// with "a conditional export".
+#[test]
+fn a_conditional_pixel_export_discards_the_lanes_outside_its_guard() {
+    use super::super::container::SigElement;
+    let words = [
+        0x7E10_0280u32, // v_mov_b32 v8, 0
+        0x7E06_02F2,    // v_mov_b32 v3, 1.0
+        0x7C28_10F2,    // v_cmpx_gt_f32 exec_lo, 1.0, v8  (EXEC narrowed)
+        0xF800_100F,    // exp mrt0, v3, v3, v3, v3
+        0x0303_0303,
+        0xF800_181F, // exp mrt1, v3, v3, v3, v3 done vm
+        0x0303_0303,
+        S_ENDPGM,
+    ];
+    let native = NativeProgram {
+        stage: HwStage::Ps,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Ps {
+            inputs: vec![],
+            input_addr: 0,
+            db_shader_control: 0,
+            patches: vec![],
+        },
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = ir::build(&native.code, false, 16).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let target = |row: u32| SigElement {
+        name: "SV_Target".into(),
+        index: row,
+        kind: 16,
+        comp: 9,
+        interp: 0,
+        row: Some(row),
+        col: 0,
+        cols: 4,
+        usage: 0,
+        half: false,
+    };
+    INSPECT_OFFSETS.set(Some(|m| {
+        assert_eq!(
+            m.call_args("dx.op.discard").count(),
+            2,
+            "one discard before each guarded export"
+        );
+        assert_eq!(
+            m.call_args("dx.op.storeOutput.f32").count(),
+            8,
+            "both exports written, four channels each"
+        );
+    }));
+    lower(&Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![target(0), target(1)],
+        prims: vec![],
+        mesh_stride: 0,
+    })
+    .unwrap();
+    assert!(INSPECT_OFFSETS.get().is_none(), "the inspection hook did not fire");
+}
+
+/// Two exports under different EXEC masks: a lane the first export would
+/// discard can still be inside the second's, so the earlier export keeps the
+/// old refusal rather than lose that write ("a conditional export"). The
+/// fixture is the one above with a second, different compare (`lt` for `gt`)
+/// between the exports.
+#[test]
+fn exports_under_different_guards_stay_a_conditional_export() {
+    use super::super::container::SigElement;
+    let words = [
+        0x7E10_0280u32, // v_mov_b32 v8, 0
+        0x7E06_02F2,    // v_mov_b32 v3, 1.0
+        0x7C28_10F2,    // v_cmpx_gt_f32 exec_lo, 1.0, v8  (the first mask)
+        0xF800_100F,    // exp mrt0, v3, v3, v3, v3
+        0x0303_0303,
+        0x7C22_10F2, // v_cmpx_lt_f32 exec_lo, 1.0, v8  (a different mask)
+        0xF800_181F, // exp mrt1, v3, v3, v3, v3 done vm
+        0x0303_0303,
+        S_ENDPGM,
+    ];
+    let native = NativeProgram {
+        stage: HwStage::Ps,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Ps {
+            inputs: vec![],
+            input_addr: 0,
+            db_shader_control: 0,
+            patches: vec![],
+        },
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = ir::build(&native.code, false, 16).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let target = |row: u32| SigElement {
+        name: "SV_Target".into(),
+        index: row,
+        kind: 16,
+        comp: 9,
+        interp: 0,
+        row: Some(row),
+        col: 0,
+        cols: 4,
+        usage: 0,
+        half: false,
+    };
+    match lower(&Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![target(0), target(1)],
+        prims: vec![],
+        mesh_stride: 0,
+    }) {
+        Err(crate::ShaderError::Unsupported { what, .. }) => {
+            assert_eq!(what, "a conditional export")
+        }
+        Err(error) => panic!("{error}"),
+        Ok(_) => panic!("two masks lowered"),
+    }
+}
+
+/// The `!e.done` exemption: an unguarded export followed by a guarded last
+/// one (`done`) is safe. The last export writes under the narrowed EXEC and
+/// nothing follows it that a lane outside the guard could lose, so it keeps
+/// its own mask. The refusal for a guarded export with a different mask
+/// elsewhere must not apply to it: without the exemption this pair is
+/// refused ("a conditional export").
+#[test]
+fn an_unguarded_export_then_a_guarded_last_one_lowers() {
+    use super::super::container::SigElement;
+    let words = [
+        0x7E10_0280u32, // v_mov_b32 v8, 0
+        0x7E06_02F2,    // v_mov_b32 v3, 1.0
+        0xF800_100F,    // exp mrt0, v3, v3, v3, v3  (unguarded)
+        0x0303_0303,
+        0x7C28_10F2, // v_cmpx_gt_f32 exec_lo, 1.0, v8  (EXEC narrowed)
+        0xF800_181F, // exp mrt1, v3, v3, v3, v3 done vm  (guarded, last)
+        0x0303_0303,
+        S_ENDPGM,
+    ];
+    let native = NativeProgram {
+        stage: HwStage::Ps,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Ps {
+            inputs: vec![],
+            input_addr: 0,
+            db_shader_control: 0,
+            patches: vec![],
+        },
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = ir::build(&native.code, false, 16).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let target = |row: u32| SigElement {
+        name: "SV_Target".into(),
+        index: row,
+        kind: 16,
+        comp: 9,
+        interp: 0,
+        row: Some(row),
+        col: 0,
+        cols: 4,
+        usage: 0,
+        half: false,
+    };
+    INSPECT_OFFSETS.set(Some(|m| {
+        assert_eq!(
+            m.call_args("dx.op.discard").count(),
+            1,
+            "only the guarded export discards the lanes outside its mask"
+        );
+        assert_eq!(
+            m.call_args("dx.op.storeOutput.f32").count(),
+            8,
+            "both exports written, four channels each"
+        );
+    }));
+    lower(&Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![target(0), target(1)],
+        prims: vec![],
+        mesh_stride: 0,
+    })
+    .unwrap();
+    assert!(INSPECT_OFFSETS.get().is_none(), "the inspection hook did not fire");
 }
 
 #[test]
@@ -1647,4 +2400,182 @@ fn a_panicking_translation_puts_the_first_half_switch_back() {
     assert!(caught.is_err());
     assert!(inside.get(), "the switch was not on inside");
     assert!(!super::FIRST_HALF_PAIRS.with(|on| on.get()));
+}
+
+/// A one-wave mesh program: entry -> D (the counts 3 and 1, and the branch
+/// only thread 0 takes) -> the allocation request or a side block -> the
+/// body of `emit::tests::triangle_mesh_to(4.0)` (every lane exports vertex
+/// `lane` and primitive `1 << 10 | 2 << 20`). With `request` false the
+/// request block moves s2 instead of the `s_sendmsg`: a shape the plan does
+/// not prove.
+fn mesh_program(request: bool) -> Vec<u32> {
+    use crate::fold::{Asm, int, sgpr};
+    // The body of `emit::tests::triangle_mesh_to`: v1 = the lane, positions
+    // from its two low bits, `exp prim` and `exp pos0`, `s_endpgm`.
+    const BODY: [u32; 21] = [
+        0xD765_0001, 0x0001_00C1, // v_mbcnt_lo_u32_b32 v1, -1, 0
+        0x3604_0281, // v_and_b32 v2, 1, v1
+        0x3606_0282, // v_and_b32 v3, 2, v1
+        0x7E04_0D02, // v_cvt_f32_u32 v2, v2
+        0x7E06_0D03, // v_cvt_f32_u32 v3, v3
+        0x1008_04FF, 0x4080_0000, // v_mul_f32 v4, 4.0, v2
+        0x0608_08F3, // v_add_f32 v4, -1.0, v4
+        0x100A_06FF, 0x4000_0000, // v_mul_f32 v5, 2.0, v3
+        0x060A_0AF3, // v_add_f32 v5, -1.0, v5
+        0x7E0C_02F0, // v_mov_b32 v6, 0.5
+        0x7E0E_02F2, // v_mov_b32 v7, 1.0
+        0x7E12_02FF, 1 << 10 | 2 << 20, // v_mov_b32 v9, the primitive
+        0xF800_0941, 0x0000_0009, // exp prim v9, off, off, off done
+        0xF800_08CF, 0x0706_0504, // exp pos0 v4, v5, v6, v7 done
+        0xBF81_0000, // s_endpgm
+    ];
+    let mut a = Asm::default();
+    let mut fix: Vec<(usize, usize)> = Vec::new();
+    let jump = |a: &mut Asm, fix: &mut Vec<(usize, usize)>, name: &str, target: usize| {
+        fix.push((a.words.len(), target));
+        a.sopp(name, 0);
+    };
+    // 0: the entry, to D.
+    jump(&mut a, &mut fix, "s_branch", 1);
+    // D: the counts and the branch only thread 0 takes.
+    a.sop1("s_mov_b32", 0, int(3));
+    a.sop1("s_mov_b32", 1, int(1));
+    a.sop2("s_lshl_b32", 1, sgpr(1), int(12));
+    a.sop2("s_or_b32", ir::M0, sgpr(0), sgpr(1));
+    a.sopc("s_cmp_eq_u32", sgpr(0), int(3));
+    // 6: to the request at 8 (the side block at 7 goes to the body at 9).
+    jump(&mut a, &mut fix, "s_cbranch_scc1", 8);
+    jump(&mut a, &mut fix, "s_branch", 9);
+    // 8: the request, or a move that leaves the shape unproven.
+    if request {
+        a.sopp("s_sendmsg", 9);
+    } else {
+        a.sop1("s_mov_b32", 2, int(0));
+    }
+    a.words.extend_from_slice(&BODY);
+    for (at, target) in fix {
+        let imm = (target as i64 - (at as i64 + 1)) as u16;
+        a.words[at] = (a.words[at] & 0xFFFF_0000) | u32::from(imm);
+    }
+    a.words
+}
+
+/// Lowers a mesh program with the declared maxima `max_vertices` and
+/// `max_primitives` and the position the body exports.
+fn lower_mesh(
+    words: &[u32],
+    max_vertices: u32,
+    max_primitives: u32,
+) -> Result<Lowered, crate::ShaderError> {
+    use super::super::container::SigElement;
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let native = NativeProgram {
+        stage: HwStage::Ms,
+        wave64: false,
+        vgprs: 10,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Ms(crate::native::MeshIo {
+            outputs: vec![],
+            clip_cntl: 0,
+            threads: 32,
+            max_vertices,
+            max_primitives,
+            topology: 2,
+            lds_bytes: 0,
+        }),
+        code,
+    };
+    let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+    let io = io::raise(&p, &native).unwrap();
+    let position = SigElement {
+        name: "SV_Position".into(),
+        index: 0,
+        kind: 3,
+        comp: 9,
+        interp: 0,
+        row: Some(0),
+        col: 0,
+        cols: 4,
+        usage: 0xF,
+        half: false,
+    };
+    lower(&Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![position],
+        prims: vec![],
+        mesh_stride: 32,
+    })
+}
+
+/// The declared maxima, as the prologue tells them. A dx.op call's first
+/// argument is its opcode (`168` here), as every DXIL call's is.
+fn expect_the_maxima(m: &super::super::bitcode::Module) {
+    let calls: Vec<_> = m.call_args("dx.op.setMeshOutputCounts").collect();
+    assert_eq!(calls.len(), 1, "one call of the counts");
+    assert_eq!(m.int_value(calls[0][0]), Some(168), "the call's DXIL opcode");
+    assert_eq!(m.int_value(calls[0][1]), Some(16), "the declared vertex maximum");
+    assert_eq!(m.int_value(calls[0][2]), Some(8), "the declared primitive maximum");
+}
+
+/// The program's own counts (3 vertices, 1 primitive), clamped to 16 and 8.
+fn expect_the_programs_counts(m: &super::super::bitcode::Module) {
+    use super::super::bitcode::V;
+    let calls: Vec<_> = m.call_args("dx.op.setMeshOutputCounts").collect();
+    assert_eq!(calls.len(), 1, "one call of the counts");
+    assert_eq!(m.int_value(calls[0][0]), Some(168), "the call's DXIL opcode");
+    let count = |arg: V, want: i64, max: i64| match m.select_operands(arg) {
+        Some((_, own, top)) => {
+            assert_eq!(m.int_value(top), Some(max), "clamped to the declared maximum");
+            assert_ne!(m.int_value(own), Some(max), "the program's own count, not the maximum");
+            assert!(
+                m.int_value(own).is_none() || m.int_value(own) == Some(want),
+                "the program's own count: {:?}",
+                m.int_value(own)
+            );
+        }
+        None => assert_ne!(m.int_value(arg), Some(max), "the program's own count, not the maximum"),
+    };
+    count(calls[0][1], 3, 16);
+    count(calls[0][2], 1, 8);
+}
+
+/// `LVINUX_MESH_EXACT=1`: a proven shape tells the host the counts the
+/// program made for itself (3 vertices, 1 primitive), clamped to the
+/// declared maxima, instead of the maxima.
+#[test]
+fn mesh_exact_tells_the_host_the_programs_own_counts() {
+    super::super::meshexact::with_mesh_exact(true, || {
+        INSPECT_OFFSETS.set(Some(expect_the_programs_counts));
+        lower_mesh(&mesh_program(true), 16, 8).unwrap();
+        assert!(INSPECT_OFFSETS.get().is_none(), "the inspection hook did not fire");
+    });
+}
+
+/// A mesh program whose shape the plan does not prove (no allocation
+/// request) keeps the declared maxima, with the switch on.
+#[test]
+fn an_unproven_mesh_shape_keeps_the_declared_maxima() {
+    super::super::meshexact::with_mesh_exact(true, || {
+        INSPECT_OFFSETS.set(Some(expect_the_maxima));
+        lower_mesh(&mesh_program(false), 16, 8).unwrap();
+        assert!(INSPECT_OFFSETS.get().is_none(), "the inspection hook did not fire");
+    });
+}
+
+/// Without the switch, a proven shape keeps the maxima too.
+#[test]
+fn mesh_exact_off_keeps_the_declared_maxima() {
+    super::super::meshexact::with_mesh_exact(false, || {
+        INSPECT_OFFSETS.set(Some(expect_the_maxima));
+        lower_mesh(&mesh_program(true), 16, 8).unwrap();
+        assert!(INSPECT_OFFSETS.get().is_none(), "the inspection hook did not fire");
+    });
 }

@@ -256,7 +256,8 @@ pub(crate) unsafe fn changed(title: *const u8, seen: *mut u8, records: usize, bi
 /// What [`merge`] did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Merged {
-    /// Blocks of 32 bytes in which the card's bytes were new.
+    /// Blocks of 32 bytes in which the card's bytes were new (a dword only
+    /// partly in the stretch counts the block it lies in, not its bytes).
     pub(crate) new: u64,
     /// Dwords stored in title memory.
     pub(crate) dwords: u64,
@@ -283,6 +284,13 @@ pub(crate) struct Merged {
 pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: usize, take: bool) -> Merged {
     let mut out = Merged { there: true, ..Merged::default() };
     let mut at = 0;
+    // The 32-byte blocks (`Merged::new`'s unit) a byte path found a new byte
+    // in, one bit each: a stretch lies in one 4 KiB page, so a block's number
+    // in it is its address / 32 mod 128. A byte path's byte is of a dword
+    // only partly in the stretch, and its block can be one a block pass saw
+    // the rest of (or the part beside it): `counted` has the blocks the
+    // passes counted, and a block in both is one block.
+    let (mut partial, mut counted) = (0u128, 0u128);
     while at < len {
         let address = title.addr() + at;
         let left = len - at;
@@ -293,7 +301,7 @@ pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: u
                 let byte = now.add(at).read_volatile();
                 let mut there = 0u8;
                 if byte != held.add(at).read() {
-                    out.new += 1;
+                    partial |= 1u128 << ((address >> 5) & 127);
                     let mut ok = copy(&mut there, title.add(at), 1);
                     if ok && there != byte {
                         ok = copy(title.add(at), &byte, 1);
@@ -322,6 +330,8 @@ pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: u
                 std::ptr::copy_nonoverlapping(held.add(at), old.as_mut_ptr().add(into), n);
                 let stuck = lvinux_safe_merge(title.wrapping_add(at).wrapping_sub(into), new.as_ptr(), old.as_mut_ptr(), 1, &mut counts);
                 out.there &= stuck == 0;
+                let block = title.addr().wrapping_add(at).wrapping_sub(into);
+                counted |= u128::from(counts[0] != 0) << ((block >> 5) & 127);
                 let from = if stuck != 0 && take { new.as_ptr() } else { old.as_ptr() };
                 std::ptr::copy_nonoverlapping(from.add(into), held.add(at), n);
             }
@@ -343,6 +353,9 @@ pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: u
         out.new += counts[0];
         out.dwords += counts[1];
     }
+    // A byte path's block that the block passes beside it did not count is
+    // one more block; one they counted is already in `out.new`.
+    out.new += u64::from((partial & !counted).count_ones());
     out
 }
 
@@ -676,6 +689,59 @@ mod tests {
             let again = unsafe { merge(pages.0.add(from), now.as_ptr(), held.as_mut_ptr(), n, false) };
             assert_eq!(again, Merged { new: 0, dwords: 0, there: true });
         }
+    }
+
+    /// A dword only partly in the stretch counts the one 32-byte block it
+    /// lies in, however many of its bytes are new: `Merged::new` is blocks
+    /// (32 bytes each), as `land`'s `NEW_BLOCKS` reads it. A byte at each end
+    /// of a stretch counts once where both lie in one block and twice where
+    /// they do not.
+    #[test]
+    fn a_partial_dword_counts_one_block() {
+        assert!(on());
+        let pages = Pages::new(1 << 12);
+        for (len, changed) in [(1usize, 0usize), (1, 1), (3, 1), (3, 3), (4, 1)] {
+            let was = [0u8; 4];
+            let mut now = was;
+            for byte in &mut now[..changed] {
+                *byte = 0x5A;
+            }
+            let mut held = was;
+            // SAFETY: inside the allocation and the arrays.
+            let done = unsafe {
+                std::ptr::write_bytes(pages.0, 0, 4);
+                merge(pages.0, now.as_ptr(), held.as_mut_ptr(), len, false)
+            };
+            assert_eq!(done.new, u64::from(changed > 0), "len {len}, {changed} new bytes");
+        }
+        // 32-byte aligned, len 5, new bytes at offsets 0 and 4: one block,
+        // though the sub-block pass and the byte path are two.
+        let was = [0u8; 8];
+        let mut now = was;
+        now[0] = 0x5A;
+        now[4] = 0x5A;
+        let mut held = was;
+        // SAFETY: inside the allocation and the arrays.
+        let done = unsafe {
+            std::ptr::write_bytes(pages.0, 0, 8);
+            merge(pages.0, now.as_ptr(), held.as_mut_ptr(), 5, false)
+        };
+        assert_eq!(done.new, 1, "the two ends share a block");
+        assert_eq!(held, now);
+        // Not 4-byte aligned, len 40, new bytes at the first and the last: the
+        // head dword lies in one block and the tail dword in the next.
+        let was = [0u8; 40];
+        let mut now = was;
+        now[0] = 0x5A;
+        now[39] = 0x5A;
+        let mut held = was;
+        // SAFETY: inside the allocation and the arrays.
+        let done = unsafe {
+            std::ptr::write_bytes(pages.0, 0, 64);
+            merge(pages.0.add(1), now.as_ptr(), held.as_mut_ptr(), 40, false)
+        };
+        assert_eq!(done.new, 2, "the two ends lie in different blocks");
+        assert_eq!(held, now);
     }
 
     /// Title memory that is not there: what the card wrote stays to be

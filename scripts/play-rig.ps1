@@ -65,6 +65,8 @@ param(
 )
 $ErrorActionPreference = 'Continue'
 $repo = Split-Path $PSScriptRoot -Parent
+. (Join-Path $PSScriptRoot 'crash-record.ps1')
+. (Join-Path $PSScriptRoot 'rig-rules.ps1')
 $vhome = if ($env:LVINUX_HOME) { $env:LVINUX_HOME } else { Join-Path $env:LOCALAPPDATA 'lvinux' }
 New-Item -ItemType Directory -Force $vhome | Out-Null
 $stateFile = Join-Path $vhome 'rig-launcher.json'
@@ -79,6 +81,9 @@ $CommitComfortGB = 32
 $CommitTightGB = 26
 # What DLSS frame generation takes of the card's memory (play.rs: "1.5 to 2 GB"), plus a margin.
 $FrameGenVramMB = 2300
+# The smallest card the reserve below is sized for: a fifth of 12 GB is the 2.3 GB above. On a
+# smaller card the reserve comes up short, so frame generation stays off unless -FrameGen asks.
+# $FrameGenMinVramMB and the comparison live in rig-rules.ps1 (shared with the tests).
 
 Add-Type -TypeDefinition @'
 using System;
@@ -226,9 +231,13 @@ function Get-Rig([string]$gameExe, [string]$lvinuxExe) {
             }
         }
     }
-    $generation = if ($gpu.Name -match 'RTX\s*(\d{2})\d{2}') { [int]$Matches[1] } else { 0 }
+    # The layer's own classifier (lvinux-gpu, streamline::rtx_generation), shared with its tests:
+    # workstation names ("Quadro RTX 6000", "RTX A4000", "RTX PRO ...") do not carry a series number.
+    $generation = Get-RtxGeneration $gpu.Name
 
-    $hags = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' -Name HwSchMode -ErrorAction SilentlyContinue).HwSchMode -eq 2
+    # Windows 11 defaults GPU scheduling on when the value is absent; play-gta6-framegen.ps1 already
+    # read it that way and this launcher now agrees (rig-rules.ps1 Test-HagsOn).
+    $hags = Test-HagsOn ((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' -Name HwSchMode -ErrorAction SilentlyContinue).HwSchMode) $build
 
     $sticks = @(Get-CimInstance Win32_PhysicalMemory)
     $ramSpeed = ($sticks | ForEach-Object { if ($_.ConfiguredClockSpeed) { $_.ConfiguredClockSpeed } else { $_.Speed } } | Measure-Object -Minimum).Minimum
@@ -290,10 +299,17 @@ function Get-Rig([string]$gameExe, [string]$lvinuxExe) {
 }
 
 # Every lvinux.exe, what it is (game: `play` / `run`; preload; warm: a pipeline worker or a warm run; other)
-# and whether it was left behind: a game without a window, or a preload or warm process whose parent is gone.
+# and whether it was left behind: an old game without a window, or a preload or warm process whose parent is
+# gone. A `play --preload` start is windowless while its own preload child runs (minutes on a first time) and
+# for a while after it, so a young game, or one with a live preload/warm child, is still starting, not left
+# behind (rig-rules.ps1 Test-GameLeftBehind): a second launcher must never offer to end a healthy start.
 function Get-LVInuxProcesses {
     $all = @(Get-CimInstance Win32_Process -Filter "Name='lvinux.exe'" -ErrorAction SilentlyContinue)
     $alive = @{}; foreach ($p in Get-Process -ErrorAction SilentlyContinue) { $alive[[int]$p.Id] = $p }
+    # Pass 1: what each process is, its window, its age, and whether its parent is still there. A live
+    # preload/warm child marks its parent (the game) as starting, wherever the parent falls in the list.
+    $info = @{}
+    $preloading = @{}
     foreach ($w in $all) {
         $cmd = [string]$w.CommandLine
         $kind = if ($cmd -match '\spreload(\s|$)') { 'preload' } elseif ($cmd -match '\swarm(\s|$)') { 'warm' } elseif ($cmd -match '\s(play|run)(\s|$)') { 'game' } else { 'other' }
@@ -303,11 +319,24 @@ function Get-LVInuxProcesses {
         $parent = $alive[[int]$w.ParentProcessId]
         $parentAlive = $false
         if ($parent -and $proc) { try { $parentAlive = $parent.StartTime -le $proc.StartTime } catch { $parentAlive = $true } }
-        $leftBehind = switch ($kind) { 'game' { -not $window } { $_ -in 'preload', 'warm' } { -not $parentAlive } default { $false } }
-        $state = if ($kind -eq 'game') { if ($window) { 'with a window' } else { 'no window (left behind)' } }
-                 elseif ($kind -in 'preload', 'warm') { if ($parentAlive) { 'its parent is still running' } else { 'its parent is gone (left behind)' } }
-                 else { 'not started by the launcher' }
-        [pscustomobject]@{ Id = [int]$w.ProcessId; Kind = $kind; CommitGB = if ($proc) { $proc.PrivateMemorySize64 / 1GB } else { 0 }; State = $state; LeftBehind = [bool]$leftBehind }
+        $age = 0.0
+        if ($proc) { try { $age = ((Get-Date) - $proc.StartTime).TotalSeconds } catch { } }
+        $info[[int]$w.ProcessId] = [pscustomobject]@{ Id = [int]$w.ProcessId; Kind = $kind; Proc = $proc; Window = $window; ParentAlive = $parentAlive; Age = $age }
+        if (($kind -in 'preload', 'warm') -and $parentAlive) { $preloading[[int]$w.ParentProcessId] = $true }
+    }
+    # Pass 2: classify.
+    foreach ($i in $info.Values) {
+        $leftBehind = switch ($i.Kind) {
+            'game' { Test-GameLeftBehind $i.Window $i.Age ($preloading.ContainsKey($i.Id)) }
+            { $_ -in 'preload', 'warm' } { -not $i.ParentAlive }
+            default { $false }
+        }
+        $state = if ($i.Kind -eq 'game') {
+                     if ($i.Window) { 'with a window' } elseif ($leftBehind) { 'no window (left behind)' } else { 'no window yet (still starting)' }
+                 } elseif ($i.Kind -in 'preload', 'warm') {
+                     if ($i.ParentAlive) { 'its parent is still running' } else { 'its parent is gone (left behind)' }
+                 } else { 'not started by the launcher' }
+        [pscustomobject]@{ Id = $i.Id; Kind = $i.Kind; CommitGB = if ($i.Proc) { $i.Proc.PrivateMemorySize64 / 1GB } else { 0 }; State = $state; LeftBehind = [bool]$leftBehind }
     }
 }
 
@@ -444,11 +473,16 @@ function Get-RigSettings($rig) {
     elseif ($rig.Gpu.Nvidia -and $rig.RtxGeneration -ge 20) { $o.Dlss = 'quality' }
     else { $o.Dlss = 'off'; $why.Add('DLSS off: no RTX card') }
 
-    # Frame generation: DLSS's on an RTX 40/50 with GPU scheduling on. 2x: what an RTX 40 does, and the least
+    # Frame generation: DLSS's on an RTX 40/50 with GPU scheduling on, and only on a card with the memory
+    # it needs (12 GB: the reserve below is sized for that). 2x: what an RTX 40 does, and the least
     # latency on an RTX 50. The layer is CPU-bound near 30 frames a second, so this is where smoothness comes from.
     if ($NoFrameGen) { $o.FrameGen = 0 }
     elseif ($FrameGen -ge 0) { $o.FrameGen = if ($FrameGen -eq 1) { 2 } else { $FrameGen } }
-    elseif ($o.Dlss -ne 'off' -and $rig.RtxGeneration -ge 40 -and $rig.Hags) { $o.FrameGen = 2 }
+    elseif ($o.Dlss -ne 'off' -and $rig.RtxGeneration -ge 40 -and $rig.Hags -and
+        (Test-FrameGenVram $rig.Gpu.VramMB)) { $o.FrameGen = 2 }
+    elseif ($o.Dlss -ne 'off' -and $rig.RtxGeneration -ge 40 -and $rig.Hags) {
+        $why.Add(("frame generation off: a {0:N0} GB card, under the {1:N0} GB its reserve is sized for" -f ($rig.Gpu.VramMB / 1024), ($FrameGenMinVramMB / 1024)))
+    }
     if ($o.FrameGen -ge 2) {
         $why.Add(("DLSS frame generation {0}x: RTX {1} with GPU scheduling on; the layer renders near 30 fps, shown {2}" -f $o.FrameGen, $rig.RtxGeneration, $(if ($o.FrameGen -eq 2) { 'near 60' } else { 'more' })))
         # The launcher keeps a fifth of the card's budget out of the texture pool for frame generation, sized for a
@@ -525,23 +559,18 @@ function Get-RunSummary([string]$path) {
             if ($ms -ge 8.0) { $windows.Add(1000.0 / $ms) }
         }
         if ($line -match 'available_commit_mib=(\d+)') { $v = [int]$Matches[1]; if ($null -eq $minCommit -or $v -lt $minCommit) { $minCommit = $v } }
-        if ($line -match 'host memory pressure') { $pressure++ }
-        if ($line -match '0x8007000E') { $oom++ }
+        # "host memory pressure cleared" is the end of an episode, not another one.
+        if ($line -match 'host memory pressure' -and $line -notmatch 'cleared') { $pressure++ }
+        # The recovered upload-buffer line carries the same code (host.rs, "was made once the
+        # spares were freed"); only a line the run did not recover from is out-of-memory.
+        if ($line -match '0x8007000E' -and $line -notmatch 'was made once the spares were freed') { $oom++ }
         if ($line -match '^\S+\s+ERROR\s') { $errors++; if (-not $firstError) { $firstError = $line } }
         if ($line -match 'title suspended; ending the title|window closed: suspending the title') { $ended = $true }
     }
     $sorted = @($windows | Sort-Object)
     $pick = { param($q) if ($sorted.Count) { $sorted[[math]::Min($sorted.Count - 1, [math]::Floor($q * $sorted.Count))] } else { $null } }
-    $crash = $null
-    if ($path -match '-(\d+)\.log$') {
-        $procId = $Matches[1]
-        foreach ($file in Get-ChildItem (Join-Path $vhome 'data\*\crashes.log') -ErrorAction SilentlyContinue) {
-            $text = Get-Content -LiteralPath $file.FullName
-            for ($i = 0; $i -lt $text.Count; $i++) {
-                if ($text[$i] -match "^unix time \d+, process $procId\s*$" -and $i + 1 -lt $text.Count) { $crash = $text[$i + 1] }
-            }
-        }
-    }
+    # A play-named log joins by pid; a foxhound-named one takes the newest record (crash-record.ps1).
+    $crash = Get-LvinuxCrashRecord -LogPath $path -LvinuxHome $vhome
     [pscustomobject]@{
         Log = Split-Path $path -Leaf
         Seconds = if ($first -and $last) { [int]($last - $first).TotalSeconds } else { 0 }
@@ -679,9 +708,10 @@ function Show-Compare {
 }
 
 # What the preload has finished so far, by lvinux.exe's own list (one line per pipeline made).
+# The cache root is the runtime's: LVINUX_CACHE_DIR, else lvinux.toml's [paths] cache_dir, else
+# <LVINUX_HOME>\cache (crash-record.ps1 Get-LvinuxCacheDir, as the runtime resolves it).
 function Get-PreloadDoneCount {
-    $cache = if ($env:LVINUX_CACHE_DIR) { $env:LVINUX_CACHE_DIR } else { Join-Path $vhome 'cache' }
-    $file = Join-Path $cache 'pipelines\warm-done.txt'
+    $file = Join-Path (Get-LvinuxCacheDir $vhome) 'pipelines\warm-done.txt'
     if (-not (Test-Path -LiteralPath $file)) { return 0 }
     $n = 0
     foreach ($l in [IO.File]::ReadLines($file)) { if ($l.Trim()) { $n++ } }
@@ -715,8 +745,10 @@ $candidates = @()
 if ($Exe) { $candidates += $Exe }
 if ($env:LVINUX_GAME_DIR) { $candidates += (Join-Path $env:LVINUX_GAME_DIR 'game_scarlett_master.exe') }
 if ($state.PSObject.Properties['exe']) { $candidates += $state.exe }
-$toml = Join-Path $repo 'lvinux.toml'
-if ((Test-Path -LiteralPath $toml) -and ((Get-Content -LiteralPath $toml -Raw) -match "(?m)^\s*game_dir\s*=\s*['""]([^'""]+)['""]")) { $candidates += (Join-Path $Matches[1] 'game_scarlett_master.exe') }
+# lvinux.toml's game_dir, from the same file and with the same precedence as the runtime
+# (LVINUX_CONFIG, else the repository's lvinux.toml: crash-record.ps1 Get-LvinuxTomlValue).
+$tomlGameDir = Get-LvinuxTomlValue 'game_dir'
+if ($tomlGameDir) { $candidates += (Join-Path $tomlGameDir 'game_scarlett_master.exe') }
 foreach ($c in $candidates) {
     if ($c -and (Test-Path -LiteralPath $c -PathType Container)) { $c = Join-Path $c 'game_scarlett_master.exe' }
     if ($c -and (Test-Path -LiteralPath $c -PathType Leaf)) { $game = (Resolve-Path -LiteralPath $c).Path; break }
@@ -889,14 +921,36 @@ if ($Watch) {
 }
 Write-Host ''
 Write-Host 'Starting. F1 in the game: settings; F3: the stats panel.' -ForegroundColor Cyan
-& $runner @playArgs 2>&1 | ForEach-Object {
-    $line = "$_"
-    if ($line -match '^Shaders preloaded in') { $preloadOk = $true }
-    $line
-}
+# The runtime reads ./lvinux.toml from its working directory (crates/lvinux-core/src/config.rs:53).
+# Run it from the repository, as play.ps1 and play-foxhound.ps1 do, so its config is the file this
+# launcher reads and crash-record.ps1 finds the records where the runtime writes them.
+Push-Location -LiteralPath $repo
+try {
+    & $runner @playArgs 2>&1 | ForEach-Object {
+        $line = "$_"
+        if ($line -match '^Shaders preloaded in') { $preloadOk = $true }
+        $line
+    }
+} finally { Pop-Location }
 $code = $LASTEXITCODE
-# A restart from the F1 menu (or the first start's warm-up) is a new lvinux.exe: wait for it as well.
-while (@(Get-Process lvinux -ErrorAction SilentlyContinue | Where-Object { try { $_.Path -eq $runner } catch { $false } }).Count) { Start-Sleep -Seconds 2 }
+# A restart from the F1 menu (or the first start's warm-up) is a new lvinux.exe: wait for it as
+# well, but not forever: a preload or warm run left behind from the same lvinux.exe would block the
+# summary otherwise. A restarted game gets half an hour.
+$restartAt = Get-Date
+$restartLimit = 1800
+$nextProgress = 60
+while (@(Get-Process lvinux -ErrorAction SilentlyContinue | Where-Object { try { $_.Path -eq $runner } catch { $false } }).Count) {
+    $waited = ((Get-Date) - $restartAt).TotalSeconds
+    if ($waited -ge $restartLimit) {
+        [void]$sync.Notes.Add(("a lvinux.exe from this run was still running {0:N0} min after play returned: the wait ended there; its log is not in this summary" -f ($waited / 60)))
+        break
+    }
+    if ($waited -ge $nextProgress) {
+        Write-Host ("  waiting for the restarted lvinux.exe to end ({0:N0} s so far, stopping the wait at {1:N0} min)..." -f $waited, ($restartLimit / 60))
+        $nextProgress += 60
+    }
+    Start-Sleep -Seconds 2
+}
 $sync.Stop = $true
 [void]$ps.EndInvoke($handle)
 # The watcher runs in a runspace of its own; an error there would otherwise go unseen.

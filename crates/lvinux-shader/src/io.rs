@@ -218,11 +218,21 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
             ];
             for i in inputs {
                 for channel in (0..4).filter(|c| i.mask >> c & 1 != 0) {
+                    // The fetch shader loads channel k into VGPR + k. The
+                    // sum is u16 so a register past the last one cannot
+                    // wrap (V(253) channel 3 would become V(0), the vertex
+                    // id); it must be a VGPR the program has.
+                    let vgpr = u16::from(i.vgpr) + u16::from(channel);
+                    if vgpr >= native.vgprs || vgpr > 255 {
+                        return Err(ShaderError::Malformed(
+                            "a vertex input register outside the program's VGPRs",
+                        ));
+                    }
                     let input = Input::Attribute {
                         row: i.row,
                         channel,
                     };
-                    loaded.push((Reg::V(u16::from(i.vgpr + channel)), input));
+                    loaded.push((Reg::V(vgpr), input));
                 }
             }
             (loaded, &[][..], &outputs[..])
@@ -430,6 +440,10 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                         t @ 0..=7 => Target::Color(t),
                         8 => Target::Depth,
                         9 => Target::Null,
+                        // POS0-3, and POS4 on GFX10+ (`ET_POS4`); the
+                        // 32..=63 form below is PARAM0-31, so a 16 here is
+                        // a position export, not a parameter. `emit` refuses
+                        // the exports a signature cannot carry.
                         t @ 12..=16 => Target::Position(t - 12),
                         20 => Target::Primitive,
                         32 if params.is_empty() => Target::Unread,
@@ -653,7 +667,7 @@ impl Halves<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::native::ExportPatch;
+    use crate::native::{ExportPatch, VsInput};
 
     const S_ENDPGM: u32 = 0xBF81_0000;
 
@@ -674,6 +688,27 @@ mod tests {
                 input_addr,
                 db_shader_control: 0,
                 patches: Vec::<ExportPatch>::new(),
+            },
+            code: vec![],
+        }
+    }
+
+    /// `exp <target>, off, off, off, off done`.
+    fn exp(target: u32) -> [u32; 2] {
+        [0xF800_0800 | (target << 4), 0]
+    }
+
+    /// A vertex program with no vertex inputs and no stage parameters.
+    fn empty_vs() -> NativeProgram {
+        NativeProgram {
+            stage: HwStage::Vs,
+            wave64: false,
+            vgprs: 256,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Vs {
+                inputs: vec![],
+                outputs: vec![],
             },
             code: vec![],
         }
@@ -735,6 +770,85 @@ mod tests {
             (Target::Color(0), true, false)
         );
         assert_eq!(e.values[0], p.blocks[0].insts[1].write(Reg::V(2)));
+    }
+
+    #[test]
+    fn position_exports_12_to_16_map_by_the_number() {
+        // EXP target 12-15 are POS0-3 and 16 is POS4 on GFX10+ (LLVM
+        // SIDefines.h `ET_POS4`); the console compiler's parameter exports
+        // are the 32..=63 form (a stage-data entry), so 16 is no parameter.
+        // `emit/lower.rs` refuses POS3 and POS4 alike, as "clip, cull or
+        // point-size exports".
+        let vs = empty_vs();
+        for target in 12..=16 {
+            let [a, b] = exp(target);
+            let p = program(&[a, b, S_ENDPGM]);
+            let io = raise(&p, &vs).unwrap();
+            assert_eq!(
+                io.exports[0].target,
+                Target::Position((target - 12) as u8)
+            );
+        }
+    }
+
+    #[test]
+    fn unlisted_export_targets_are_refused_and_the_null_export_is_kept() {
+        // Target 9 is the null export: it stays in `Io::exports` as
+        // `Target::Null` for `emit` to drop. 10 and 11 sit in the POS0-3
+        // gap (10 is no position: POS0-3 are 12-15, POS4 is 16), and 17-19
+        // and 21-31 name nothing (parameters are the 32..=63 form), so each
+        // is an `Unsupported` refusal rather than a silent drop.
+        let vs = empty_vs();
+        let [a, b] = exp(9);
+        let io = raise(&program(&[a, b, S_ENDPGM]), &vs).unwrap();
+        assert_eq!(io.exports[0].target, Target::Null);
+        for target in [10u32, 17, 21] {
+            let [a, b] = exp(target);
+            let got = raise(&program(&[a, b, S_ENDPGM]), &vs).map(|io| io.exports[0].target);
+            assert_eq!(
+                got,
+                Err(ShaderError::Unsupported { offset: 0, what: "an export target" }),
+                "EXP target {target} was not refused"
+            );
+        }
+    }
+
+    #[test]
+    fn a_vertex_input_register_outside_the_program_is_refused() {
+        // The fetch shader loads channel k into `vgpr + k`. 253 + 3 is
+        // 256: a u8 would wrap it to V(0), the vertex id, so the sum is
+        // taken wide and refused.
+        let vs = |vgpr: u8, mask: u8, vgprs: u16| NativeProgram {
+            stage: HwStage::Vs,
+            wave64: false,
+            vgprs,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Vs {
+                inputs: vec![VsInput {
+                    usage: Usage::Generic,
+                    row: 0,
+                    mask,
+                    vgpr,
+                }],
+                outputs: vec![],
+            },
+            code: vec![],
+        };
+        let p = program(&[S_ENDPGM]);
+        let err = raise(&p, &vs(253, 0b1000, 256)).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                ShaderError::Malformed(what)
+                    if *what == "a vertex input register outside the program's VGPRs"
+            ),
+            "{err:?}"
+        );
+        // 252 + 3 = V(255), the last register, is accepted.
+        assert!(raise(&p, &vs(252, 0b1000, 256)).is_ok());
+        // A register the program does not declare is refused as well.
+        assert!(raise(&p, &vs(8, 0b1, 8)).is_err());
     }
 
     #[test]

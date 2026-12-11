@@ -467,15 +467,29 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
 /// Mouse look for a title that reads only the gamepad: the captured mouse's
 /// motion becomes the stand-in pad's right stick, its left and right buttons
 /// the right and left triggers. Needs `LVINUX_MOUSE_CAPTURE=1`.
-/// `LVINUX_MOUSE_STICK=0` turns it off; `LVINUX_MOUSE_SENS` is the stick
-/// per pixel moved in one poll (default 0.06), `LVINUX_MOUSE_FLOOR` the
-/// least push once the mouse moves, above the title's dead zone (default
-/// 0.25); `LVINUX_MOUSE_INVERT_Y=1` inverts up and down.
+/// `LVINUX_MOUSE_STICK=0` turns it off; `LVINUX_MOUSE_STICK_SENS` is the
+/// stick per pixel moved in one poll (default 0.06), with
+/// `LVINUX_MOUSE_SENS` — this knob's name before the native mouse took it —
+/// as the fallback; `LVINUX_MOUSE_FLOOR` the least push once the mouse moves,
+/// above the title's dead zone (default 0.25); `LVINUX_MOUSE_INVERT_Y=1`
+/// inverts up and down. The native mouse path has its own
+/// `LVINUX_MOUSE_SENS` (0.0015, clamped to 0.00005..=0.05): the two are
+/// different quantities and no longer share a name.
 struct LookConfig {
     on: bool,
     sens: f32,
     floor: f32,
     invert_y: bool,
+}
+
+/// The stick's per-pixel sensitivity: `LVINUX_MOUSE_STICK_SENS`, or the
+/// older `LVINUX_MOUSE_SENS` when that is unset; finite, non-negative.
+fn stick_sensitivity(asked: Option<String>) -> f32 {
+    asked
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.06)
+        .max(0.0)
 }
 
 static LOOK: LazyLock<LookConfig> = LazyLock::new(|| {
@@ -484,7 +498,11 @@ static LOOK: LazyLock<LookConfig> = LazyLock::new(|| {
     };
     LookConfig {
         on: std::env::var_os("LVINUX_MOUSE_STICK").is_none_or(|v| v != "0"),
-        sens: num("LVINUX_MOUSE_SENS", 0.06).max(0.0),
+        sens: stick_sensitivity(
+            std::env::var("LVINUX_MOUSE_STICK_SENS")
+                .ok()
+                .or_else(|| std::env::var("LVINUX_MOUSE_SENS").ok()),
+        ),
         floor: num("LVINUX_MOUSE_FLOOR", 0.25).clamp(0.0, 0.95),
         invert_y: std::env::var_os("LVINUX_MOUSE_INVERT_Y").is_some_and(|v| v == "1"),
     }
@@ -1432,6 +1450,12 @@ extern "system" fn register_device(
     out: *mut u64,
 ) -> HRESULT {
     let Some(callback) = callback else {
+        // The token names what was registered; a refusal registers nothing,
+        // so it is zero even though the call fails.
+        if !out.is_null() {
+            // SAFETY: checked non-null.
+            unsafe { out.write(0) };
+        }
         return E_INVALIDARG;
     };
     let hub = hub(this);
@@ -3069,10 +3093,34 @@ fn take_mouse_delta_at(block_addr: usize, now_us: u64) -> (i32, i32) {
     (dx, dy)
 }
 
+/// Whether `hwnd` may be the process's raw-mouse target.
+///
+/// `RegisterRawInputDevices` keeps one target per device class for the whole
+/// process: a second window that registers takes the mouse input away from
+/// the first, so a child, an owned window, or one that is not shown yet must
+/// not register. `WM_SETFOCUS` calls [`register_raw_mouse`] again, which
+/// gives the registration back to the window the user is on.
+#[cfg(any(windows, test))]
+fn raw_mouse_target_allowed(top_level: bool, visible: bool) -> bool {
+    top_level && visible
+}
+
 #[cfg(windows)]
 pub fn register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) {
     use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetParent, IsWindowVisible};
     if !native_mouse_enabled() || hwnd.is_null() {
+        return;
+    }
+    // SAFETY: both take a window handle; a null or stale one is tolerated.
+    let (top_level, visible) =
+        unsafe { (GetParent(hwnd).is_null(), IsWindowVisible(hwnd) != 0) };
+    if !raw_mouse_target_allowed(top_level, visible) {
+        tracing::debug!(
+            top_level,
+            visible,
+            "raw mouse: not this window; it would take the registration"
+        );
         return;
     }
     GAME_HWND.store(hwnd as usize, Ordering::Relaxed);
@@ -3695,15 +3743,20 @@ mod host {
                 use std::sync::atomic::{AtomicU8, Ordering};
                 static SAID: AtomicU8 = AtomicU8::new(0);
                 if SAID.load(Ordering::Relaxed) & (1 << slot) == 0 {
-                    let system = unsafe { XInputGetState(slot as u32, &mut state) };
+                    // The log asks the system XInput too; its answer goes in
+                    // a buffer of its own, or it would overwrite the state
+                    // the shim (or the poll below) put in `state`.
+                    let mut system_state = XINPUT_STATE::default();
+                    let system = unsafe { XInputGetState(slot as u32, &mut system_state) };
                     SAID.fetch_or(1 << slot, Ordering::Relaxed);
                     if through_shim || system == 0 {
+                        let logged = if through_shim { &state } else { &system_state };
                         tracing::info!(
                             slot,
                             through = if through_shim { "Microsoft GameInput's XInput" } else { "the system XInput" },
-                            buttons = format_args!("{:#x}", state.Gamepad.wButtons),
-                            left_x = state.Gamepad.sThumbLX,
-                            right_x = state.Gamepad.sThumbRX,
+                            buttons = format_args!("{:#x}", logged.Gamepad.wButtons),
+                            left_x = logged.Gamepad.sThumbLX,
+                            right_x = logged.Gamepad.sThumbRX,
                             "LVINUX_GAMEPAD_LOG: a pad answered this slot"
                         );
                     } else {
@@ -4416,6 +4469,87 @@ mod tests {
     #[test]
     fn the_input_table_has_room_after_its_last_method() {
         assert_room(&super::INPUT, 22, false);
+    }
+
+    /// The stick's knob and the native mouse's knob are different
+    /// quantities: 0.06 per pixel and 0.0015 per count. `LVINUX_MOUSE_SENS`
+    /// used to name both, so it still feeds the stick when the new name is
+    /// unset; `LVINUX_MOUSE_STICK_SENS` is the stick's own.
+    #[test]
+    fn the_stick_and_the_native_mouse_have_separate_sensitivity_knobs() {
+        assert_eq!(stick_sensitivity(None), 0.06, "the documented default");
+        assert_eq!(stick_sensitivity(Some("0.12".into())), 0.12);
+        assert_eq!(stick_sensitivity(Some(" 0.2 ".into())), 0.2);
+        assert_eq!(stick_sensitivity(Some("not a number".into())), 0.06);
+        assert_eq!(stick_sensitivity(Some("nan".into())), 0.06);
+        assert_eq!(stick_sensitivity(Some("-3".into())), 0.0);
+        assert_eq!(
+            super::DEFAULT_MOUSE_SENS, 0.0015,
+            "the native mouse keeps its own default"
+        );
+    }
+
+    /// A registration that fails hands back no token: the caller must not
+    /// unregister what was never registered.
+    #[test]
+    fn a_device_registration_without_a_callback_registers_nothing() {
+        let (hub, _host) = fake();
+        type Register = extern "system" fn(
+            This,
+            *const Device,
+            u32,
+            u32,
+            u32,
+            *mut c_void,
+            Option<DeviceCallback>,
+            *mut u64,
+        ) -> HRESULT;
+        let register = slot::<Register, _>(&hub.object, 0x48);
+        let mut token = 0xDEAD_BEEF;
+        assert_eq!(
+            register(
+                &hub.object,
+                std::ptr::null(),
+                GAMEPAD_KIND,
+                1,
+                0,
+                std::ptr::null_mut(),
+                None,
+                &mut token,
+            ),
+            E_INVALIDARG
+        );
+        assert_eq!(token, 0, "the refusal registered nothing");
+        // A null out pointer is tolerated too.
+        assert_eq!(
+            register(
+                &hub.object,
+                std::ptr::null(),
+                GAMEPAD_KIND,
+                1,
+                0,
+                std::ptr::null_mut(),
+                None,
+                std::ptr::null_mut(),
+            ),
+            E_INVALIDARG
+        );
+    }
+
+    /// One raw-mouse target per process: a child, an owned window, or one
+    /// not yet shown cannot take the registration from the title window.
+    #[test]
+    fn only_a_visible_top_level_window_takes_the_raw_mouse() {
+        assert!(raw_mouse_target_allowed(true, true));
+        assert!(
+            !raw_mouse_target_allowed(false, true),
+            "an owned or child window would take it"
+        );
+        assert!(!raw_mouse_target_allowed(false, false));
+        assert!(
+            !raw_mouse_target_allowed(true, false),
+            "a window not shown yet would take it"
+        );
     }
 
     #[test]

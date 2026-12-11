@@ -5031,6 +5031,110 @@ impl HostHeap {
             && if slot.indexed { title && !ok } else { ok }
     }
 
+    /// The scan behind [`HostHeap::unmake_released`]: the title slots that
+    /// still keep one of the resources at `gone`, each its index and the
+    /// raw pointer it keeps. Bit `i` of `words[w]` is slot `w * 64 + i`
+    /// (the occupancy words a slot's making updates), `raws[i]` is what
+    /// slot `i` keeps, and slots from `count` on are dynamic — a list's,
+    /// not the title's — so the scan stops at `count` even though the
+    /// occupancy words run on over them.
+    fn released_slots(
+        words: &[std::sync::atomic::AtomicU64],
+        raws: &[std::sync::atomic::AtomicUsize],
+        count: u32,
+        gone: &std::collections::HashSet<usize>,
+    ) -> Vec<(usize, usize)> {
+        use std::sync::atomic::Ordering::Acquire;
+        let mut slots = Vec::new();
+        for (w, word) in words.iter().enumerate() {
+            let mut bits = word.load(Acquire);
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let idx = (w << 6) + tz;
+                if idx >= count as usize {
+                    // (The occupancy words run on over the dynamic slots.)
+                    break;
+                }
+                let raw = raws[idx].load(Acquire);
+                if gone.contains(&raw) {
+                    slots.push((idx, raw));
+                }
+            }
+        }
+        slots
+    }
+
+    /// What [`HostHeap::unmake_released`] does with one slot the scan
+    /// ([`HostHeap::released_slots`]) returned, once the slot's lock is
+    /// held: whether the slot still keeps the resource `raw` it kept at the
+    /// scan. `current` is what it keeps then, and cannot change under the
+    /// lock (every making of a slot holds it, `mirror`); a slot re-made
+    /// between the scan and the lock keeps another resource — or none
+    /// (`None`: made null since) — and the title uses it again, so it is
+    /// kept.
+    fn still_keeps(raw: usize, current: Option<usize>) -> bool {
+        current == Some(raw)
+    }
+
+    /// For `crate::descriptor::let_go_released` (larp-amd 88c323f, GPL-3.0,
+    /// by larp-amd-fix): makes null every title slot that shows one of the
+    /// host resources at `gone` — host copies of textures the title
+    /// released — under the lock every making of a slot holds, as
+    /// [`HostHeap::texture_slot_evicted`] does; how many slots. The raws
+    /// that had a slot here are added to `nulled`.
+    ///
+    /// A slot re-made since the release shows another resource (or none)
+    /// under its lock and is kept: the title uses it again. A slot with no
+    /// `Made` key that still keeps the resource past [`HostHeap::unmake`]
+    /// (which stops at key 0) is made null here. Dynamic slots past the
+    /// title's own belong to lists, not the title's heap, and are not
+    /// touched; a sampler heap's slots show no resources.
+    pub(crate) fn unmake_released(
+        &self,
+        gone: &std::collections::HashSet<usize>,
+        nulled: &mut std::collections::HashSet<usize>,
+    ) -> u64 {
+        if self.sampler {
+            return 0;
+        }
+        let mut n = 0;
+        for (idx, raw) in Self::released_slots(&self.kept_non_empty, &self.kept_raw, self.count, gone) {
+            let index = idx as u32;
+            // What the slot shows cannot change under this lock: every
+            // making of it holds it (`mirror`). (A making thread can take
+            // the table of textures under it; that table is not taken
+            // here, and no lock taken here waits on it.)
+            let _made = self.made.lock(index);
+            if !Self::still_keeps(raw, self.raw_in(index)) {
+                // Another resource since the scan: the title uses it again.
+                continue;
+            }
+            // As a slot a write made stale (`unmake_stale`): out of the
+            // queue of textures picked by index, which has nothing to
+            // make for a texture the title released.
+            if self.slot_state_keeps(index) {
+                self.bump_slot_state(index, false);
+            }
+            if self.queued(index) == Some(false) {
+                not_taken(super::queue_site::STALE);
+            } else {
+                self.queue(super::queue_site::STALE).remove(index);
+            }
+            // (A wait of `texture_slot_gone` begun for this slot is over.)
+            self.texture_slot_here(index);
+            self.unmake(index);
+            // `unmake` stops at a slot with no `Made` key, which keeps
+            // what it shows: make that null too.
+            if self.raw_in(index) == Some(raw) {
+                self.make_null(index);
+            }
+            nulled.insert(raw);
+            n += 1;
+        }
+        n
+    }
+
     /// Title slot `index`, picked by index, was put back to null by slot
     /// eviction and a shader has read it since (`crate::sampled`): it is
     /// queued as a title write now is, so that the pass over textures
@@ -5110,31 +5214,22 @@ impl HostHeap {
     /// Makes host slot `index` null again, as it is before its view is
     /// made: a null view of the kind it held. Under its lock ([`Made`]).
     fn unmake(&self, index: u32) {
-        self.quick_is(index, 0);
-        let Some(key) = self.made.get(index) else {
-            return;
-        };
-        self.made.set(index, 0);
-        if key == 0 {
-            return;
-        }
-        let kept = match view_at(key as u32, (key >> 32) as u32) {
-            Some(view) => neutral_for(&view, self.at(index)),
-            None => {
-                null_view(self.at(index));
-                None
-            }
-        };
-        self.put(index);
-        self.clear_twin(index);
-        self.write_stride(index, 0);
-        self.keep(index, kept);
+        self.unmake_as(index, false);
     }
 
     /// [`HostHeap::unmake`], but the slot shows the neutral texture (a 2D
     /// texture's or an array's; else a null view of its kind): what the pass
     /// shows while a texture's first upload runs, not black. Under its lock.
     fn unmake_neutral(&self, index: u32) {
+        self.unmake_as(index, true);
+    }
+
+    /// The body of both: a null view of the kind the slot held (`neutral`
+    /// false), or the neutral stand-in where [`neutral_for`] has one
+    /// (`neutral` true, with a null view of the kind otherwise). The two used
+    /// to be statement-identical, so `LVINUX_GONE_NEUTRAL=0` changed only the
+    /// queue order and the counter, not what the slot showed.
+    fn unmake_as(&self, index: u32, neutral: bool) {
         self.quick_is(index, 0);
         let Some(key) = self.made.get(index) else {
             return;
@@ -5144,7 +5239,11 @@ impl HostHeap {
             return;
         }
         let kept = match view_at(key as u32, (key >> 32) as u32) {
-            Some(view) => neutral_for(&view, self.at(index)),
+            Some(view) if neutral => neutral_for(&view, self.at(index)),
+            Some(view) => {
+                null_for(&view, self.at(index));
+                None
+            }
             None => {
                 null_view(self.at(index));
                 None
@@ -5428,9 +5527,10 @@ impl HostHeap {
     /// host slot from what it held.
     /// Returns the title slots whose placed texture view the write made
     /// stale ([`Spans`]), each with the record its host slot is made from
-    /// and its per-slot state then ([`Stale`]): out of the queue of textures
-    /// already, their host slots are the caller's to make null when it has
-    /// let go of its own slot's lock ([`HostHeap::unmake_stale`]).
+    /// and its per-slot state then ([`Stale`]). They are still in the queue
+    /// of textures: their host slots are made null, and the slots taken out
+    /// of the queue, by [`HostHeap::unmake_stale`], which the caller runs
+    /// once it has let go of its own slot's lock.
     fn note_buffer(&self, index: u32, view: Option<&View>, seen: bool) -> Vec<Stale> {
         self.note_buffer_inner(index, view, seen, None)
     }
@@ -5782,7 +5882,13 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
-        let kept = make_twinned(view, self.at(index), self.twin(index));
+        // A sampler's record in a heap of views is never made
+        // (`sampler_in_views`): the null view below covers it.
+        let kept = if sampler_in_views(self.sampler, view, "a slot made for a list") {
+            None
+        } else {
+            make_twinned(view, self.at(index), self.twin(index))
+        };
         let stand_in = if kept.is_none() {
             neutral_for(view, self.at(index))
         } else {
@@ -5837,6 +5943,21 @@ impl HostHeap {
                 return None;
             }
             let view = super::view_at(words[1], words[2])?;
+            // A sampler's record in a list's table of views: never made as a
+            // sampler there (`sampler_in_views`), but a null view, kept for
+            // the recording as any other view is.
+            if sampler_in_views(self.sampler, &view, "a list's table slot") {
+                let at = 2 * views.made.len() as u32;
+                if at >= ListViews::SLOTS {
+                    return None;
+                }
+                null_view(views.slot(at));
+                let listed = Listed { kind: None, texture: false, ready: (0, 0, false), tabled: None };
+                let entry = ListView { view, at, twin: false, stride_word: 0, kept: None, listed };
+                let result = emit(&entry, views);
+                views.made.insert(words, entry);
+                return Some(result);
+            }
             let at = 2 * views.made.len() as u32;
             // (A constant buffer's bytes are copied for each draw; the host
             // structure of a ray-tracing structure's view may change with a
@@ -6534,7 +6655,9 @@ impl HostHeap {
             }
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
-            let kept = if later {
+            // A sampler's record in a heap of views is never made
+            // (`sampler_in_views`): the null view below covers it.
+            let kept = if later || sampler_in_views(self.sampler, &view, "a title slot mirrored") {
                 None
             } else {
                 make_twinned(&view, self.at(index), self.twin(index))
@@ -7621,6 +7744,28 @@ fn constant_twinned(
         }
     }
     crate::port_cbv::twinned();
+    true
+}
+
+/// Whether this heap must refuse a sampler's record at its slot: D3D12 allows
+/// `CreateSampler` only in a sampler heap. The title's view heap lies in its
+/// frame allocator's memory, so a slot there can hold a sampler record left
+/// from an earlier use; making it on AMD (RX 9070 XT) wrote over a CPU
+/// descriptor entry in a GPU-invisible heap, and the later copy faulted. A
+/// sampler is never read through a view-heap slot, so such a slot gets a null
+/// view instead ([`HostHeap::make_at`], [`HostHeap::make_listed`],
+/// [`HostHeap::mirror_inner`]). A sampler heap takes its records as ever.
+/// Ported from CNF `c5afd02` (supersedes #665, from ReVIctory `c8e29fa`,
+/// staticman256, 2026-12-03, victory-gpu/src/descriptor/host.rs).
+fn sampler_in_views(sampler_heap: bool, view: &View, place: &'static str) -> bool {
+    if sampler_heap || !matches!(view, View::Sampler(_) | View::ConsoleSampler(_)) {
+        return false;
+    }
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    let seen = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
+    if seen <= 16 || seen.is_power_of_two() {
+        tracing::warn!(seen, place, "a sampler's record in a heap of views: a null view there instead");
+    }
     true
 }
 
@@ -10063,7 +10208,16 @@ void main() {
 
     #[test]
     fn refresh_remapped_advances_cursor_when_no_slots_match() {
+        if host().is_none() {
+            let msg = skip_message(false);
+            assert_eq!(msg, "no D3D12 host; skipped", "the hostless arm must name the missing host");
+            eprintln!("{msg}");
+            return;
+        }
         let Some(heap) = HostHeap::new(false, 8) else {
+            let msg = skip_message(true);
+            assert_eq!(msg, "no descriptor heap; skipped", "the heapless arm must name the failed heap");
+            eprintln!("{msg}");
             return;
         };
         let at = 0x7fec_0000_0000u64;
@@ -10272,12 +10426,39 @@ void main() {
         );
     }
 
+    /// Which skip a device test prints when it cannot run: a machine with no
+    /// host at all is not the same as a host that could not create its
+    /// descriptor heap (`CreateDescriptorHeap` failing in either heap-size
+    /// arm, :3709-3714 and :3732-3737).
+    ///
+    /// Sabotage: swap the arms and [`skip_messages_name_what_was_missing`]
+    /// fails on both.
+    fn skip_message(hosted: bool) -> &'static str {
+        if hosted {
+            "no descriptor heap; skipped"
+        } else {
+            "no D3D12 host; skipped"
+        }
+    }
+
+    /// The two skips name different causes; see [`skip_message`].
+    #[test]
+    fn skip_messages_name_what_was_missing() {
+        assert_eq!(skip_message(false), "no D3D12 host; skipped", "a missing host says so");
+        assert_eq!(skip_message(true), "no descriptor heap; skipped", "a failed heap says so");
+    }
+
     /// Memory the runtime maps under a slot's texture makes the slot due
     /// again from the next frame; a stale slot leaves the queue.
     #[test]
     fn remapped_memory_makes_its_texture_slots_due() {
+        if host().is_none() {
+            eprintln!("{}", skip_message(false));
+            return;
+        }
         let Some(heap) = HostHeap::new(false, 8) else {
-            return; // no host GPU
+            eprintln!("{}", skip_message(true));
+            return;
         };
         let other = HostHeap::new(false, 8).expect("second view heap");
         let slots = |at: u64| -> Vec<u32> { heap.texture_slots_due(at, 8).0.into_iter().map(|d| d.0).collect() };
@@ -10332,6 +10513,10 @@ void main() {
         // A wider texture written at the same address: slot 1 is stale.
         let stale = heap.note_buffer(2, Some(&view(at, 128)), false);
         assert_eq!(stale.iter().map(|s| (s.slot, s.key)).collect::<Vec<_>>(), [(1, 0)]);
+        // The note returns it; its caller takes it out of the queue
+        // (`HostHeap::unmake_stale`, as `mirror_inner` does — the removal
+        // is not `note_buffer`'s since a8fd97a0).
+        heap.unmake_stale(2, stale);
         assert_eq!(slots(u64::MAX), [2]);
     }
 
@@ -11499,8 +11684,17 @@ void main() {
 
     #[test]
     fn dynamic_slots_are_held_until_released() {
+        if host().is_none() {
+            let msg = skip_message(false);
+            assert_eq!(msg, "no D3D12 host; skipped", "the hostless arm must name the missing host");
+            eprintln!("{msg}");
+            return;
+        }
         let Some(heap) = HostHeap::new(false, 4) else {
-            return; // no host GPU
+            let msg = skip_message(true);
+            assert_eq!(msg, "no descriptor heap; skipped", "the heapless arm must name the failed heap");
+            eprintln!("{msg}");
+            return;
         };
         let a = heap.dynamic(heap.dynamic - 100).unwrap();
         let b = heap.dynamic(60).unwrap();
@@ -11514,8 +11708,17 @@ void main() {
 
     #[test]
     fn dynamic_slots_are_given_back_only_to_the_heap_that_took_them() {
+        if host().is_none() {
+            let msg = skip_message(false);
+            assert_eq!(msg, "no D3D12 host; skipped", "the hostless arm must name the missing host");
+            eprintln!("{msg}");
+            return;
+        }
         let (Some(a), Some(b)) = (HostHeap::new(false, 4), HostHeap::new(false, 4)) else {
-            return; // no host GPU
+            let msg = skip_message(true);
+            assert_eq!(msg, "no descriptor heap; skipped", "the heapless arm must name the failed heap");
+            eprintln!("{msg}");
+            return;
         };
         assert_ne!(a.id(), b.id());
         let first = a.dynamic(2).unwrap();
@@ -11558,6 +11761,42 @@ void main() {
         heap.keep_ref(attached, Some(&buffer));
         heap.release(heap.id(), attached, 1, false);
         assert!(heap.kept_in(attached).is_some());
+    }
+
+    /// A slot made from a 2D view shows the neutral stand-in only where the
+    /// switch asks for it: `unmake` writes the null view of the kind and
+    /// keeps nothing, `unmake_neutral` keeps the stand-in's texture. The two
+    /// were statement-identical, so `LVINUX_GONE_NEUTRAL=0` changed nothing
+    /// visual. Sabotage: make `unmake` take `unmake_as`'s `neutral` true
+    /// branch again and the first assertion fails.
+    #[test]
+    fn unmade_slots_are_null_unless_the_neutral_stand_in_is_asked_for() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            eprintln!("no host descriptor heap; skipped");
+            return;
+        };
+        let mut desc = [0u32; 10];
+        desc[1] = 4; // D3D12_SRV_DIMENSION_TEXTURE2D
+        let mut slot = [0u32; 3];
+        let handle = slot.as_mut_ptr() as u64;
+        let set = |heap: &HostHeap, index: u32| {
+            // The title's record of a 2D shader view of no resource.
+            crate::descriptor::create_srv(std::ptr::null_mut(), std::ptr::null_mut(), &desc, handle);
+            let [_, i, generation] = slot;
+            heap.made.set(index, (u64::from(generation) << 32) | u64::from(i));
+        };
+        set(&heap, 0);
+        heap.unmake(0);
+        assert!(
+            heap.kept_in(0).is_none(),
+            "the off switch: a null view of the kind, not the grey stand-in"
+        );
+        set(&heap, 0);
+        heap.unmake_neutral(0);
+        assert!(
+            heap.kept_in(0).is_some(),
+            "the neutral stand-in is kept while it shows"
+        );
     }
 
     #[test]
@@ -12424,6 +12663,20 @@ void main(uint3 tid : SV_DispatchThreadID) {
             h.release(h.id(), slot, 2, true);
         }
     }
+
+    /// A sampler's records are refused in a heap of views (the heap-kind
+    /// check) and taken in a sampler heap; nothing else is taken for one.
+    #[test]
+    fn a_sampler_is_refused_only_in_a_heap_of_views() {
+        assert!(sampler_in_views(false, &View::Sampler([0; 13]), "test"));
+        assert!(sampler_in_views(false, &View::ConsoleSampler([0; 27]), "test"));
+        assert!(!sampler_in_views(true, &View::Sampler([0; 13]), "test"));
+        assert!(!sampler_in_views(true, &View::ConsoleSampler([0; 27]), "test"));
+        assert!(!sampler_in_views(false, &View::Constant(0, 256), "test"));
+        assert!(!sampler_in_views(false, &View::Shader(0, None), "test"));
+        assert!(!sampler_in_views(false, &View::Unordered(0, 0, None), "test"));
+        assert!(!sampler_in_views(false, &View::Placed(false, [0; 14], [0; 16]), "test"));
+    }
 }
 
 /// What is known of a record a list's tables hold, in that recording of the
@@ -13017,6 +13270,128 @@ mod view_limit_tests {
         assert_eq!(tabled_age(period as u32, period as u32 - 1), 1);
         // What the stamps were written as before: frame 2^31 - 1 stored 0.
         assert_eq!((period as u32).wrapping_add(1) & !TABLED_READ, 0);
+    }
+
+    /// The scan behind `unmake_released` finds only title slots that still
+    /// keep a released resource: a slot made since (another resource) and a
+    /// dynamic slot past the title's own are not found.
+    ///
+    /// Sabotage: drop the `gone` test and both slots 0 and 1 come back,
+    /// `"only the slot still keeping A"` failing; drop the `count` bound
+    /// and slot 2, a list's, comes back too.
+    #[test]
+    fn only_a_title_slot_still_keeping_a_released_resource_is_found() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize};
+        const A: usize = 0x1000;
+        const B: usize = 0x2000;
+        // Slots 0 and 1 keep resources, slot 2 is a dynamic slot and keeps
+        // the released one; the occupancy word runs on over it.
+        let raws: Vec<AtomicUsize> = [A, B, A].map(AtomicUsize::new).into();
+        let words = [AtomicU64::new(0b111)];
+        let gone: std::collections::HashSet<usize> = [A].into();
+        assert_eq!(HostHeap::released_slots(&words, &raws, 2, &gone), vec![(0, A)]);
+    }
+
+    /// The scan→lock re-check behind `unmake_released`, driven with injected
+    /// states because the race it guards cannot be staged without an
+    /// adapter: a slot the scan found keeping the released resource A is
+    /// unmade only if it still keeps A once its lock is held; a slot re-made
+    /// between the scan and the lock (another resource, or none) is kept for
+    /// the title.
+    ///
+    /// Sabotage: make `still_keeps` answer `true` regardless of `current`
+    /// (the raw_in re-check dropped) and `"a slot re-made since the scan is
+    /// kept"` fails.
+    #[test]
+    fn a_slot_remade_between_the_scan_and_the_lock_is_kept() {
+        const A: usize = 0x1000;
+        const B: usize = 0x2000;
+        assert!(HostHeap::still_keeps(A, Some(A)), "still A: made null");
+        assert!(!HostHeap::still_keeps(A, Some(B)), "a slot re-made since the scan is kept");
+        assert!(!HostHeap::still_keeps(A, None), "a slot made null since the scan is kept");
+    }
+
+    /// A title slot that still shows a host texture the title released is
+    /// put back to waiting by `unmake_released`; a slot made since (another
+    /// resource) and a dynamic slot are kept, and a slot the title re-uses
+    /// is made again by the ordinary path.
+    ///
+    /// Sabotage: drop the `unmake`/`make_null` calls and slot 0 keeps A,
+    /// `"slot 0 is null"` failing; drop `nulled.insert` and `"A had a slot
+    /// made null"` fails. (The scan's `gone` filter already keeps slot 1 out
+    /// of the loop — this test is single-threaded, so the scan→lock re-check
+    /// cannot fire here; [`a_slot_remade_between_the_scan_and_the_lock_is_kept`]
+    /// tests it device-free.)
+    #[test]
+    fn a_slot_showing_a_released_texture_is_made_null_and_a_reused_one_kept() {
+        use windows::core::Interface;
+        let Some(host) = host() else {
+            eprintln!("no D3D12 host; skipped");
+            return;
+        };
+        let Some(heap) = HostHeap::new(false, 4) else {
+            eprintln!("no descriptor heap; skipped");
+            return;
+        };
+        let (a, _) = host.upload_buffer(1 << 16).expect("an upload buffer");
+        let (b, _) = host.upload_buffer(1 << 16).expect("another upload buffer");
+        let (raw_a, raw_b) = (a.as_raw() as usize, b.as_raw() as usize);
+        // Slot 0 shows A (its key names a view the release has since
+        // forgotten); slot 1 shows B, made after the release; a dynamic
+        // slot, if the heap has any, is a list's.
+        heap.made.set(0, 1);
+        heap.keep(0, Some(a.clone()));
+        heap.made.set(1, 2);
+        heap.keep(1, Some(b.clone()));
+        let dynamic = (heap.count as usize) < heap.kept.len();
+        if dynamic {
+            heap.keep(heap.count, Some(a.clone()));
+        }
+
+        let gone: std::collections::HashSet<usize> = [raw_a].into();
+        let mut nulled = std::collections::HashSet::new();
+        assert_eq!(heap.unmake_released(&gone, &mut nulled), 1, "only the title slot that showed A");
+        assert_eq!(heap.raw_in(0), None, "slot 0 is null");
+        assert!(!heap.made(0), "and holds no view");
+        assert_eq!(heap.raw_in(1), Some(raw_b), "the slot made since keeps B");
+        if dynamic {
+            assert_eq!(heap.raw_in(heap.count), Some(raw_a), "a dynamic slot is the list's, not the title's");
+        }
+        assert!(nulled.contains(&raw_a), "A had a slot made null");
+
+        // Re-use: the title writes slot 0 again; the ordinary make path
+        // keeps the new resource there.
+        heap.made.set(0, 3);
+        heap.keep(0, Some(b.clone()));
+        assert_eq!(heap.raw_in(0), Some(raw_b), "made again on reuse");
+    }
+
+    /// A slot with no `Made` key that still keeps the released resource is
+    /// made null too: `unmake` stops at key 0 and would leave it, and a
+    /// released resource read through that slot is a page fault.
+    ///
+    /// Sabotage: drop the `make_null` fallback and the slot keeps A,
+    /// `"the fallback nulls it"` failing.
+    #[test]
+    fn a_slot_with_no_made_key_still_keeping_the_released_texture_is_made_null() {
+        use windows::core::Interface;
+        let Some(host) = host() else {
+            eprintln!("no D3D12 host; skipped");
+            return;
+        };
+        let Some(heap) = HostHeap::new(false, 4) else {
+            eprintln!("no descriptor heap; skipped");
+            return;
+        };
+        let (a, _) = host.upload_buffer(1 << 16).expect("an upload buffer");
+        let raw_a = a.as_raw() as usize;
+        heap.keep(0, Some(a.clone()));
+        assert_eq!(heap.made.get(0), Some(0), "no key to unmake");
+        let gone: std::collections::HashSet<usize> = [raw_a].into();
+        let mut nulled = std::collections::HashSet::new();
+        assert_eq!(heap.unmake_released(&gone, &mut nulled), 1);
+        assert_eq!(heap.raw_in(0), None, "the fallback nulls it");
+        assert!(nulled.contains(&raw_a));
     }
 }
 

@@ -65,8 +65,11 @@ pub fn is_spilled(native: &NativeProgram) -> bool {
 /// how many loads it replaced. Nothing changes unless the program is a
 /// compute program whose layout has entries past its user SGPRs, the first
 /// at index 16. A load is left alone (and resource tracking then refuses it
-/// as before) when its offset is not a constant on a dword, or when a dword
-/// it reads and the program uses is in no layout entry.
+/// as before) when its offset is not a constant on a dword, when a dword it
+/// reads and the program uses is in no layout entry, or when its base is
+/// not the pointer: the pointer is followed through 32-bit moves, the
+/// `s1 & 0xff` mask and copies of the pair (`s_mov_b64`), but an address
+/// formed another way (an add, say) is not.
 pub fn user_data(p: &mut Program, native: &NativeProgram) -> usize {
     let Some(spilled) = spilled(native) else {
         return 0;
@@ -100,26 +103,52 @@ pub fn user_data(p: &mut Program, native: &NativeProgram) -> usize {
                     Operand::Scalar { code, .. } if code != NULL => inst.read(Reg::S(code)),
                     _ => None,
                 };
-                let found = match (inst.name(), &src[..]) {
+                let mut found: Vec<(&mut Vec<Value>, Value)> = Vec::new();
+                match (inst.name(), &src[..]) {
                     ("s_mov_b32", [s]) => match read(s) {
-                        Some(v) if lows.contains(&v) => Some(&mut lows),
-                        Some(v) if highs.contains(&v) => Some(&mut highs),
-                        Some(v) if raw_highs.contains(&v) => Some(&mut raw_highs),
-                        _ => None,
+                        Some(v) if lows.contains(&v) => found.push((&mut lows, out)),
+                        Some(v) if highs.contains(&v) => found.push((&mut highs, out)),
+                        Some(v) if raw_highs.contains(&v) => found.push((&mut raw_highs, out)),
+                        _ => {}
                     },
+                    // A pair copy takes both dwords of its source, as
+                    // `resource::copy_source` reads a 64-bit move.
+                    ("s_mov_b64", [Operand::Scalar { code: c, .. }]) if *c != NULL => {
+                        if let Some(v) = inst.read(Reg::S(*c))
+                            && lows.contains(&v)
+                        {
+                            found.push((&mut lows, out));
+                        }
+                        if let (Some(v), Some(high)) =
+                            (inst.read(Reg::S(*c + 1)), inst.write(Reg::S(d + 1)))
+                        {
+                            if highs.contains(&v) {
+                                found.push((&mut highs, high));
+                            }
+                            if raw_highs.contains(&v) {
+                                found.push((&mut raw_highs, high));
+                            }
+                        }
+                    }
                     ("s_and_b32", [x, y]) => {
                         let masked = |a: &Operand, m: &Operand| {
                             matches!(*m, Operand::Literal(0xff))
                                 && read(a).is_some_and(|v| raw_highs.contains(&v))
                         };
-                        (masked(x, y) || masked(y, x)).then_some(&mut highs)
+                        if masked(x, y) || masked(y, x) {
+                            found.push((&mut highs, out));
+                        }
                     }
-                    _ => None,
-                };
-                if let Some(set) = found
-                    && !set.contains(&out)
-                {
-                    set.push(out);
+                    _ => {}
+                }
+                let mut added = false;
+                for (set, value) in found {
+                    if !set.contains(&value) {
+                        set.push(value);
+                        added = true;
+                    }
+                }
+                if added {
                     forming.push((b, i));
                     changed = true;
                 }
@@ -170,7 +199,7 @@ pub fn user_data(p: &mut Program, native: &NativeProgram) -> usize {
                 continue;
             };
             if !inst.name().starts_with("s_load_dword")
-                || !matches!(soffset, Operand::Scalar { code: NULL, .. } | Operand::Const(128))
+                || !matches!(soffset, Operand::Scalar { code: NULL, .. })
                 || offset < 0
                 || offset % 4 != 0
                 || !inst.read(Reg::S(base)).is_some_and(|v| lows.contains(&v))
@@ -346,6 +375,38 @@ mod tests {
         let mut regs: Vec<Reg> = p.inputs.iter().map(|i| i.0).collect();
         regs.sort();
         assert_eq!(regs, [Reg::S(16), Reg::S(17), Reg::S(20)]);
+    }
+
+    #[test]
+    fn a_pair_copy_of_the_pointer_is_followed() {
+        // s_mov_b64 s[2:3], s[0:1]; s_and_b32 s3, s3, 0xff;
+        // s_load_dword s5, s[2:3], 0x10; s_endpgm.
+        let words = [
+            0xBE82_0400, // s_mov_b64 s[2:3], s[0:1]
+            0x8703_FF03, // s_and_b32 s3, s3, 0xff
+            0x0000_00FF, // the literal 0xff
+            0xF400_0141,
+            0xFA00_0010, // s_load_dword s5, s[2:3], 0x10
+            0xBF81_0000, // s_endpgm
+        ];
+        let n = native(
+            &words,
+            4,
+            vec![
+                param(RootType::Descriptor, 16, 2, 0),
+                param(RootType::Constants, 20, 16, 2),
+            ],
+        );
+        let mut p = ir::build(&n.code, false, 256).unwrap();
+        assert_eq!(user_data(&mut p, &n), 1);
+        let names: Vec<&str> = p.blocks.iter().flat_map(|b| &b.insts).map(|i| i.name()).collect();
+        assert!(
+            !names.iter().any(|n| n.starts_with("s_load_") || *n == "s_mov_b64"),
+            "{names:?}"
+        );
+        // The load and the copies are gone; byte 0x10 is index 20.
+        let regs: Vec<Reg> = p.inputs.iter().map(|i| i.0).collect();
+        assert_eq!(regs, [Reg::S(20)]);
     }
 
     #[test]

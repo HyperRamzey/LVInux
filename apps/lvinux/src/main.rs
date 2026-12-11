@@ -67,6 +67,23 @@ fn agility_version(dll: &[u8]) -> Option<u32> {
     (major == 1 && minor >= 600).then_some(minor)
 }
 
+/// The file offset of `rva` through a PE32+ section table, or `None` when no
+/// section holds it. A section whose virtual range wraps the 32-bit address
+/// space is a malformed file and is refused before the subtraction: a wrapped
+/// range names no file offset, `va + size` aborted a debug build at startup,
+/// and a clamping subtraction would map every low address into the section.
+fn section_offset(dll: &[u8], sections: usize, table: usize, rva: u32) -> Option<usize> {
+    (0..sections).find_map(|i| {
+        let s = table + i * 40;
+        let u32_at = |at: usize| Some(u32::from_le_bytes(dll.get(at..at + 4)?.try_into().ok()?));
+        let (size, va, raw_size, raw) = (u32_at(s + 8)?, u32_at(s + 12)?, u32_at(s + 16)?, u32_at(s + 20)?);
+        let extent = size.max(raw_size);
+        va.checked_add(extent)?;
+        let inside = rva.checked_sub(va).filter(|offset| *offset < extent)?;
+        (raw as usize).checked_add(inside as usize)
+    })
+}
+
 /// The `D3D12SDKVersion` a `D3D12Core.dll` exports: Windows' own in
 /// System32 says which version it is (616 on Windows 11 25H2), as Microsoft's do.
 fn exported_sdk_version(dll: &[u8]) -> Option<u32> {
@@ -79,26 +96,19 @@ fn exported_sdk_version(dll: &[u8]) -> Option<u32> {
     let table = optional + usize::from(u16_at(pe + 20)?);
     // PE32+ only: the export directory is the first data directory, at 112.
     (u16_at(optional)? == 0x20b).then_some(())?;
-    let offset = |rva: u32| -> Option<usize> {
-        (0..sections).find_map(|i| {
-            let s = table + i * 40;
-            let (size, va, raw_size, raw) = (u32_at(s + 8)?, u32_at(s + 12)?, u32_at(s + 16)?, u32_at(s + 20)?);
-            (va <= rva && rva < va + size.max(raw_size)).then(|| (rva - va + raw) as usize)
-        })
-    };
-    let exports = offset(u32_at(optional + 112)?)?;
+    let exports = section_offset(dll, sections, table, u32_at(optional + 112)?)?;
     // NumberOfNames, AddressOfFunctions, AddressOfNames, AddressOfNameOrdinals
     let count = u32_at(exports + 24)? as usize;
-    let functions_at = offset(u32_at(exports + 28)?)?;
-    let names_at = offset(u32_at(exports + 32)?)?;
-    let ordinals_at = offset(u32_at(exports + 36)?)?;
+    let functions_at = section_offset(dll, sections, table, u32_at(exports + 28)?)?;
+    let names_at = section_offset(dll, sections, table, u32_at(exports + 32)?)?;
+    let ordinals_at = section_offset(dll, sections, table, u32_at(exports + 36)?)?;
     (0..count).find_map(|i| {
-        let name = offset(u32_at(names_at + 4 * i)?)?;
+        let name = section_offset(dll, sections, table, u32_at(names_at + 4 * i)?)?;
         if dll.get(name..name + 16)? != b"D3D12SDKVersion\0" {
             return None;
         }
         let ordinal = usize::from(u16_at(ordinals_at + 2 * i)?);
-        u32_at(offset(u32_at(functions_at + 4 * ordinal)?)?)
+        u32_at(section_offset(dll, sections, table, u32_at(functions_at + 4 * ordinal)?)?)
     })
 }
 
@@ -892,32 +902,49 @@ fn main() -> Result<()> {
     }
 }
 
-fn show_config() -> Result<()> {
-    let cfg = lvinux_core::Config::load()?;
+/// What `lvinux config` prints for `cfg`, before the policy report.
+fn config_lines(cfg: &lvinux_core::Config) -> Vec<String> {
     let status = |p: &Option<PathBuf>| match p {
         Some(p) if p.exists() => format!("{}", p.display()),
         Some(p) => format!("{}  (does not exist)", p.display()),
         None => "(not set)".to_owned(),
     };
-    println!(
-        "config file : {}",
-        cfg.source
-            .as_ref()
-            .map_or("(none)".into(), |p| p.display().to_string())
-    );
-    println!("game_dir    : {}", status(&cfg.game_dir));
-    println!("cache_dir   : {}", cfg.cache_dir.display());
-    println!("data_dir    : {}", cfg.data_dir.display());
+    let mut lines = vec![
+        format!(
+            "config file : {}",
+            cfg.source
+                .as_ref()
+                .map_or("(none)".into(), |p| p.display().to_string())
+        ),
+        format!("game_dir    : {}", status(&cfg.game_dir)),
+        format!("pages_dir   : {}", status(&cfg.physical_pages_dir)),
+        format!("cache_dir   : {}", cfg.cache_dir.display()),
+        format!("data_dir    : {}", cfg.data_dir.display()),
+    ];
     for t in &cfg.test_titles {
-        println!("test_title  : {}", status(&Some(t.clone())));
+        lines.push(format!("test_title  : {}", status(&Some(t.clone()))));
     }
-    report_policy_violations(
-        cfg.game_dir
-            .iter()
-            .chain(&cfg.test_titles)
-            .chain([&cfg.cache_dir, &cfg.data_dir]),
-        |line| println!("{line}"),
-    )
+    lines
+}
+
+/// The configured paths `lvinux config` reports against the source-tree rule,
+/// in the order they are shown: the physical-page folder among them.
+fn policy_paths(cfg: &lvinux_core::Config) -> Vec<&Path> {
+    cfg.game_dir
+        .iter()
+        .chain(&cfg.physical_pages_dir)
+        .chain(&cfg.test_titles)
+        .chain([&cfg.cache_dir, &cfg.data_dir])
+        .map(PathBuf::as_path)
+        .collect()
+}
+
+fn show_config() -> Result<()> {
+    let cfg = lvinux_core::Config::load()?;
+    for line in config_lines(&cfg) {
+        println!("{line}");
+    }
+    report_policy_violations(policy_paths(&cfg), |line| println!("{line}"))
 }
 
 fn report_policy_violations<P: AsRef<Path>>(
@@ -1044,6 +1071,35 @@ mod tests {
         assert_eq!(choice(Some("1"), Some("2")), (true, true), "anything but 0 is AMD's");
     }
 
+    /// `lvinux config` shows the configured page-file folder and reports it
+    /// when it is inside the source tree, like the other paths.
+    #[test]
+    fn the_config_report_shows_and_checks_the_physical_pages_dir() {
+        let inside = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("pages-not-used");
+        let cfg = lvinux_core::Config {
+            game_dir: None,
+            physical_pages_dir: Some(inside.clone()),
+            cache_dir: std::env::temp_dir().join("lvinux-config-cache"),
+            data_dir: std::env::temp_dir().join("lvinux-config-data"),
+            test_titles: Vec::new(),
+            source: None,
+        };
+        let lines = super::config_lines(&cfg);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("pages_dir") && l.contains(&inside.display().to_string())),
+            "{lines:?}"
+        );
+        let paths = super::policy_paths(&cfg);
+        assert!(paths.contains(&inside.as_path()), "{paths:?}");
+        let mut reported = Vec::new();
+        let err = super::report_policy_violations(paths, |line| reported.push(line.to_owned()))
+            .unwrap_err();
+        assert!(reported.iter().any(|l| l.contains("POLICY VIOLATION")), "{reported:?}");
+        assert!(format!("{err:#}").contains("1 policy violation"), "{err:#}");
+    }
+
     #[test]
     fn shader_jobs_reject_zero() {
         let mut accepted = Vec::new();
@@ -1155,6 +1211,79 @@ mod tests {
         assert_eq!(super::exported_sdk_version(b"MZ"), None);
     }
 
+    fn put16(dll: &mut [u8], at: usize, value: u16) {
+        dll[at..at + 2].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put32(dll: &mut [u8], at: usize, value: u32) {
+        dll[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    /// A PE32+ image with one section whose virtual range wraps the 32-bit
+    /// address space (VirtualAddress `0xffffff00`, `0x200` long), and a
+    /// non-empty export table at the file offsets that range maps to under a
+    /// clamping or a wrapping subtraction. Returns the image and the section
+    /// table's offset.
+    fn wrapped_section_pe() -> (Vec<u8>, usize) {
+        let pe = 0x40usize;
+        let optional = pe + 24;
+        let table = optional + 0xf0;
+        let mut dll = vec![0u8; 0x800];
+        put32(&mut dll, 0x3c, pe as u32);
+        dll[pe..pe + 4].copy_from_slice(b"PE\0\0");
+        put16(&mut dll, pe + 6, 1); // NumberOfSections
+        put16(&mut dll, pe + 20, 0xf0); // SizeOfOptionalHeader
+        put16(&mut dll, optional, 0x20b); // PE32+
+        put32(&mut dll, optional + 112, u32::MAX - 7); // the export directory's RVA
+        let base = 0xffff_ff00u32;
+        let raw = 0x200u32;
+        put32(&mut dll, table + 8, 0x200); // VirtualSize
+        put32(&mut dll, table + 12, base); // VirtualAddress: + 0x200 wraps
+        put32(&mut dll, table + 16, 0x200); // SizeOfRawData
+        put32(&mut dll, table + 20, raw); // PointerToRawData
+
+        // The export table, all of it inside what the wrapped range reaches.
+        let at = |rva: u32| (raw + (rva - base)) as usize;
+        let exports = at(u32::MAX - 7);
+        put32(&mut dll, exports + 24, 1); // NumberOfNames
+        put32(&mut dll, exports + 28, base + 0x10); // AddressOfFunctions
+        put32(&mut dll, exports + 32, base + 0x20); // AddressOfNames
+        put32(&mut dll, exports + 36, base + 0x30); // AddressOfNameOrdinals
+        put32(&mut dll, at(base + 0x20), base + 0x40); // the name's RVA
+        let name = at(base + 0x40);
+        dll[name..name + 16].copy_from_slice(b"D3D12SDKVersion\0");
+        put16(&mut dll, at(base + 0x30), 0); // ordinal 0
+        put32(&mut dll, at(base + 0x10), base + 0x60); // function 0's RVA
+        put32(&mut dll, at(base + 0x60), 616);
+        (dll, table)
+    }
+
+    /// A section whose virtual range wraps the 32-bit address space is a
+    /// malformed file, not a panic: its offset function refuses it before any
+    /// subtraction (`va + size` aborted a debug build at startup), where a
+    /// clamping or a wrapping subtraction would answer 0x2f8.
+    #[test]
+    fn a_section_that_wraps_the_address_space_is_refused_not_a_panic() {
+        let (mut dll, table) = wrapped_section_pe();
+        assert_eq!(
+            super::section_offset(&dll, 1, table, u32::MAX - 7),
+            None,
+            "a wrapped section must not name a file offset"
+        );
+        // The same section made well-formed still maps, so the refusal is the
+        // wrapped range and not the section table itself.
+        put32(&mut dll, table + 12, 0x1000);
+        assert_eq!(super::section_offset(&dll, 1, table, 0x1008), Some(0x200 + 8));
+    }
+
+    /// A non-empty export table behind a wrapped section is not walked: were
+    /// the section accepted, the walk would find D3D12SDKVersion = 616.
+    #[test]
+    fn a_non_empty_export_table_behind_a_wrapped_section_is_not_walked() {
+        let (dll, _) = wrapped_section_pe();
+        assert_eq!(super::exported_sdk_version(&dll), None);
+    }
+
     /// A copy of Windows' own Direct3D 12 beside the program is set aside for
     /// System32's (#1035); a `d3d12.dll` there that is not Windows' (vkd3d-proton
     /// under Wine, a wrapper), other DLLs and other notifications are left to the
@@ -1171,6 +1300,13 @@ mod tests {
         assert!(!super::loads_system32s(pre, b"d3d12.dll", false), "nothing beside it, or not Windows' own");
         assert!(!super::loads_system32s(pre, b"dxgi.dll", true) && !super::loads_system32s(pre, b"D3D12Core.dll", true));
         assert!(!super::loads_system32s(0, b"d3d12.dll", true), "dliStartProcessing is not a load");
+
+        if super::on_wine() {
+            // Wine's System32 holds vkd3d-proton or a wrapper, not Windows' own
+            // runtime: the file and hook assertions below are about the real
+            // one. The `loads_system32s` cases above still ran.
+            return;
+        }
 
         // Windows' own file reads as one; a version resource of its numbering
         // without Microsoft's name, Microsoft's name in another numbering, and

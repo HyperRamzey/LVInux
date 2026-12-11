@@ -168,12 +168,11 @@ $metrics = @(
     @{ key = 'making'; head = 'being made' }
 )
 $fields = 'fps', 'ms', 'prep', 'copyms', 'texms', 'gpu', 'back', 'draws', 'dropped', 'making'
-# The 5-second frame line (lvinux_gpu::host, Meter::frame; its numbers are those of the last
-# second's frames, and its text goes on after "being made)").
-$lineRe = [regex]('^(?<ts>\S+Z)\s+INFO lvinux_gpu::host: (?<fps>[\d.]+) fps, (?<ms>[\d.]+) ms/frame ' +
-    '\((?<prep>[\d.]+) preparing: copies (?<copyms>[\d.]+) ms [\d.]+ MB, textures (?<texms>[\d.]+) ms [\d.]+ MB; ' +
-    '(?<gpu>[\d.]+) on the GPU; (?<back>[\d.]+) copying back [\d.]+ MB\), (?<draws>\d+) draws/frame, ' +
-    'dropped (?<dropped>\d+) without a host pipeline \((?<making>\d+) being made\)')
+# The 5-second frame line `lvinux_gpu::host::meter` prints (`Meter::frame`; its numbers are those
+# of the last second's frames, and its text goes on after "being made)"). Shared with its test:
+# scripts\frame-log.ps1.
+. (Join-Path $PSScriptRoot 'frame-log.ps1')
+$lineRe = $FrameLineRegex
 $worldDraws = 500
 # The frame log's line of every frame's length (diagnostics builds).
 # (host.rs `FrameTimes::line`: every 5 s, lengths in tenths of a millisecond.)
@@ -924,9 +923,19 @@ try {
     # Stopping the title must not keep the variables from being put back.
     try {
         if ($proc -and -not $proc.HasExited) {
-            Get-Process -Name lvinux -ErrorAction SilentlyContinue |
-                Where-Object { $_.Id -eq $proc.Id -or $_.StartTime -ge $launched } |
-                Stop-Process -Force -ErrorAction SilentlyContinue
+            # This run's process tree only: the play process and the title it started. An
+            # unrelated lvinux.exe started while this ran (someone else's game, a build) is
+            # not ours to end.
+            $ours = New-Object System.Collections.Generic.List[int]
+            $ours.Add($proc.Id)
+            for ($round = 0; $round -lt 8; $round++) {
+                $children = @(Get-CimInstance Win32_Process -Filter "Name='lvinux.exe'" -ErrorAction SilentlyContinue |
+                    Where-Object { $ours.Contains([int]$_.ParentProcessId) -and -not $ours.Contains([int]$_.ProcessId) } |
+                    Select-Object -ExpandProperty ProcessId)
+                if (-not $children.Count) { break }
+                foreach ($p in $children) { $ours.Add([int]$p) }
+            }
+            foreach ($p in $ours) { Stop-Process -Id $p -Force -ErrorAction SilentlyContinue }
             if (-not $proc.WaitForExit(30000)) { Write-Warning 'the title did not exit within 30 s of being stopped' }
         }
     } catch {

@@ -208,14 +208,16 @@ mod tests {
     }
 
     /// A title view that starts higher keeps its offset: drop 1 from level 5
-    /// begins the copy at 6, not at 1.
+    /// begins the copy at 6, not at 1. Levels 4..=11 share the tail block, so
+    /// the host copy's bytes for level 6 are only readable from the tail's
+    /// first level, 4.
     #[test]
     fn drop_keeps_the_titles_finer_view_relative() {
         let _drop = drop_lock();
         let desc = bc1_256(12);
         ask_texture_drop(1);
         assert_eq!(dropped_first(&desc, 5), 6);
-        assert_eq!(crate::resource::base_level(&desc, dropped_first(&desc, 5)), 6);
+        assert_eq!(crate::resource::base_level(&desc, dropped_first(&desc, 5)), 4);
         ask_texture_drop(0);
     }
 

@@ -1,5 +1,24 @@
 //! The display and what the system shell does for a title: HDR mode, screen
 //! timeout deferrals, launching URIs, screenshots.
+//!
+//! HDR mode is answered from two facts: the display's own state (`LVINUX_HDR=1`
+//! and the output in HDR, `hdr::display`) and what the swap chain last did
+//! with an HDR10 plane (`queue::hdr10_applied`, recorded by the present path's
+//! `hdr::apply`). The title asks before its first present -- the swap chain is
+//! made by that present -- so no chain answer exists yet and the first query
+//! is answered from the display alone: a prediction. `docs/hdr.md`'s 2026-11-29
+//! logs (five queries per run, every one answered 2) cannot order those
+//! queries against a present that asked for HDR10, because none ever did.
+//! Once a present has carried an HDR10 plane the chain's answer replaces the
+//! prediction: `Some(false)` (a refused `CheckColorSpaceSupport` /
+//! `SetColorSpace1`, the host presenting SDR) is answered 2 on every later
+//! query, so a refused chain cannot leave the title rendering PQ into an SDR
+//! present. Residual consequence: if every one of the title's queries precedes
+//! its first HDR10 present, the refusal is learnt too late for that run and
+//! the SDR composer reads the title's PQ scene as SDR; the host logs the
+//! refusal once (`lvinux-gpu`'s `host/hdr.rs`). A chain made again (a resize,
+//! a frame-generation remake) forgets the refusal: the new chain is a new
+//! question.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{c_char, c_void};
@@ -58,25 +77,78 @@ pub const INTERFACES: &[Interface] = &[
 
 type This = *const Object;
 
-/// 2: disabled. We present in SDR, so the title must render SDR.
-// shortcut: HDR output is not done (see the presentation items in
-// `TODO.md`); report enabled, with the host display's luminance, once the
-// swap chain can present HDR.
+/// The host display's HDR luminance `[min, max, max_full_frame]` in nits when
+/// `LVINUX_HDR=1` and the display is in HDR mode; `None` presents SDR.
+fn host_hdr() -> Option<[f32; 3]> {
+    #[cfg(windows)]
+    {
+        lvinux_gpu::queue::hdr_display()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// What the swap chain last did with an HDR10 plane, from the present path:
+/// `None` before the title has presented one (the display's answer is a
+/// prediction), `Some(true)` after the chain took HDR10, `Some(false)` after
+/// it refused (`lvinux_gpu::queue::hdr10_applied`).
+fn host_hdr10() -> Option<bool> {
+    #[cfg(windows)]
+    {
+        lvinux_gpu::queue::hdr10_applied()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// What `XDisplayTryEnableHdrMode` answers, and the luminance range to write:
+/// enabled (1) with the display's own range when the display is in HDR and the
+/// chain has not refused an HDR10 plane; disabled (2) with an SDR range chosen
+/// rather than measured (0 to 100 nits: zeros would leave a title's tone
+/// mapping dividing by zero) when the display is not in HDR, or when the chain
+/// has refused one (it presents SDR, so the title must not render PQ).
+/// `applied` is `None` before the first HDR10 present: there is no chain
+/// answer yet, and the display's is the only one there is.
+fn hdr_answer(display: Option<[f32; 3]>, applied: Option<bool>) -> (u32, [f32; 3]) {
+    match display {
+        Some(nits) if applied != Some(false) => (1, nits),
+        _ => (2, [0.0, 100.0, 100.0]),
+    }
+}
+
+/// 1: enabled, with the host display's range (`LVINUX_HDR=1` and the display
+/// in HDR mode), unless the chain has refused an HDR10 plane since it was
+/// made. 2: disabled; the title must render SDR.
 extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut HdrModeInfo) -> u32 {
-    tracing::info!(preference, "HDR mode: disabled (SDR presentation)");
+    let applied = host_hdr10();
+    let (answer, [min, max, full]) = hdr_answer(host_hdr(), applied);
+    if answer == 1 {
+        tracing::info!(
+            preference,
+            min,
+            max,
+            full,
+            applied = ?applied,
+            "HDR mode: enabled (HDR10 presentation)"
+        );
+    } else {
+        tracing::info!(preference, applied = ?applied, "HDR mode: disabled (SDR presentation)");
+    }
     if !info.is_null() {
-        // An SDR display's range, chosen rather than measured: 0 to 100 nits
-        // (zeros would leave a title's tone mapping dividing by zero).
         // SAFETY: the title passes room for the structure or null.
         unsafe {
             info.write(HdrModeInfo {
-                min_tone_map_luminance: 0.0,
-                max_tone_map_luminance: 100.0,
-                max_full_frame_tone_map_luminance: 100.0,
+                min_tone_map_luminance: min,
+                max_tone_map_luminance: max,
+                max_full_frame_tone_map_luminance: full,
             });
         }
     }
-    2
+    answer
 }
 
 /// `XDisplayHdrModeInfo`, in nits.
@@ -162,7 +234,8 @@ const SDR: u16 = 1;
 /// `XAppCaptureTakeScreenshot(user, result)`: the next frame shown, saved as
 /// `photo-<seconds>-<n>.png` in the title's screenshots folder (beside its
 /// saves; `lvinux_gpu::screenshot`). The local id is the file's name, the
-/// format SDR (frames are presented in SDR).
+/// format SDR (the frame is tone-mapped to an SDR PNG even when HDR10
+/// presents; `lvinux_gpu::screenshot::save`).
 ///
 /// shortcut: the frame after the call, saved after this returns (the
 /// title links none of the calls that would read it back); not the
@@ -330,24 +403,53 @@ mod tests {
 mod hdr {
     use super::*;
 
-    /// `XDisplayHdrModeInfo` as the GDK 2610 header lays it out; the result
-    /// is SDR and the info is written.
+    /// `XDisplayHdrModeInfo` as the GDK 2610 header lays it out; the entry
+    /// writes exactly the range its answer chose for this host, whatever the
+    /// host's display or chain state is (SDR CI and an HDR box both pass).
     #[test]
-    fn hdr_info_is_written_for_sdr() {
+    fn the_hdr_entry_writes_the_range_it_answers() {
         assert_layout!(HdrModeInfo, 12, {
             min_tone_map_luminance: 0,
             max_tone_map_luminance: 4,
             max_full_frame_tone_map_luminance: 8,
         });
+        let (answer, [min, max, full]) = hdr_answer(host_hdr(), host_hdr10());
         let mut info = HdrModeInfo {
             min_tone_map_luminance: f32::NAN,
             max_tone_map_luminance: f32::NAN,
             max_full_frame_tone_map_luminance: f32::NAN,
         };
-        assert_eq!(try_enable_hdr(&HDR_OBJECT, 0, &mut info), 2, "disabled");
-        assert_eq!(info.min_tone_map_luminance, 0.0);
-        assert_eq!(info.max_tone_map_luminance, 100.0);
-        assert_eq!(info.max_full_frame_tone_map_luminance, 100.0);
-        assert_eq!(try_enable_hdr(&HDR_OBJECT, 1, std::ptr::null_mut()), 2, "no info asked for");
+        assert_eq!(try_enable_hdr(&HDR_OBJECT, 0, &mut info), answer);
+        assert_eq!(info.min_tone_map_luminance, min);
+        assert_eq!(info.max_tone_map_luminance, max);
+        assert_eq!(info.max_full_frame_tone_map_luminance, full);
+        assert_eq!(
+            try_enable_hdr(&HDR_OBJECT, 1, std::ptr::null_mut()),
+            answer,
+            "no info asked for"
+        );
+    }
+
+    /// The answer's decision table: the display's state alone before any chain
+    /// answer exists, and the chain's refusal overruling it (the host presents
+    /// SDR then, so the title must not be told HDR is on). (Sabotage: drop the
+    /// `applied != Some(false)` guard -- answer 1 whenever the display is in
+    /// HDR -- and the refused row goes red.)
+    #[test]
+    fn the_hdr_answer_is_the_display_unless_the_chain_refused() {
+        let sdr = [0.0, 100.0, 100.0];
+        let nits = [0.001, 604.0, 344.0];
+        // Not asked for: no HDR display (or `LVINUX_HDR` off), whatever the
+        // chain did.
+        assert_eq!(hdr_answer(None, None), (2, sdr));
+        assert_eq!(hdr_answer(None, Some(true)), (2, sdr));
+        assert_eq!(hdr_answer(None, Some(false)), (2, sdr));
+        // Requested: before the first HDR10 present the display's answer is a
+        // prediction; after acceptance it is confirmed.
+        assert_eq!(hdr_answer(Some(nits), None), (1, nits));
+        assert_eq!(hdr_answer(Some(nits), Some(true)), (1, nits));
+        // Refused: the host presents SDR, and the title must not be told HDR
+        // is on.
+        assert_eq!(hdr_answer(Some(nits), Some(false)), (2, sdr));
     }
 }

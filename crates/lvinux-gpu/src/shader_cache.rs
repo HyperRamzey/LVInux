@@ -64,7 +64,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `LVINUX_HDR_CLAMP=0`, `LVINUX_SAMPLED_MARKS=1` or `LVINUX_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 64] = [
+const KEYED: [&str; 66] = [
     "LVINUX_WAVE_WIDE",
     "LVINUX_WATER_VOLUME_PORTALS",
     "LVINUX_WAVE_DEEP_SKIPS",
@@ -84,6 +84,9 @@ const KEYED: [&str; 64] = [
     "LVINUX_STRICT_JOINS",
     "LVINUX_UNIFORM_LOADS",
     "LVINUX_MESH_OUTPUT_STRICT",
+    // The program's own mesh output counts (`meshexact`): a mesh program
+    // translated with them must not be served for one without.
+    "LVINUX_MESH_EXACT",
     "LVINUX_BVH_FENCES",
     "LVINUX_BVH_BOUNDS",
     "LVINUX_BVH_MISS",
@@ -142,13 +145,86 @@ const KEYED: [&str; 64] = [
     // changes the form of a translation, so each value joins the key.
     "LVINUX_JOIN_EDGES",
     "LVINUX_LOOP_EXIT",
+    // The SM 6.9 opacity-micromap route (target/nogo-audit.md N5): a lifted
+    // RayQuery's allocation and the module's stamp. Its host gate is keyed
+    // beside the raw value ([`omm_sm69`], the "only when on" part of [`build`]).
+    "LVINUX_HW_RT_OMM_SM69",
 ];
+
+/// `D3D12_RAYTRACING_TIER_1_2`: the `windows` crate's Direct3D12 bindings
+/// stop at 1.1, so the word is ours. vkd3d-proton answers 1.2 only when
+/// `VK_KHR_opacity_micromap` is on the device
+/// (`libs/vkd3d/device.c:9210-9214`), which is the host half of the SM 6.9
+/// opacity-micromap route (`target/nogo-audit.md` N5).
+const RAYTRACING_TIER_1_2: i32 = 12;
+const _: () = assert!(RAYTRACING_TIER_1_2 == 12);
+
+/// Whether the SM 6.9 opacity-micromap route may stamp a translation:
+/// `LVINUX_HW_RT_OMM_SM69=1` (`lvinux_shader::emit::omm_sm69_asked`, the
+/// switch's half), the host's DXR tier at 1.2 or above, and — where a
+/// `dxil.dll` is present and used — a validator that accepts `dx.valver`
+/// `[1, 9]` ([`validator_takes_1_9`]). Below the gate the lifted RayQueries
+/// stay SM 6.6, byte for byte. Off until the host is made: a translation
+/// before it (there is none in a run) does not lock the answer.
+fn omm_sm69() -> bool {
+    if crate::host::host_made().is_none() {
+        return false;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = lvinux_shader::emit::omm_sm69_asked();
+        let tier = crate::host::host_made().map(|h| crate::hwrt::raytracing_tier(&h.device).0);
+        let tier_ok = tier.is_some_and(|tier| tier >= RAYTRACING_TIER_1_2);
+        // Ask the DLL only when the switch and the tier already allow the
+        // route: an unasked run (or one below 1.2) must not load `dxil.dll`.
+        let validator = (asked && tier_ok).then(validator_takes_1_9).flatten();
+        let on = omm_route(asked, tier, validator);
+        if asked && !on {
+            if !tier_ok {
+                tracing::warn!(
+                    tier = tier.unwrap_or_default(),
+                    "LVINUX_HW_RT_OMM_SM69=1: the host's DXR tier is below 1.2 (no VK_KHR_opacity_micromap); translated RayQueries stay SM 6.6"
+                );
+            } else if validator == Some(false) {
+                tracing::warn!(
+                    "LVINUX_HW_RT_OMM_SM69=1: the loaded dxil.dll validator predates 1.9; translated RayQueries stay SM 6.6"
+                );
+            }
+        }
+        on
+    })
+}
+
+/// The validator's verdict on `dx.valver` `[1, 9]`: `None` when there is
+/// none to ask (or under Wine, where vkd3d-proton does not use `dxil.dll`),
+/// some `bool` from its `IDxcVersionInfo::GetVersion`
+/// (`lvinux_shader::emit::validator::supports_dxil_1_9`).
+#[cfg(windows)]
+fn validator_takes_1_9() -> Option<bool> {
+    lvinux_shader::emit::validator::supports_dxil_1_9()
+}
+
+#[cfg(not(windows))]
+fn validator_takes_1_9() -> Option<bool> {
+    None
+}
+
+/// [`omm_sm69`]'s decision, apart from the device and the DLL: on only when
+/// asked for, the host answers DXR tier 1.2 or above, and the validator —
+/// when one answered (`Some`) — accepts `dx.valver` `[1, 9]`.
+fn omm_route(asked: bool, tier: Option<i32>, validator: Option<bool>) -> bool {
+    asked && tier.is_some_and(|tier| tier >= RAYTRACING_TIER_1_2) && validator != Some(false)
+}
 
 /// What identifies a translation beside its container: the translator
 /// (the BLAKE3 of its sources, `build.rs`), the settings it runs with, and
 /// what it was told of the host. Not our executable: a rebuild of anything
 /// else used to translate every shader again.
-fn build() -> [u8; 32] {
+///
+/// `omm_sm69` is [`omm_sm69`]'s answer: the SM 6.9 route's gate (host tier
+/// and validator version), keyed (when asked) so a 6.9 translation is not
+/// served on a host below it.
+fn build(omm_sm69: bool) -> [u8; 32] {
     // The view heap's null slot differs by host GPU: a translation cached
     // without the clamp must not be served (`host_settings` below).
     crate::descriptor::host::probe_view_limit();
@@ -235,6 +311,12 @@ fn build() -> [u8; 32] {
     });
     let mut hash = blake3::Hasher::new();
     hash.update(fixed);
+    // The SM 6.9 route's host gate, only when asked for (`KEYED` holds the raw
+    // switch value): a run below the gate must not be served a 6.9 stamp.
+    if lvinux_shader::emit::omm_sm69_asked() {
+        hash.update(b"LVINUX_HW_RT_OMM_SM69");
+        hash.update(&[u8::from(omm_sm69)]);
+    }
     if let Some(knee) = lvinux_shader::emit::particle_knee() {
         hash.update(b"LVINUX_PARTICLE_KNEE");
         hash.update(&knee.to_bits().to_le_bytes());
@@ -258,7 +340,7 @@ fn append_setting_value(bytes: &mut Vec<u8>, value: Option<&std::ffi::OsStr>) {
 
 /// What tells one set of translations from another ([`build`]).
 pub(crate) fn translation() -> [u8; 32] {
-    build()
+    build(omm_sm69())
 }
 
 /// Puts the translation of `container` into the cache before any title asks
@@ -397,6 +479,9 @@ fn variant_key(
 fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool) -> Result<HostShader, String> {
     let masked = variant_masked(link.as_ref(), masked);
     use lvinux_shader::emit;
+    // The SM 6.9 opacity-micromap route, its switch and host gate together:
+    // one answer for the cache key and the translation it keys.
+    let omm = omm_sm69();
     // (The container's name as run logs give it, for the settings that name programs.)
     let translate = |c: &[u8]| {
         let _turn = worker_turn();
@@ -407,7 +492,8 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
             Some(MeshLink::Mesh(pixel)) => emit::link_mesh(c, *pixel),
         };
         emit::with_program(&hash[..16], || {
-            let out = if masked { emit::with_pixel_mask(run) } else { run() };
+            let route = || emit::with_omm_sm69(omm, run);
+            let out = if masked { emit::with_pixel_mask(route) } else { route() };
             // (The programs still held to their header's LDS size, to find the face ones
             // missing from the exempt list.)
             #[cfg(feature = "diagnostics")]
@@ -423,7 +509,7 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
         })
         .map_err(|e| e.to_string())
     };
-    let key = variant_key(build(), link.as_ref(), masked);
+    let key = variant_key(build(omm), link.as_ref(), masked);
     let shader = match CACHE.get() {
         Some(cache) => cached(cache, &key, container, translate),
         None => translate(container),
@@ -793,6 +879,28 @@ mod tests {
         assert!(decode(&bytes[..bytes.len() - 1]).is_none(), "a cut record is no entry");
     }
 
+    /// The SM 6.9 route is on only when its switch asks
+    /// (`LVINUX_HW_RT_OMM_SM69=1`), the host gate passes (DXR tier 1.2:
+    /// `VK_KHR_opacity_micromap` under vkd3d-proton), and a validator, when
+    /// one answers, takes `dx.valver` `[1, 9]`. Any one alone keeps every
+    /// module SM 6.6.
+    #[test]
+    fn the_omm_route_needs_the_switch_a_tier_1_2_host_and_a_1_9_validator() {
+        assert!(!omm_route(false, Some(12), None), "the switch is off");
+        assert!(!omm_route(true, None, None), "the host answered no tier");
+        assert!(!omm_route(true, Some(11), None), "DXR 1.1 has no opacity micromaps");
+        assert!(
+            !omm_route(true, Some(12), Some(false)),
+            "an old validator rejects the 1.9 container"
+        );
+        assert!(
+            omm_route(true, Some(12), None),
+            "no validator loaded: nothing to check"
+        );
+        assert!(omm_route(true, Some(12), Some(true)), "DXR 1.2 and a 1.9 validator");
+        assert!(omm_route(true, Some(13), Some(true)));
+    }
+
     #[test]
     fn unset_and_empty_settings_do_not_reuse_a_cached_translation() {
         let dir = tempfile::tempdir().unwrap();
@@ -1016,7 +1124,7 @@ mod tests {
     fn bvh_no_hit_changes_the_shader_cache_key() {
         const CHILD: &str = "LVINUX_CACHE_BVH_NO_HIT_KEY_CHILD";
         if std::env::var_os(CHILD).is_some() {
-            println!("\nbvh-cache-key={}", blake3::Hash::from_bytes(build()));
+            println!("\nbvh-cache-key={}", blake3::Hash::from_bytes(build(omm_sm69())));
             return;
         }
         let key = |no_hit: Option<&str>, builder: Option<&str>| {
@@ -1154,7 +1262,7 @@ mod tests {
     fn the_builder_beside_bvh_miss_changes_the_shader_cache_key() {
         const ME: &str = "the_builder_beside_bvh_miss_changes_the_shader_cache_key";
         if std::env::var_os(KEY_CHILD).is_some() {
-            println!("\ncache-key-of-child={}", blake3::Hash::from_bytes(build()));
+            println!("\ncache-key-of-child={}", blake3::Hash::from_bytes(build(omm_sm69())));
             return;
         }
         let clear = ["LVINUX_BVH_MISS", "LVINUX_BVH_BUILDER", "LVINUX_BVH_NO_HIT"];

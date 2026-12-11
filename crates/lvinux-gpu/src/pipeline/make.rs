@@ -238,6 +238,12 @@ fn leave_out() -> &'static [String] {
     })
 }
 
+/// Whether one of `shaders` has a hash on the `LVINUX_LEAVE_OUT` list. Also
+/// printed by the denoise census (whether a listed pipeline is in it).
+pub(super) fn named_in_leave_out(shaders: &[Arc<Shader>]) -> bool {
+    !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash))
+}
+
 /// The light in the water's volume, in tiles (`water_shading:CS_TransmissionVolumetrics_Tiled`
 /// and `_Tiled_LocalLights`, GTA VI 1.0.2.1): programs of one 64-lane wave a group, which a
 /// host of 32-lane waves gets in the wave-wide form only (`lvinux_shader::emit`, 4 and 7
@@ -257,7 +263,7 @@ fn water_light_left_out(shaders: &[Arc<Shader>]) -> bool {
 }
 
 fn left_out(shaders: &[Arc<Shader>], dead_rt: DeadRtPolicy) -> Option<&'static str> {
-    if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
+    if named_in_leave_out(shaders) {
         return Some("named in LVINUX_LEAVE_OUT, left out");
     }
     if water_light_left_out(shaders) {
@@ -388,6 +394,12 @@ impl Pending {
         &self.key
     }
 
+    /// Why this pipeline is left out on purpose, if it is ([`left_out`]);
+    /// the denoise census reports it.
+    pub(super) fn left_out_reason(&self) -> Option<&'static str> {
+        self.left_out
+    }
+
     /// Whether it goes to the screen list and waits up to the screen's
     /// budget.
     fn waits_as_screen(&self) -> bool {
@@ -467,6 +479,32 @@ fn settle<T>(slot: &OnceLock<Option<T>>, built: Option<T>, deferred: bool) -> bo
 }
 
 impl Pending {
+    /// Whether this is a compute pipeline: its shader list says so, exactly
+    /// as [`HostPipeline::build`] reads it (`[cs] if cs.stage == "compute"`,
+    /// `pipeline/host.rs:552-555`). Never `graphics.is_none()`: a compute
+    /// pipeline created through the device's stream API carries a defaulted
+    /// graphics description (`pipeline::create_stream`), and that proxy sent
+    /// its dispatch down the draw path's 500 ms budget instead of the
+    /// compute wait, and kept it out of compute-first, compute-ahead and
+    /// `big_aside`.
+    pub(crate) fn compute(&self) -> bool {
+        matches!(self.shaders.as_slice(), [cs] if cs.stage == "compute")
+    }
+
+    /// Whether this is the title's culling chain with `LVINUX_CULL_FIRST=1`
+    /// (`crate::pipeline::cull_first`): waited for however long its host
+    /// pipeline takes, outside the frame's budget, because its dispatch gates
+    /// the frame's draws (`cull_container`, `crate::pipeline`).
+    fn cull(&self) -> bool {
+        self.cull_with(super::cull_first())
+    }
+
+    /// [`Pending::cull`] with the switch given, so a test picks either side
+    /// without the process environment.
+    fn cull_with(&self, on: bool) -> bool {
+        on && super::cull_chain(&self.shaders)
+    }
+
     /// Whether a compile the memory guard put off waits for its time to be
     /// tried again.
     fn retry_waits(&self) -> bool {
@@ -619,6 +657,30 @@ pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
 }
 
+/// Whether a draw or dispatch waits for its host pipeline to be made without
+/// the frame's budget: the culling chain runs however long it takes (its
+/// dispatch gates the frame's draws), and a compute pipeline while the
+/// frame's compute waits have room ([`compute_room`]). Everything else takes
+/// the budgeted [`wait`].
+fn waits_however_long(cull: bool, compute_in_budget: bool) -> bool {
+    cull || compute_in_budget
+}
+
+/// Logs the first wait for a culling-chain pipeline outside the frame's
+/// budget: which program held the frame, for how long, and whether it was
+/// made.
+fn cull_waited(p: &Pending, took: Duration) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!(
+            ms = took.as_millis() as u64,
+            made = p.made.get().is_some(),
+            shaders = ?p.shaders,
+            "culling chain: a frame waited for its pipeline outside its budget (LVINUX_CULL_FIRST)"
+        );
+    });
+}
+
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
@@ -638,20 +700,32 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         // (A compile put off for memory is not waited for: nothing makes it
         // until its pause is over.)
         if !p.retry_waits() {
-            if big_aside(p) {
+            let cull = p.cull();
+            if big_aside(p) && !cull {
                 // The dispatch was dropped as surely as one whose wait ran
                 // out: rank it with those (`most_dropped`).
                 p.dropped_draws.fetch_add(1, Ordering::Relaxed);
                 dropped(p, frame);
-            } else if p.graphics.is_none() && compute_waits() && compute_room(frame) {
+            } else if waits_however_long(cull, p.compute() && compute_waits() && compute_room(frame)) {
                 // Made here, or waited for while a worker makes it.
                 let began = Instant::now();
                 p.make();
-                compute_spent(frame, began.elapsed());
+                let took = began.elapsed();
+                // The culling chain's wait is outside the frame's budget:
+                // charging it would spend the room other compute pipelines
+                // in this frame need, and a scene-reset dispatch dropped
+                // past it leaves its stale state for the scene's duration
+                // ([`compute_waits`]).
+                if p.compute() && !cull {
+                    compute_spent(frame, took);
+                }
+                if cull {
+                    cull_waited(p, took);
+                }
             } else {
                 let frame = crate::frame::current();
                 wait(p, frame);
-                if p.graphics.is_some() && p.made.get().is_none() {
+                if !p.compute() && p.made.get().is_none() {
                     p.dropped_draws.fetch_add(1, Ordering::Relaxed);
                 }
                 if p.made.get().is_none() {
@@ -678,7 +752,7 @@ fn big_aside(p: &Pending) -> bool {
     static FROM: OnceLock<usize> = OnceLock::new();
     let from = *FROM.get_or_init(|| std::env::var("LVINUX_RT_BIG_ASIDE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
     from > 0
-        && p.graphics.is_none()
+        && p.compute()
         && !p.screen
         && !p.scene_input
         && crate::hwrt::requested()
@@ -1436,7 +1510,7 @@ impl Queue {
             if compute_free {
                 return std::iter::from_fn(|| list.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY);
             }
-            let at = list.iter().position(|p| p.graphics.is_some() && p.queue_state.load(Ordering::Relaxed) == EARLY)?;
+            let at = list.iter().position(|p| !p.compute() && p.queue_state.load(Ordering::Relaxed) == EARLY)?;
             list.remove(at)
         };
         let mut p = self.screen.pop_front();
@@ -1470,7 +1544,7 @@ impl Queue {
                 }
             }
             early &= p.is_some();
-            if let Some(p) = p.as_ref().filter(|p| early && p.graphics.is_none() && self.early_compute_cap != usize::MAX) {
+            if let Some(p) = p.as_ref().filter(|p| early && p.compute() && self.early_compute_cap != usize::MAX) {
                 p.was_early_compute.store(true, Ordering::Relaxed);
                 self.early_compute_now += 1;
             }
@@ -1481,7 +1555,7 @@ impl Queue {
             self.unasked_now += 1;
         }
         p.queue_state.store(MAKING, Ordering::Relaxed);
-        if p.graphics.is_none() && compute_ahead_places().is_some() {
+        if p.compute() && compute_ahead_places().is_some() {
             self.compute_now += 1;
         }
         Some(p)
@@ -1514,7 +1588,7 @@ fn compute_ahead_places() -> Option<usize> {
 /// For [`compute_first`]: the requested compute pipeline `ms` says is made
 /// soonest, never a long one.
 fn compute_ahead(list: &mut VecDeque<Arc<Pending>>, ms: impl Fn(&str) -> u64) -> Option<Arc<Pending>> {
-    let at = (0..list.len()).filter(|&i| list[i].graphics.is_none() && !list[i].long).min_by_key(|&i| ms(&list[i].key))?;
+    let at = (0..list.len()).filter(|&i| list[i].compute() && !list[i].long).min_by_key(|&i| ms(&list[i].key))?;
     list.remove(at)
 }
 
@@ -1595,14 +1669,14 @@ fn quick_first() -> bool {
 /// For [`quick_first`]: `p`, taken from `list`, or a quicker compute one
 /// in its place.
 fn quickest(list: &mut VecDeque<Arc<Pending>>, p: Arc<Pending>) -> Arc<Pending> {
-    if !quick_first() || p.graphics.is_some() {
+    if !quick_first() || !p.compute() {
         return p;
     }
     quicker(list, p, super::library::slow_ms)
 }
 
 fn quicker(list: &mut VecDeque<Arc<Pending>>, p: Arc<Pending>, ms: impl Fn(&str) -> u64) -> Arc<Pending> {
-    let at = (0..list.len()).filter(|&i| list[i].graphics.is_none()).min_by_key(|&i| ms(&list[i].key));
+    let at = (0..list.len()).filter(|&i| list[i].compute()).min_by_key(|&i| ms(&list[i].key));
     match at {
         Some(at) if ms(&list[at].key) < ms(&p.key) => {
             let q = list.remove(at).expect("in the list");
@@ -1838,7 +1912,7 @@ fn workers() -> bool {
                         let slow = p.was_slow.swap(false, Ordering::Relaxed);
                         let unasked = p.was_unasked.swap(false, Ordering::Relaxed);
                         let early_compute = p.was_early_compute.swap(false, Ordering::Relaxed);
-                        let compute = p.graphics.is_none() && compute_ahead_places().is_some();
+                        let compute = p.compute() && compute_ahead_places().is_some();
                         if slow || unasked || early_compute || compute {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                             queue.slow_now -= usize::from(slow);
@@ -1913,6 +1987,108 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A shader of `stage` whose container is never translated here (nothing
+    /// in these tests builds a host pipeline): all the classifier reads is
+    /// the stage.
+    fn a_shader(stage: &'static str, hash: &str) -> Arc<Shader> {
+        Arc::new(Shader {
+            stage,
+            hash: hash.to_owned(),
+            container: Vec::new(),
+            #[cfg(windows)]
+            ambient: None,
+            #[cfg(windows)]
+            mirror: None,
+            #[cfg(windows)]
+            translated: OnceLock::new(),
+            #[cfg(windows)]
+            masked: false,
+            #[cfg(windows)]
+            masked_twin: OnceLock::new(),
+        })
+    }
+
+    /// A pipeline created through the device's stream API always carries a
+    /// graphics description (`pipeline::create_stream` hands `Some` for every
+    /// stream), so `graphics.is_none()` called a stream-created compute
+    /// pipeline a draw: its dispatch took the 500 ms draw budget instead of
+    /// the compute wait, and the queue's compute-first/ahead paths skipped
+    /// it. The shader list, as `HostPipeline::build` reads it, is the
+    /// discriminator.
+    #[test]
+    fn a_stream_compute_pipeline_is_compute_by_its_shader_list() {
+        let stream = || {
+            Pending::new(
+                vec![a_shader("compute", "0123456789abcdef")],
+                Some(Box::new(GraphicsState::default())),
+            )
+        };
+        let p = stream();
+        assert!(p.graphics.is_some(), "the stream API gives every pipeline a graphics description");
+        assert!(p.compute(), "one compute shader and nothing else: a compute pipeline");
+        let graphics = Pending::new(
+            vec![a_shader("vertex", "1111111111111111"), a_shader("pixel", "2222222222222222")],
+            Some(Box::new(GraphicsState::default())),
+        );
+        assert!(!graphics.compute());
+        assert!(!Pending::new(Vec::new(), None).compute(), "an empty shader list says nothing");
+
+        // The queue's compute place: with every early-compute place taken
+        // (`LVINUX_COMPUTE_KEEP` left no room), a compute one is left for a
+        // compute worker, and a graphics one is not.
+        let mut queue = Queue::new();
+        queue.early_compute_cap = 0;
+        let p = Arc::new(stream());
+        assert_eq!(queue.push_as(&p, EARLY, false), Some(true));
+        assert!(queue.pop(false, 1).is_none(), "a compute one must not take the graphics place");
+        let g = Arc::new(graphics);
+        assert_eq!(queue.push_as(&g, EARLY, false), Some(true));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &g));
+
+        // Compute-ahead selects it.
+        let mut list: VecDeque<_> = [p.clone()].into();
+        assert!(Arc::ptr_eq(&compute_ahead(&mut list, |_| 0).unwrap(), &p));
+    }
+
+    /// The wait path over pipeline metadata: a program of the title's
+    /// depth-pyramid / batch-cull chain is made inline with the frame's
+    /// compute room exhausted (the switch is given, not read, so the process
+    /// environment stays out of the test); a pipeline not in the chain keeps
+    /// the budgeted wait, taking the inline path only while the frame has
+    /// compute room.
+    #[test]
+    fn the_cull_chain_waits_outside_the_frame_budget() {
+        let cull = Pending::new(
+            vec![super::super::shader(
+                "compute",
+                b"..g:CS_InitDepthPyramid3x3_0123abcd_Wrapped\0..",
+            )],
+            None,
+        );
+        assert!(cull.left_out.is_none(), "nothing leaves it out by default");
+        assert!(cull.cull_with(true), "the depth pyramid is the culling chain");
+        assert!(!cull.cull_with(false), "LVINUX_CULL_FIRST off: as any compute pipeline");
+        assert!(
+            waits_however_long(cull.cull_with(true), false),
+            "no compute room left: the chain still waits"
+        );
+        assert!(
+            waits_however_long(cull.cull_with(false), true),
+            "not the chain: only the frame's compute room makes it wait"
+        );
+
+        let other = Pending::new(
+            vec![super::super::shader("compute", b"..CS_LodBlend_0123abcd_Wrapped\0..")],
+            None,
+        );
+        assert!(!other.cull_with(true), "CS_LodBlend is not in the chain");
+        assert!(
+            !waits_however_long(other.cull_with(true), false),
+            "unaffected: with no compute room it takes the budgeted wait"
+        );
+        assert!(waits_however_long(other.cull_with(true), true));
+    }
 
     #[test]
     fn a_late_draw_cannot_reopen_the_next_frames_pipeline_wait_budget() {
@@ -2407,7 +2583,10 @@ mod tests {
 
     #[test]
     fn pending_pipeline_is_recorded_for_the_next_launch() {
-        let mut p = Pending::new(Vec::new(), None);
+        let mut p = Pending::new(
+            vec![a_shader("compute", "cccccccccccccccc")],
+            Some(Box::new(GraphicsState::default())),
+        );
         p.key = "pending-pipeline-test".to_owned();
         // Simulate a worker that has taken the job but cannot finish it yet.
         p.queue_state.store(MAKING, Ordering::Relaxed);
@@ -2430,7 +2609,7 @@ mod tests {
     /// Kept workers go to compute ones a dispatch asked for, or to graphics.
     #[test]
     fn kept_workers_are_not_for_early_compute_ones() {
-        let compute = || Arc::new(Pending::new(Vec::new(), None));
+        let compute = || Arc::new(Pending::new(vec![a_shader("compute", "dddddddddddddddd")], None));
         let (early_a, early_b, long_c, asked) = (compute(), compute(), compute(), compute());
         let mut queue = Queue::new();
         queue.early_compute_cap = 1;
@@ -2449,7 +2628,7 @@ mod tests {
     #[test]
     fn a_quicker_compute_one_goes_first() {
         let one = |key: &str| {
-            let mut p = Pending::new(Vec::new(), None);
+            let mut p = Pending::new(vec![a_shader("compute", key)], None);
             p.key = key.to_owned();
             Arc::new(p)
         };
@@ -2469,7 +2648,7 @@ mod tests {
     #[test]
     fn compute_ahead_takes_the_quickest_and_never_a_long_one() {
         let one = |key: &str, long: bool| {
-            let mut p = Pending::new(Vec::new(), None);
+            let mut p = Pending::new(vec![a_shader("compute", key)], None);
             p.key = key.to_owned();
             p.long = long;
             Arc::new(p)

@@ -7,8 +7,9 @@
 //! goes to the host unchanged. A rewritten narrow path goes to the host's
 //! wide twin, so host folders outside the ANSI code page work; never to our
 //! wide wrapper, which would rewrite the host path a second time when its
-//! drive letter is mounted too. Letters are chosen among those the host
-//! does not use, so no host drive is hidden.
+//! drive letter is mounted too. `mount` chooses its letters among those the
+//! host does not use; `mount_at` takes the fixed letters the console uses,
+//! and hides a host drive of the same letter.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 #![allow(clippy::too_many_arguments)]
@@ -186,13 +187,80 @@ fn clean_path(tail: &[u16]) -> Option<(Vec<&[u16]>, bool)> {
     dotted.then_some((parts, tail.last().is_some_and(|c| SEPARATORS.contains(c))))
 }
 
+/// Whether `path` is `root` or lies under it, on whole path components,
+/// ignoring ASCII case and the separator's direction: how a host call's
+/// answer compares with the folder a drive stands for.
+fn under_root(path: &[u16], root: &[u16]) -> bool {
+    if root.is_empty() || path.len() < root.len() {
+        return false;
+    }
+    if !path[..root.len()]
+        .iter()
+        .zip(root)
+        .all(|(&a, &b)| folded(a) == folded(b))
+    {
+        return false;
+    }
+    path.len() == root.len()
+        || SEPARATORS.contains(&path[root.len()])
+        || SEPARATORS.contains(&root[root.len() - 1])
+}
+
+/// ASCII case and separator folding for [`under_root`]: the host compares
+/// paths ignoring both.
+fn folded(c: u16) -> u16 {
+    match u8::try_from(c) {
+        Ok(b'/') => u16::from(b'\\'),
+        Ok(b) => u16::from(b.to_ascii_lowercase()),
+        Err(_) => c,
+    }
+}
+
+/// Whether `path` has a `.` or `..` component, which only a title writes: a
+/// host's own answer never does.
+fn dotted(path: &[u16]) -> bool {
+    let dot = u16::from(b'.');
+    path.split(|c| SEPARATORS.contains(c)).any(|part| match part {
+        [d] if *d == dot => true,
+        [d, e] if [*d, *e] == [dot; 2] => true,
+        _ => false,
+    })
+}
+
 /// The host path, NUL-terminated, for `path` (without its NUL) if it is on
 /// a virtual drive.
 pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
+    translate_in(&drives(), path)
+}
+
+/// [`translate`], with the mounted roots named: a host call can hand back a
+/// path that already lies under one of them, and that path must not be
+/// translated a second time.
+fn translate_in(drives: &[(u16, Vec<u16>)], path: &[u16]) -> Option<Vec<u16>> {
     let (prefix, rest) = match path.strip_prefix(&VERBATIM[..]) {
         Some(rest) => (&VERBATIM[..], rest),
         None => (&[][..], path),
     };
+    // A path a host call made under a mounted root already names a host
+    // file. Rewriting it by its drive letter would mount the root again
+    // (`G:\Games\Title` + `\Games\Title\file` when the title folder on host
+    // G: is mounted at G:). Only a forced mount can meet this: `mount` picks
+    // letters the host does not use, so a free mount's letter is never the
+    // host drive its root sits on. The match is by root text, not by the
+    // path's own drive: the root may belong to a different free mount, and
+    // a title path that lies under it is passed through unchanged too
+    // (`G:\Saves\x` with a free mount rooted at `G:\Saves`, while console
+    // `G:` stands for `G:\Games\Title`). A path alone does not say whether a
+    // host call answered it, and rewriting a host answer mounts the root
+    // again, so the pass-through takes the root wherever it is. A title path
+    // with a `.` or `..` component is no host answer: it keeps the
+    // translating path and its clamp at the drive's root.
+    if prefix.is_empty()
+        && !dotted(path)
+        && drives.iter().any(|(_, root)| under_root(path, root))
+    {
+        return None;
+    }
     let &[letter, colon, ..] = rest else {
         return None;
     };
@@ -201,7 +269,6 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
     }
     let letter = u8::try_from(letter).ok().filter(u8::is_ascii_alphabetic)?;
     let letter = u16::from(letter.to_ascii_uppercase());
-    let drives = drives();
     let (_, root) = drives.iter().find(|(l, _)| *l == letter)?;
     let tail = &rest[2..];
     if prefix.is_empty() && root.len() + tail.len() >= LONG {
@@ -283,6 +350,48 @@ fn wide(path: *const u16) -> Wide {
     Wide(path, host)
 }
 
+/// A title folder list (`SearchPath`'s `;`-separated entries): every entry
+/// on a virtual drive rewritten, the others kept as they are. `None` when
+/// no entry changed, so the title's own pointer goes to the host untouched.
+fn translate_list(path: &[u16]) -> Option<Vec<u16>> {
+    let mut out = Vec::with_capacity(path.len() + 1);
+    let mut changed = false;
+    for (i, part) in path.split(|&c| c == u16::from(b';')).enumerate() {
+        if i != 0 {
+            out.push(u16::from(b';'));
+        }
+        match translate(part) {
+            Some(mut host) => {
+                host.pop();
+                out.extend_from_slice(&host);
+                changed = true;
+            }
+            None => out.extend_from_slice(part),
+        }
+    }
+    if !changed {
+        return None;
+    }
+    out.push(0);
+    Some(out)
+}
+
+/// A wide folder list, or the title's pointer when no entry is on a virtual
+/// drive.
+fn wide_list(path: *const u16) -> Wide {
+    if path.is_null() {
+        return Wide(path, None);
+    }
+    // SAFETY: the title passes a NUL-terminated folder list.
+    let path_slice = unsafe {
+        let len = (0..).take_while(|&i| *path.add(i) != 0).count();
+        std::slice::from_raw_parts(path, len)
+    };
+    let host = translate_list(path_slice);
+    trace(path_slice, host.as_deref());
+    Wide(path, host)
+}
+
 /// Every title path at debug level, with the host path if rewritten.
 fn trace(path: &[u16], host: Option<&[u16]>) {
     tracing::debug!(
@@ -308,17 +417,22 @@ fn narrow(path: *const c_char) -> Option<Vec<u16>> {
             return None;
         }
     }
-    let len = i32::try_from(bytes.len()).ok()?;
-    // SAFETY: sizing call, then a call with room for `n` units.
-    let wide = unsafe {
-        let n = MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0);
-        let mut wide = vec![0u16; usize::try_from(n).ok()?];
-        MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), n);
-        wide
-    };
+    let wide = ansi_wide(bytes)?;
     let host = translate(&wide);
     trace(&wide, host.as_deref());
     host
+}
+
+/// `bytes` in the ANSI code page, as UTF-16 (a NUL in the input stays one).
+fn ansi_wide(bytes: &[u8]) -> Option<Vec<u16>> {
+    let len = i32::try_from(bytes.len()).ok()?;
+    // SAFETY: sizing call, then a call with room for `n` units.
+    unsafe {
+        let n = MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0);
+        let mut wide = vec![0u16; usize::try_from(n).ok()?];
+        MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), n);
+        Some(wide)
+    }
 }
 
 /// An ASCII mode string (`"rb"`, `"w, ccs=UTF-8"`) for a wide CRT call.
@@ -756,8 +870,25 @@ fn wide_ptr(path: &Option<Vec<u16>>) -> *const u16 {
 /// The host path in the ANSI code page, NUL-terminated, when `path` is on
 /// a virtual drive (for narrow host calls that hand text back).
 fn narrow_host(path: *const c_char) -> Option<Vec<u8>> {
+    wide_ansi(&narrow(path)?)
+}
+
+/// A narrow folder list: every entry translated, then back to the code page.
+fn narrow_list(path: *const c_char) -> Option<Vec<u8>> {
+    if path.is_null() {
+        return None;
+    }
+    // SAFETY: the title passes a NUL-terminated folder list.
+    let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
+    let wide = ansi_wide(bytes)?;
+    let host = translate_list(&wide)?;
+    trace(&wide, Some(&host));
+    wide_ansi(&host)
+}
+
+/// `wide`, NUL-terminated, in the ANSI code page.
+fn wide_ansi(wide: &[u16]) -> Option<Vec<u8>> {
     use windows_sys::Win32::Globalization::WideCharToMultiByte;
-    let wide = narrow(path)?;
     let len = i32::try_from(wide.len()).ok()?;
     // SAFETY: sizing call, then a call with room for `n` bytes; `wide` ends
     // in its NUL, which is converted too.
@@ -786,6 +917,23 @@ fn host_volume_root(path: &mut Option<Vec<u16>>) {
         return;
     };
     if *colon != u16::from(b':') || !SEPARATORS.contains(sep) {
+        return;
+    }
+    *path = Some(vec![*letter, *colon, *sep, 0]);
+}
+
+/// [`host_volume_root`] for the narrow call: a translated verbatim root
+/// (`\\?\C:\folder`) reaches `GetVolumeInformationA` in that form too, and
+/// the drive is behind the prefix.
+fn volume_root_a(path: &mut Option<Vec<u8>>) {
+    let Some(host) = path.as_deref() else {
+        return;
+    };
+    let body = host.strip_prefix(br"\\?\").unwrap_or(host);
+    let [letter, colon, sep, ..] = body else {
+        return;
+    };
+    if *colon != b':' || (*sep != b'\\' && *sep != b'/') {
         return;
     }
     *path = Some(vec![*letter, *colon, *sep, 0]);
@@ -954,12 +1102,7 @@ pub extern "system" fn GetVolumeInformationA(
     file_system_size: u32,
 ) -> i32 {
     let mut p = narrow_host(root);
-    if let Some(host) = &mut p
-        && let [letter, b':', sep, ..] = host[..]
-        && (sep == b'\\' || sep == b'/')
-    {
-        *host = vec![letter, b':', sep, 0];
-    }
+    volume_root_a(&mut p);
     host!("kernel32.dll", "GetVolumeInformationA": extern "system" fn(*const c_char, *mut c_char, u32, *mut u32, *mut u32, *mut u32, *mut c_char, u32) -> i32)(
         narrow_ptr(&p, root),
         name,
@@ -992,8 +1135,10 @@ pub extern "system" fn GetVolumePathNameA(path: *const c_char, out: *mut c_char,
     )
 }
 
-/// The name made comes back as a host path, which the title can use as it
-/// is.
+/// The name made comes back as a host path under the mounted root the
+/// folder was on. [`translate`] passes such a path through unchanged, so the
+/// title can use it as it is even when the mount shares its letter with the
+/// host drive the root is on.
 pub extern "system" fn GetTempFileNameW(
     path: *const u16,
     prefix: *const u16,
@@ -1010,7 +1155,8 @@ pub extern "system" fn GetTempFileNameW(
 }
 
 /// Both the folders searched and the file may be on a virtual drive; what
-/// is found comes back as a host path.
+/// is found comes back as a host path, which [`translate`] passes through
+/// unchanged when it lies under a mounted root.
 pub extern "system" fn SearchPathW(
     folders: *const u16,
     file: *const u16,
@@ -1019,7 +1165,7 @@ pub extern "system" fn SearchPathW(
     out: *mut u16,
     file_part: *mut *mut u16,
 ) -> u32 {
-    let (folders, file) = (wide(folders), wide(file));
+    let (folders, file) = (wide_list(folders), wide(file));
     host!("kernel32.dll", "SearchPathW": extern "system" fn(*const u16, *const u16, *const u16, u32, *mut u16, *mut *mut u16) -> u32)(
         folders.ptr(),
         file.ptr(),
@@ -1039,7 +1185,7 @@ pub extern "system" fn SearchPathA(
     out: *mut c_char,
     file_part: *mut *mut c_char,
 ) -> u32 {
-    let (f, n) = (narrow_host(folders), narrow_host(file));
+    let (f, n) = (narrow_list(folders), narrow_host(file));
     host!("kernel32.dll", "SearchPathA": extern "system" fn(*const c_char, *const c_char, *const c_char, u32, *mut c_char, *mut *mut c_char) -> u32)(
         narrow_ptr(&f, folders),
         narrow_ptr(&n, file),
@@ -1713,7 +1859,13 @@ mod tests {
 
     /// A file registered for the crash report on a virtual drive is
     /// registered by its host path: the host then unregisters that path.
+    /// Ignored on the Wine runner, which cannot answer it: its `kernel32`
+    /// stubs both `WerRegisterFile` and `WerUnregisterFile` with
+    /// `E_NOTIMPL` (`0x80004001`, probed directly from a mingw program under
+    /// the same rig), so the first assertion can never pass there. The wave
+    /// gate on a real Windows host runs it with `--ignored`.
     #[test]
+    #[ignore = "wants a real Windows host: Wine's kernel32 stubs WerRegisterFile and WerUnregisterFile with E_NOTIMPL (0x80004001), so only Windows can run it: cargo test -p lvinux-hle crash_report_files_are_registered_by_their_host_path -- --ignored"]
     fn crash_report_files_are_registered_by_their_host_path() {
         let dir = tempfile::tempdir().unwrap();
         let letter = mount(dir.path()).unwrap();
@@ -2076,5 +2228,138 @@ mod tests {
             storage.join("escaped.bin").is_file(),
             "a path one level above the drive's root stays in the folder"
         );
+    }
+
+    /// `GetVolumeInformationA` wants a root: a translated verbatim root is
+    /// stripped to the drive, as the wide call does.
+    #[test]
+    fn a_narrow_volume_root_loses_the_verbatim_prefix() {
+        let mut host = Some(br"\\?\C:\folder".to_vec());
+        volume_root_a(&mut host);
+        assert_eq!(host, Some(b"C:\\\0".to_vec()));
+        let mut host = Some(br"C:\folder".to_vec());
+        volume_root_a(&mut host);
+        assert_eq!(host, Some(b"C:\\\0".to_vec()));
+        // A share has no drive: it is left for the host to refuse.
+        let mut host = Some(br"\\?\UNC\server\share".to_vec());
+        volume_root_a(&mut host);
+        assert_eq!(host, Some(br"\\?\UNC\server\share".to_vec()));
+        let mut none = None;
+        volume_root_a(&mut none);
+        assert!(none.is_none());
+    }
+
+    /// `SearchPath`'s folder list is `;`-separated: every entry on a virtual
+    /// drive is rewritten, not just the first, and the others stay as they
+    /// are (a host path must not be translated a second time).
+    #[test]
+    fn a_search_path_list_is_translated_entry_by_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy().into_owned();
+        let letter = mount(dir.path()).unwrap();
+        let list = w(&format!("{letter}:/one;C:\\host;{letter}:/two"));
+        let host = text(&translate_list(&list[..list.len() - 1]).unwrap());
+        let parts: Vec<&str> = host.split(';').collect();
+        assert_eq!(parts.len(), 3, "{host}");
+        assert_eq!(parts[0], format!("{root}/one"));
+        assert_eq!(parts[1], r"C:\host");
+        assert_eq!(parts[2], format!("{root}/two"));
+        // No entry on a virtual drive: the title's pointer goes through.
+        let untouched = w(r"C:\one;D:\two");
+        assert!(translate_list(&untouched[..untouched.len() - 1]).is_none());
+    }
+
+    /// A forced mount can share its letter with the host drive its root is
+    /// on: the title folder is host `G:\Games\Title` and is mounted at `G:`.
+    /// A host call there answers with a path under that root, and the
+    /// title's round trip must not translate it a second time
+    /// (`G:\Games\Title` + `\Games\Title\XYZ.tmp`).
+    #[test]
+    fn a_host_path_under_a_forced_mount_round_trips() {
+        let drives = [(u16::from(b'G'), root_wide(Path::new(r"G:\Games\Title")))];
+        let tr = |s: &str| {
+            let wide: Vec<u16> = s.encode_utf16().collect();
+            translate_in(&drives, &wide).map(|v| text(&v))
+        };
+        // The title's own path on the drive reaches the folder behind it;
+        // that is the path the host call sees...
+        let asked = tr(r"G:\XYZ.tmp").expect("translated");
+        assert_eq!(asked, r"G:\Games\Title\XYZ.tmp");
+        // ...and the host's answer, a path under the root, comes back as
+        // the title can use it.
+        assert_eq!(tr(&asked), None);
+        assert_eq!(tr(r"G:\Games\Title"), None, "the root itself");
+        // Case and separator direction do not matter to the host.
+        assert_eq!(tr("g:/games/title/XYZ.tmp"), None);
+        // A title path with a `..` is no host answer: it is translated, and
+        // the climb still stops at the drive's root.
+        assert_eq!(
+            tr(r"G:\Games\Title\..\escaped"),
+            Some(r"G:\Games\Title\Games\escaped".into())
+        );
+        // A name that only starts with the root's letters is translated.
+        assert_eq!(
+            tr(r"G:\Games\TitleTwo\f"),
+            Some(r"G:\Games\Title\Games\TitleTwo\f".into())
+        );
+        // A host path under any mount's root is left alone, whatever letter
+        // the mount took.
+        let free = [(u16::from(b'Y'), root_wide(Path::new(r"C:\save")))];
+        let save: Vec<u16> = r"C:\save\slot1".encode_utf16().collect();
+        assert_eq!(translate_in(&free, &save).map(|v| text(&v)), None);
+    }
+
+    /// The same round trip through the host's own `GetTempFileNameW` and
+    /// `CreateFileW`: the title names its drive root, the name the host made
+    /// comes back under that root, and the title opens it as it is. Needs a
+    /// host `Z:` with a writable `Z:\tmp` to mount onto its own letter, which
+    /// a bare Windows runner need not have; Wine maps `Z:` to `/`. The check
+    /// above covers the translation without a host drive, so this one is
+    /// ignored where the rig named here is absent.
+    #[test]
+    #[ignore = "needs a host Z: with a writable Z:\\tmp (Wine maps Z: to /): cargo test -p lvinux-hle a_temp_file_round_trips_through_a_forced_mount -- --ignored"]
+    fn a_temp_file_round_trips_through_a_forced_mount() {
+        // Z: must be a host drive, or a free mount could take the letter
+        // while this test uses it.
+        // SAFETY: no arguments.
+        assert_ne!(
+            unsafe { GetLogicalDrives() } & (1 << (b'Z' - b'A')),
+            0,
+            "the rig has no host Z: to mount onto"
+        );
+        let name = format!(r"Z:\tmp\lvinux-hle-temp-{}", std::process::id());
+        std::fs::create_dir_all(&name).expect("a writable Z:\\tmp");
+        mount_at('Z', Path::new(&name));
+        let mut out = [0u16; 260];
+        let unique = GetTempFileNameW(
+            w("Z:").as_ptr(),
+            w("lvh").as_ptr(),
+            0,
+            out.as_mut_ptr(),
+        );
+        assert_ne!(unique, 0, "a temp file in the drive's folder");
+        let made = String::from_utf16_lossy(
+            &out[..out.iter().position(|&c| c == 0).expect("a terminated name")],
+        );
+        assert!(
+            made.to_ascii_lowercase()
+                .starts_with(&name.to_ascii_lowercase()),
+            "{made} is under {name}"
+        );
+        // The round trip: this host path is under the root `Z:` stands for.
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const OPEN_EXISTING: u32 = 3;
+        let h = CreateFileW(
+            out.as_ptr(),
+            GENERIC_READ,
+            0,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        );
+        assert_ne!(h as isize, -1, "CreateFileW({made})");
+        host!("kernel32.dll", "CloseHandle": extern "system" fn(Handle) -> i32)(h);
+        std::fs::remove_dir_all(&name).unwrap();
     }
 }

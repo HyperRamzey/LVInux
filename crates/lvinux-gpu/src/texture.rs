@@ -74,6 +74,10 @@ pub(crate) struct Staging {
     /// of 1,120 textures in one frame of run 18.)
     dirty: std::sync::atomic::AtomicBool,
     uploaded: std::sync::atomic::AtomicBool,
+    /// The [`Remaps`] epoch this staging buffer last judged: a later range
+    /// meeting its memory means what it holds is another mapping's
+    /// ([`Staging::catch_up_remaps`]).
+    remap_seen: std::sync::atomic::AtomicU64,
     /// When a list last recorded a use of it (`crate::host::moment`).
     used: std::sync::atomic::AtomicU64,
     /// How many bytes of the texture's memory were mapped when a list last
@@ -345,6 +349,189 @@ unsafe impl Send for Staging {}
 unsafe impl Sync for Staging {}
 
 static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
+
+/// Title-memory remaps since the start ([`remapped`]): the epoch, the
+/// oldest epoch whose ranges were dropped when the list overflowed, and the
+/// ranges kept as `(epoch, at, end)`.
+///
+/// A staging buffer records the epoch it last judged
+/// ([`Staging::remap_seen`]); a range with a later epoch that meets the
+/// texture's memory means the buffer may hold a previous mapping's bytes,
+/// and the next list must read and upload again rather than skip an
+/// unchanged texture. Ranges are kept here rather than applied when they
+/// are told, because that is under the runtime's mapping lock, which the
+/// upload paths take to read title memory: invalidating there would hold
+/// one while waiting for the other.
+#[derive(Default)]
+struct Remaps {
+    /// The epoch of the last range recorded.
+    epoch: u64,
+    /// The oldest epoch whose ranges were dropped: a staging buffer older
+    /// than it is invalidated without a range to check.
+    floor: u64,
+    ranges: Vec<(u64, usize, usize)>,
+}
+
+/// Whether a remap range `(epoch, start, stop)` meets a span `[at, end)`
+/// whose upload state has seen `seen`: a later epoch and a real overlap,
+/// ends that merely meet not an overlap. [`Remaps::stale`] asks it of the
+/// texture's whole memory; [`Remaps::covered`] of each subresource.
+const fn covers(epoch: u64, start: usize, stop: usize, seen: u64, at: usize, end: usize) -> bool {
+    epoch > seen && at < stop && start < end
+}
+
+/// Which of `spans` the ranges whose epoch is later than `seen` meet: a bit
+/// each, from the first. [`Remaps::covered`]'s arithmetic.
+fn covered_bits(ranges: &[(u64, usize, usize)], seen: u64, spans: &[(usize, usize)]) -> u32 {
+    let mut mask = 0u32;
+    for (i, &(at, end)) in spans.iter().take(32).enumerate() {
+        if ranges.iter().any(|&(epoch, start, stop)| covers(epoch, start, stop, seen, at, end)) {
+            mask |= 1u32 << i;
+        }
+    }
+    mask
+}
+
+impl Remaps {
+    /// Ranges kept: a world load tells thousands a second, and only upload
+    /// state that meets one needs it. Past this the oldest half goes and
+    /// [`Remaps::floor`] moves; an upload state older than the floor is
+    /// invalidated without a check, which is safe and rare.
+    const MOST: usize = 4096;
+
+    /// Records a remap of `[at, at + len)` as the next epoch, merged with
+    /// the range before it when it begins where that one ended (a stream of
+    /// pages mapped in order).
+    fn push(&mut self, at: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let end = at.saturating_add(len);
+        self.epoch = self.epoch.wrapping_add(1);
+        if let Some(last) = self.ranges.last_mut()
+            && last.2 == at
+        {
+            last.0 = self.epoch;
+            last.2 = end;
+            return;
+        }
+        self.ranges.push((self.epoch, at, end));
+        if self.ranges.len() > Self::MOST {
+            let half = self.ranges.len() / 2;
+            let dropped = self.ranges.drain(..half).next_back().map(|(epoch, _, _)| epoch);
+            if let Some(epoch) = dropped {
+                self.floor = self.floor.max(epoch);
+            }
+        }
+    }
+
+    /// The epoch to record after judging upload state of `[at, end)` that
+    /// has seen `seen`, and whether the state must be invalidated: a range
+    /// with a later epoch meets it, or it is older than the ranges kept.
+    fn stale(&self, seen: u64, at: usize, end: usize) -> (u64, bool) {
+        if end <= at || seen == self.epoch {
+            return (self.epoch, false);
+        }
+        if seen < self.floor {
+            return (self.epoch, true);
+        }
+        let stale = self.ranges.iter().any(|&(epoch, start, stop)| covers(epoch, start, stop, seen, at, end));
+        (self.epoch, stale)
+    }
+
+    /// Which of `spans` (title addresses, one per subresource) the ranges
+    /// with a later epoch than `seen` meet: a bit each, from the first.
+    /// Every span when the state is older than [`Remaps::floor`] (no range
+    /// is kept for it), none once it has seen the epoch: the whole-buffer
+    /// answer [`Remaps::stale`] gives, one subresource at a time. The
+    /// `LVINUX_UPLOAD_REMAP_PARTS` report reads this and nothing else does.
+    fn covered(&self, seen: u64, spans: &[(usize, usize)]) -> u32 {
+        let all = if spans.len() >= 32 { u32::MAX } else { (1u32 << spans.len()) - 1 };
+        if seen == self.epoch {
+            return 0;
+        }
+        if seen < self.floor {
+            return all;
+        }
+        covered_bits(&self.ranges, seen, spans)
+    }
+}
+
+static REMAPS: Mutex<Remaps> = Mutex::new(Remaps { epoch: 0, floor: 0, ranges: Vec::new() });
+
+/// Since the start: textures whose upload state a title-memory remap
+/// invalidated.
+static REMAP_INVALIDATED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The epoch [`REMAPS`] is at: a staging buffer made now has judged no
+/// earlier remap.
+fn remaps_epoch() -> u64 {
+    REMAPS.lock().unwrap_or_else(|e| e.into_inner()).epoch
+}
+
+/// Since the start, with `LVINUX_UPLOAD_REMAP_PARTS=1`: staging buffers a
+/// remap invalidated that [`Remaps::covered`] could judge, the subresources
+/// they hold, the ones the remap ranges covered, those with every
+/// subresource covered (per-subresource landing would save nothing there),
+/// those with exactly one, those with none (a span-mapping bug: 0 is the
+/// only right answer), and invalidated buffers [`part_spans`] could not
+/// judge (arrays, 3D, thick blocks, multi-sample). Report only: no upload
+/// decision reads it.
+static REMAP_PARTS: [std::sync::atomic::AtomicU64; 7] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+/// Counts one staging buffer a remap invalidated and how many of its `parts`
+/// subresources the ranges covered (`mask`, [`Remaps::covered`]): the report
+/// that decides whether per-subresource landing could ever pay. Logs on the
+/// first buffer and every 256th.
+fn note_parts(mask: u32, parts: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let covered = u64::from(mask.count_ones());
+    let n = REMAP_PARTS[0].fetch_add(1, Relaxed) + 1;
+    REMAP_PARTS[1].fetch_add(parts as u64, Relaxed);
+    REMAP_PARTS[2].fetch_add(covered, Relaxed);
+    if covered == parts as u64 {
+        REMAP_PARTS[3].fetch_add(1, Relaxed);
+    } else if covered == 1 {
+        REMAP_PARTS[4].fetch_add(1, Relaxed);
+    } else if covered == 0 {
+        REMAP_PARTS[5].fetch_add(1, Relaxed);
+    }
+    if n == 1 || n.is_multiple_of(256) {
+        tracing::info!(
+            n,
+            subresources = REMAP_PARTS[1].load(Relaxed),
+            covered = REMAP_PARTS[2].load(Relaxed),
+            whole = REMAP_PARTS[3].load(Relaxed),
+            one = REMAP_PARTS[4].load(Relaxed),
+            none = REMAP_PARTS[5].load(Relaxed),
+            unjudged = REMAP_PARTS[6].load(Relaxed),
+            "subresources a title-memory remap covered of the staging buffers it invalidated, so far (report only; LVINUX_UPLOAD_REMAP_PARTS=1)"
+        );
+    }
+}
+
+/// The runtime remapped title memory `[at, at + len)` (the title's
+/// `XMemMapPhysicalPages` and the page-mapping copies, through
+/// `crate::watch::title_memory_remapped`): the texture in it may now show
+/// another mapping's bytes. Recorded, not applied: this runs under the
+/// runtime's mapping lock, which the upload paths take to read title
+/// memory, and the staging table is not touched here. Each staging buffer
+/// checks the record before it lets an upload be skipped
+/// ([`Staging::catch_up_remaps`]). `LVINUX_UPLOAD_REMAP=0`: never.
+pub(crate) fn remapped(at: usize, len: usize) {
+    if !crate::toggled!("LVINUX_UPLOAD_REMAP") {
+        return;
+    }
+    REMAPS.lock().unwrap_or_else(|e| e.into_inner()).push(at, len);
+}
 
 /// The buffer a texture the host writes is copied through into the texture
 /// of a view the title placed in its memory in another format
@@ -967,6 +1154,10 @@ pub(crate) fn host_written(resource: This) {
         let mut set = HOST_WRITTEN.write().unwrap_or_else(|e| e.into_inner());
         set.get_or_insert_with(Default::default).insert(resource as usize)
     };
+    // An upload of it on its way has run before this copy's list is
+    // submitted, so the copy's bytes are the last ones written, and its
+    // completion does not mark the staging buffer clean ([`ahead::written`]).
+    ahead::written(resource);
     // Diagnostics (run 177): where its title memory is, for placed views
     // the title reads that memory through ([`placed_in_host_written`]).
     if new && let Some((at, desc)) = crate::resource::texture_memory(resource) {
@@ -1458,6 +1649,10 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         return;
     };
     UPLOAD_STAGED.set(true);
+    // A remap since the last look: the staging buffer may hold a previous
+    // mapping's bytes, and the skip below must not be taken
+    // ([`Staging::catch_up_remaps`]).
+    staging.catch_up_remaps();
     use std::sync::atomic::Ordering::Relaxed;
     let baking = BAKING.get();
     if baking {
@@ -1718,6 +1913,10 @@ impl PreludeUpload {
             }
             return None;
         }
+        // A remap since the list was recorded: the staging buffer is not
+        // known to hold the texture's memory, so this upload is not skipped
+        // ([`Staging::catch_up_remaps`]).
+        self.staging.catch_up_remaps();
         let Some(first_upload) = claim_upload(&self.staging.uploaded, &self.staging.dirty) else {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexSkipped, 1);
@@ -2292,6 +2491,45 @@ mod movie_plane_tests {
     }
 }
 
+/// The title-memory span of each of `count` subresources of `layout` read
+/// from level `first` on, from `base`: a tail level shares the first
+/// `alignment` bytes, a standard level is its offset and the bytes its pitch
+/// and rows take. `None` where the console layout does not lay the held
+/// levels out as one prefix (arrays, 3D, thick blocks, multi-sample, more
+/// than 32 subresources): a per-subresource landing could not be told apart
+/// by address there either. Read by the `LVINUX_UPLOAD_REMAP_PARTS` report
+/// only.
+fn part_spans(
+    layout: &lvinux_formats::texture::Layout,
+    first: u32,
+    base: usize,
+    count: usize,
+) -> Option<Vec<(usize, usize)>> {
+    if layout.slices != 1
+        || layout.thick
+        || layout.desc.dimension == lvinux_formats::texture::Dimension::Tex3d
+        || layout.desc.samples != 1
+        || count == 0
+        || count > 32
+    {
+        return None;
+    }
+    let bpe = u64::from(layout.desc.element_bytes);
+    let mut spans = Vec::with_capacity(count);
+    for i in 0..count {
+        let mip = layout.mips.get(first as usize + i)?;
+        let (lo, hi) = match mip.tail {
+            Some(_) => (0u64, layout.alignment),
+            None => (
+                mip.offset,
+                mip.offset + u64::from(mip.pitch) * u64::from(mip.rows) * bpe,
+            ),
+        };
+        spans.push((base.wrapping_add(lo as usize), base.wrapping_add(hi as usize)));
+    }
+    Some(spans)
+}
+
 impl Staging {
     /// Levels on demand: what says, beside the mapping, which levels of
     /// the texture are the title's now. First the lowest level a live view
@@ -2355,6 +2593,73 @@ impl Staging {
         *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Last::default();
     }
 
+    /// Whether a title-memory remap since this staging buffer was last
+    /// judged covers it, and if so, that the buffer no longer holds what
+    /// the texture's memory shows: the next list must read and upload
+    /// again instead of skipping an unchanged texture.
+    ///
+    /// Returns whether this look follows a remap. The write-watch shortcut
+    /// in [`Staging::refresh_timed`] reads through a copy that stands
+    /// unmapped pages as zeros, and a range remapped to nothing must not
+    /// overwrite good pixels with them; the committed-memory check below it
+    /// knows the difference.
+    fn catch_up_remaps(&self) -> bool {
+        if !crate::toggled!("LVINUX_UPLOAD_REMAP") {
+            return false;
+        }
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+        let seen = self.remap_seen.load(Acquire);
+        // The report (`LVINUX_UPLOAD_REMAP_PARTS=1`): which of the buffer's
+        // subresources the remaps cover. Report only — the invalidation
+        // below is the same with it on or off.
+        let report = crate::asked_for!("LVINUX_UPLOAD_REMAP_PARTS");
+        let (epoch, stale, covered) = {
+            let remaps = REMAPS.lock().unwrap_or_else(|e| e.into_inner());
+            let at = self.memory as usize;
+            let (epoch, stale) = remaps.stale(seen, at, at.saturating_add(self.read));
+            let covered = if report && stale {
+                self.parts().map(|parts| (remaps.covered(seen, &parts), parts.len()))
+            } else {
+                None
+            };
+            (epoch, stale, covered)
+        };
+        if epoch == seen {
+            return false;
+        }
+        self.remap_seen.store(epoch, Release);
+        if stale {
+            self.invalidate_upload();
+            match covered {
+                Some((mask, parts)) => note_parts(mask, parts),
+                None if report => {
+                    REMAP_PARTS[6].fetch_add(1, Relaxed);
+                }
+                None => {}
+            }
+        }
+        stale
+    }
+
+    /// The staging buffer no longer holds what the texture's memory last
+    /// showed: nothing is known to be in the host copy, the next refresh
+    /// detiles again ([`Staging::forget`]), and a list records an upload
+    /// where it would have skipped one.
+    fn invalidate_upload(&self) {
+        use std::sync::atomic::Ordering::{Relaxed, Release};
+        self.uploaded.store(false, Release);
+        self.dirty.store(true, Release);
+        self.forget();
+        *self.holds.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let n = REMAP_INVALIDATED.fetch_add(1, Relaxed) + 1;
+        if n == 1 || n.is_multiple_of(1024) {
+            tracing::info!(
+                n,
+                "textures whose upload state a title-memory remap invalidated (LVINUX_UPLOAD_REMAP=0: never)"
+            );
+        }
+    }
+
     /// The title memory the texture is read from: address and bytes.
     pub(crate) fn memory(&self) -> (usize, usize) {
         (self.memory as usize, self.read)
@@ -2365,6 +2670,12 @@ impl Staging {
     fn part(&self, i: usize) -> (u32, u32) {
         let mips = self.mips - self.first;
         (self.first + i as u32 % mips, i as u32 / mips)
+    }
+
+    /// The title-memory span of every subresource it holds, in footprint
+    /// order ([`part_spans`]): `None` where they do not tile its memory.
+    fn parts(&self) -> Option<Vec<(usize, usize)>> {
+        part_spans(&self.layout, self.first, self.memory as usize, self.footprints.len())
     }
 
     /// The host copy holds what the staging buffer was filled from
@@ -2462,6 +2773,10 @@ impl Staging {
     fn refresh_timed(&self) -> usize {
         let size = self.read;
         let start = self.memory as usize;
+        // A remap since the last look: what the staging buffer holds may be
+        // a previous mapping's ([`Staging::catch_up_remaps`]). Taken before
+        // `last`, which an invalidation forgets.
+        let remapped = self.catch_up_remaps();
         let mut last = waited(0, || self.last.lock().unwrap_or_else(|e| e.into_inner()));
         let last = &mut *last;
         let exact = self.exact.swap(false, std::sync::atomic::Ordering::Relaxed);
@@ -2469,7 +2784,7 @@ impl Staging {
         if alone && !exact && last.hash.is_some() {
             return 0;
         }
-        if !alone && let Some((now, changed)) = waited(1, || crate::watch::writes_since(start, start + size, false, last.asked)) {
+        if !alone && !remapped && let Some((now, changed)) = waited(1, || crate::watch::writes_since(start, start + size, false, last.asked)) {
             if !exact && last.asked != 0 && !changed {
                 return 0;
             }
@@ -3328,7 +3643,11 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     there
 }
 
-/// The staging state of a title texture, made on first use.
+/// The staging state of a title texture, made on first use. Keyed by the
+/// resource object: it goes with the object the title releases
+/// ([`forget`]), so a new texture at a reused title address makes its own.
+/// The title address it reads can change under a live object only by a
+/// remap of title memory, which [`remapped`] records for it.
 fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> Option<Arc<Staging>> {
     let texture = &copy.texture;
     // Asked before the table is locked: the sweep lets go of a staging
@@ -3457,6 +3776,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         last: Mutex::default(),
         dirty: std::sync::atomic::AtomicBool::new(true),
         uploaded: std::sync::atomic::AtomicBool::new(false),
+        remap_seen: std::sync::atomic::AtomicU64::new(remaps_epoch()),
         used: std::sync::atomic::AtomicU64::new(crate::host::moment()),
         expected: std::sync::atomic::AtomicU64::new(0),
         on_demand,
@@ -3710,6 +4030,164 @@ mod title_memory_tests {
                 assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
             }
         }
+    }
+}
+
+/// The remap registry behind [`remapped`] and [`Staging::catch_up_remaps`]:
+/// which upload state a range invalidates, and the floor past the list.
+#[cfg(test)]
+mod upload_remap_tests {
+    use super::{Remaps, covers, part_spans};
+
+    /// [`covers`] is the rule [`Remaps::stale`] and [`Remaps::covered`] both
+    /// judge by, for the whole buffer and for one subresource: a later epoch
+    /// and a real overlap, ends that merely meet not an overlap. Pinned at
+    /// compile time, so a drift is a build error (E0080), not a miscount.
+    const _: () = {
+        assert!(covers(1, 0x1000, 0x2000, 0, 0x1800, 0x1c00), "a span inside the range");
+        assert!(covers(1, 0x1000, 0x2000, 0, 0x0c00, 0x1400), "a span the range meets at its head");
+        assert!(covers(1, 0x1000, 0x2000, 0, 0x1c00, 0x2400), "a span the range meets at its end");
+        assert!(!covers(1, 0x1000, 0x2000, 0, 0x2000, 0x2400), "a span beginning where the range ends");
+        assert!(!covers(1, 0x1000, 0x2000, 0, 0x0800, 0x1000), "a span ending where the range begins");
+        assert!(!covers(1, 0x1000, 0x2000, 1, 0x1800, 0x1c00), "state that has seen the range");
+        assert!(!covers(0, 0x1000, 0x2000, 1, 0x1800, 0x1c00), "a range from before the state");
+    };
+
+    /// A remap invalidates the upload state of the textures it covers and
+    /// leaves the rest alone: a range that merely touches an end does not
+    /// meet it, and state that has seen the remap is not invalidated again.
+    #[test]
+    fn a_remap_invalidates_only_the_upload_state_it_covers() {
+        let mut remaps = Remaps::default();
+        remaps.push(0x1000, 0x1000);
+        assert!(remaps.stale(0, 0x1800, 0x1c00).1, "a texture inside the remapped range");
+        assert!(remaps.stale(0, 0x0c00, 0x1400).1, "a texture the range meets at its head");
+        assert!(remaps.stale(0, 0x1800, 0x2000).1, "a texture the range meets at its end");
+        assert!(!remaps.stale(0, 0x2000, 0x2400).1, "a texture just past it");
+        assert!(!remaps.stale(0, 0x0000, 0x1000).1, "a texture ending where the range begins");
+        assert!(!remaps.stale(0, 0x0800, 0x0c00).1, "a texture before it");
+        let (epoch, stale) = remaps.stale(0, 0x1800, 0x1c00);
+        assert!(stale);
+        assert_eq!(epoch, 1);
+        assert!(!remaps.stale(epoch, 0x1800, 0x1c00).1, "state that has seen the remap");
+    }
+
+    /// Pages mapped in order are kept as one range, and a range elsewhere
+    /// is judged on its own epoch.
+    #[test]
+    fn a_run_of_pages_mapped_in_order_is_kept_as_one_range() {
+        let mut remaps = Remaps::default();
+        for i in 0..16 {
+            remaps.push(0x1000 + i * 0x100, 0x100);
+        }
+        assert_eq!(remaps.ranges.len(), 1, "the run merged");
+        assert!(remaps.stale(0, 0x1500, 0x1600).1, "a texture in the merged run");
+        remaps.push(0x9000, 0x100);
+        assert_eq!(remaps.ranges.len(), 2, "a range elsewhere stays apart");
+        assert!(!remaps.stale(16, 0x1500, 0x1600).1, "state that has seen the run");
+        assert!(remaps.stale(16, 0x9000, 0x9100).1, "state from before the later range");
+    }
+
+    /// A range unmapped and mapped again covers the same bytes under a
+    /// later epoch: state that saw the first mapping must be read again, a
+    /// buffer made after the second not.
+    #[test]
+    fn a_range_mapped_again_invalidates_what_saw_it_before() {
+        let mut remaps = Remaps::default();
+        remaps.push(0x4000, 0x1000);
+        let (after_first, stale) = remaps.stale(0, 0x4000, 0x5000);
+        assert!(stale);
+        remaps.push(0x4000, 0x1000);
+        assert!(remaps.stale(after_first, 0x4000, 0x5000).1, "the second mapping");
+        assert!(!remaps.stale(remaps.epoch, 0x4000, 0x5000).1, "a buffer made after it");
+    }
+
+    /// Past the list's keep, state older than the floor is invalidated
+    /// without a range to check, and a kept range still invalidates state
+    /// from before it.
+    #[test]
+    fn state_older_than_the_kept_remaps_is_invalidated() {
+        let mut remaps = Remaps::default();
+        for i in 0..=Remaps::MOST {
+            remaps.push(i * 0x2000, 0x1000);
+        }
+        assert!(remaps.floor > 0, "the list overflowed and dropped its oldest half");
+        assert!(remaps.stale(0, 0x0010, 0x0020).1, "state older than the floor");
+        assert!(!remaps.stale(remaps.epoch, 0x0010, 0x0020).1, "state that has seen every remap");
+        let newest = Remaps::MOST * 0x2000;
+        assert!(
+            remaps.stale(remaps.floor, newest, newest + 0x1000).1,
+            "a kept range invalidates state from before it"
+        );
+    }
+
+    /// The coverage report tells one subresource from another: a remap of
+    /// the bytes one level occupies sets its bit and no other's.
+    #[test]
+    fn a_remaps_coverage_is_counted_a_subresource_at_a_time() {
+        let spans = [(0x1000usize, 0x2000usize), (0x2000, 0x3000), (0x3000, 0x3400)];
+        let mut remaps = Remaps::default();
+        remaps.push(0x2000, 0x1000);
+        assert_eq!(remaps.covered(0, &spans), 0b010, "the middle subresource");
+        remaps.push(0x3000, 0x400);
+        assert_eq!(remaps.covered(0, &spans), 0b110, "the later range meets the third");
+        assert_eq!(remaps.covered(remaps.epoch, &spans), 0, "state that has seen every remap");
+    }
+
+    /// Below the floor no ranges are kept, so every subresource counts as
+    /// covered (the whole-buffer rule too); at the epoch, none is.
+    #[test]
+    fn coverage_is_all_below_the_floor_and_none_at_the_epoch() {
+        let mut remaps = Remaps::default();
+        for i in 0..=Remaps::MOST {
+            remaps.push(i * 0x2000, 0x1000);
+        }
+        let spans = [(0usize, 0x10usize), (0x2000, 0x2010), (0x4000, 0x4010)];
+        assert_eq!(remaps.covered(0, &spans), 0b111, "state older than the floor");
+        assert_eq!(remaps.covered(remaps.epoch, &spans), 0, "state that has seen every remap");
+    }
+
+    /// The subresource spans of a two-dimensional texture tile the bytes it
+    /// reads from level `first` on, and a remap of the memory one level
+    /// occupies covers that level's subresource alone: the granularity the
+    /// counter reports, on a real console layout.
+    #[test]
+    fn the_subresource_spans_of_a_texture_tile_its_memory() {
+        use lvinux_formats::texture::{Desc, Dimension, Layout, Swizzle};
+        let desc = Desc {
+            dimension: Dimension::Tex2d,
+            width: 256,
+            height: 256,
+            depth: 1,
+            mips: 4,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_R_X,
+        };
+        let layout = Layout::new(&desc).unwrap();
+        for first in 0..desc.mips {
+            let count = (desc.mips - first) as usize;
+            let spans = part_spans(&layout, first, 0, count).unwrap();
+            assert_eq!(spans.len(), count);
+            let read = layout.bytes_from(first) as usize;
+            let mut tiled = spans.clone();
+            tiled.sort_unstable();
+            tiled.dedup();
+            assert_eq!(tiled[0].0, 0, "the first span begins the memory read");
+            for pair in tiled.windows(2) {
+                assert_eq!(pair[0].1, pair[1].0, "spans meet, they do not overlap or leave gaps");
+            }
+            assert_eq!(tiled.last().unwrap().1, read, "the last span ends the memory read");
+        }
+        // Level 0 is laid out last (the highest offset), so a remap of its
+        // bytes must set the bit of the subresource that holds them alone.
+        let spans = part_spans(&layout, 0, 0, desc.mips as usize).unwrap();
+        let level0 = layout.mips[0];
+        let bytes = (level0.pitch * level0.rows * desc.element_bytes) as usize;
+        let mut remaps = Remaps::default();
+        remaps.push(level0.offset as usize, bytes);
+        assert_eq!(remaps.covered(0, &spans), 1, "only the subresource holding level 0: {spans:?}");
     }
 }
 

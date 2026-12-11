@@ -1391,6 +1391,14 @@ impl<'a> Lanes<'a> {
                 (r, Some(r))
             }
             "wqm" => {
+                // Contract with the lowering: `Atom::Quad` stands for "some
+                // lane of the quad is in the source mask", and it is lowered
+                // as true. The lanes it adds to a mask may feed derivatives,
+                // exports (which keep their own masks), or reads; a write
+                // whose guard depends on one is refused rather than run for
+                // quad lanes the console's mask excludes (`Lower::write_guard`
+                // in `emit/lower.rs`). The atoms keep the dependence, so a
+                // later `and` that restores the exact mask checks clean.
                 let a = arg(0, self)?;
                 let lo = dst.or(exec_out)?.0;
                 let born = self.born(lo);

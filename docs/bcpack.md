@@ -63,9 +63,11 @@ not need it.
 The 1,076 cases imported from Mandy's synthetic fixture consist of 950 streams
 from an independent symbol encoder, with expected bytes from GDK
 `BCPackDecompress`, and 126 GDK compressor/decompressor roundtrips of synthetic
-BC blocks. They cover all fourteen BC6H modes, 285 valid BC7 controls,
-separate endpoint/index dictionary references, history wrap, fragment resets,
-omitted flush zeros and requests up to 1,024 blocks.
+BC blocks. Fourteen were byte-identical duplicates emitted twice for the same
+endpoint/index pair; removing them leaves 1,062 cases. They cover all fourteen
+BC6H modes, 285 valid BC7 controls, separate endpoint/index dictionary
+references, history wrap, fragment resets, omitted flush zeros and requests up
+to 1,024 blocks.
 
 Tests store synthetic packed inputs and independent output **length/hash** pairs,
 not decoded texture snapshots. The importer computes FNV-1a over the original
@@ -73,16 +75,16 @@ oracle output without invoking the implementation under test. The cases are
 split by format so every generated source file stays below the asset-policy
 size limit. There are no title inputs or images.
 
-| Format | Base exact / rejected | Fixed exact / rejected |
-| --- | ---: | ---: |
-| BC1 | 24 / 25 | 49 / 0 |
-| BC2 | 0 / 49 | 49 / 0 |
-| BC3 | 49 / 0 | 49 / 0 |
-| BC4 | 24 / 25 | 49 / 0 |
-| BC5 | 49 / 0 | 49 / 0 |
-| BC6H | 497 / 0 | 497 / 0 |
-| BC7 | 334 / 0 | 334 / 0 |
-| Total | 977 / 99 | 1,076 / 0 |
+| Format | Base exact / rejected | Fixed exact / rejected | Stale |
+| --- | ---: | ---: | ---: |
+| BC1 | 22 / 25 | 47 / 0 | 0 |
+| BC2 | 0 / 47 | 47 / 0 | 0 |
+| BC3 | 47 / 0 | 47 / 0 | 0 |
+| BC4 | 22 / 25 | 47 / 0 | 0 |
+| BC5 | 47 / 0 | 47 / 0 | 0 |
+| BC6H | 495 / 0 | 429 / 0 | 66 |
+| BC7 | 332 / 0 | 332 / 0 | 0 |
+| Total | 965 / 97 | 996 / 0 | 66 |
 
 The initial local audit compared complete output bytes, independently of the
 committed hash checks. Additional checks exercise truncated requests, zero
@@ -99,14 +101,14 @@ down to `RW10`, and consumes that table by stream bit position; bcdec reads
 the same fields with `bcdec__bitstream_read_bits_r`. Every other BC6H field
 is LSB-first. The decoder previously packed them LSB-first as well.
 
-Because the 1,076 pinned hashes were produced before this correction, 66 no
-longer match: 29 `bc6-mode13-partition*`, all 32 `bc6-mode14-partition*`
+Because the pinned hashes were produced before this correction, 66 of the 1,062
+no longer match: 29 `bc6-mode13-partition*`, all 32 `bc6-mode14-partition*`
 (three mode 13 partitions do not discriminate) and five multi-block
 `bc6-random-*` streams that contain those modes. Those expectations came
 through the same ascending order, so they cannot supply the corrected bytes,
 and the upstream fixture is unavailable. They stay pinned in
 `bcpack_goldens/bc6.rs`; `STALE_BC6_BASE_ORDER` in `bcpack_goldens.rs` names
-them and requires each to still differ from its pinned hash. The other 1,010
+them and requires each to still differ from its pinned hash. The other 996
 hashes still match exactly, and the format order itself is pinned fixture-free
 by `bc6_modes_13_and_14_pack_high_base_bits_most_significant_first`.
 
@@ -118,8 +120,10 @@ cargo test -p lvinux-hle --locked modules::dstorage::tests -- --test-threads=1
 cargo clippy -p lvinux-formats --all-targets --locked -- -D warnings
 ```
 
-To reproduce the generated cases, obtain `tests/fixtures/bcpack-standalone.txt`
-from the Mandy revision above into a directory outside this repository, then:
+To reproduce the generated cases, if you already hold
+`tests/fixtures/bcpack-standalone.txt` from the Mandy revision above (the pull
+request is DMCA-blocked and no longer serves it, as noted above), place it in a
+directory outside this repository, then:
 
 ```powershell
 python tools/gen_bcpack_goldens.py --fixture <outside-repo-fixture> --check

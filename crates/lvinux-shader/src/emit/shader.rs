@@ -1,6 +1,8 @@
 //! A DXIL vertex, pixel, compute or mesh shader under construction: the module,
 //! the `dx.op` declarations it calls, its signatures and bound resources,
-//! and the metadata and container that wrap it up (SM 6.6, validator 1.6).
+//! and the metadata and container that wrap it up (SM 6.6, validator 1.6 —
+//! or SM 6.9 / DXIL 1.9 for a module whose `RayQuery` is allocated with
+//! [`RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS`], `super::with_omm_sm69`).
 
 use super::bitcode::{Attr, Md, Module, Ty, V};
 use super::container::{self, Binding, Psv, SigElement};
@@ -178,10 +180,14 @@ pub(crate) mod flags {
     pub const SAMPLER_HEAP: u64 = 1 << 31;
 }
 
-/// DXIL `dx.op.rayQuery_*` opcodes (SM 6.5/6.6, DXR 1.1).
+/// DXIL `dx.op.rayQuery_*` opcodes (SM 6.5/6.6, DXR 1.1; `ALLOCATE2` SM 6.9).
 /// (Ported from Leslie-d-a/VIctory-NVIDIA-HWRT 570a7f7c; original by dakisback2 85b0b11b.)
 #[allow(dead_code)]
 pub(crate) mod rq_op {
+    /// `dx.op.allocateRayQuery2` (DXIL 1.9): the SM 6.9 allocation, whose
+    /// second operand is a `RayQueryFlag` word. DXC `DxilConstants.h`
+    /// (`AllocateRayQuery2 = 258`).
+    pub const ALLOCATE2: u32 = 258;
     pub const ALLOCATE: u32 = 178;
     pub const TRACE_INLINE: u32 = 179;
     pub const PROCEED: u32 = 180;
@@ -217,6 +223,60 @@ pub(crate) mod rq_op {
     pub const COMMITTED_OBJECT_RAY_DIR: u32 = 212;
     pub const CANDIDATE_INSTANCE_CONTRIBUTION: u32 = 214;
     pub const COMMITTED_INSTANCE_CONTRIBUTION: u32 = 215;
+}
+
+/// `RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS` (DXC `DxilConstants.h`, SM 6.9):
+/// `dx.op.allocateRayQuery2`'s second operand, allowing the query to consult
+/// the opacity micromap an OMM-linked acceleration structure's triangles
+/// name. Emitted only with [`super::with_omm_sm69`] on (`LVINUX_HW_RT_OMM_SM69`
+/// and the host's DXR 1.2 gate).
+pub const RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS: u32 = 0x1;
+/// The operand list after the const ray flags: one `RayQueryFlag` word.
+pub const OMM_RAY_QUERY_FLAGS: [u32; 1] = [RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS];
+
+/// The SM 6.9 / DXIL 1.9 stamp's words (DXC `DxilContainer.h`,
+/// `DxilConstants.h`, `DxilShaderModel.cpp`; see `target/nogo-audit.md` N5).
+/// `dx.version` and `dx.valver` are `[major, minor]`, `dx.shaderModel` is
+/// `[stage, major, minor]`, the DXIL program header's low word is
+/// `kind << 16 | SM69_PROGRAM_VERSION`, and `DxilBitcodeHeader.DxilVersion`
+/// is `SM69_DXIL_VERSION`.
+pub const SM69_DXIL_MAJOR: u32 = 1;
+pub const SM69_DXIL_MINOR: u32 = 9;
+pub const SM69_SM_MAJOR: u32 = 6;
+pub const SM69_SM_MINOR: u32 = 9;
+pub const SM69_PROGRAM_VERSION: u32 = 0x69;
+pub const SM69_DXIL_VERSION: u32 = 0x109;
+
+// Pinned: a drift in any of these words is a container DXC's tools read as
+// another version (the sabotage rule's E0080).
+const _: () = assert!(rq_op::ALLOCATE2 == 258);
+const _: () = assert!(RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS == 0x1);
+const _: () = assert!(OMM_RAY_QUERY_FLAGS.len() == 1 && OMM_RAY_QUERY_FLAGS[0] == 0x1);
+const _: () = assert!(SM69_DXIL_MAJOR == 1);
+const _: () = assert!(SM69_DXIL_MINOR == 9);
+const _: () = assert!(SM69_SM_MAJOR == 6);
+const _: () = assert!(SM69_SM_MINOR == 9);
+const _: () = assert!(SM69_PROGRAM_VERSION == 0x69);
+const _: () = assert!(SM69_DXIL_VERSION == 0x109);
+
+/// The words a module is stamped with: (`dx.version` and `dx.valver` major,
+/// `dx.version` and `dx.valver` minor, `dx.shaderModel` major, its minor, the
+/// program header's low word, `DxilBitcodeHeader.DxilVersion`). SM 6.6 /
+/// DXIL 1.6 unless a `RayQuery` was allocated by the SM 6.9 route — a module
+/// without one stays SM 6.6, byte for byte, under the route.
+pub(crate) const fn stamp(sm69: bool) -> (u32, u32, u32, u32, u32, u32) {
+    if sm69 {
+        (
+            SM69_DXIL_MAJOR,
+            SM69_DXIL_MINOR,
+            SM69_SM_MAJOR,
+            SM69_SM_MINOR,
+            SM69_PROGRAM_VERSION,
+            SM69_DXIL_VERSION,
+        )
+    } else {
+        (1, 6, 6, 6, 0x66, 0x106)
+    }
 }
 
 pub(crate) struct Types {
@@ -346,6 +406,14 @@ pub(crate) struct Shader {
     pub root_uavs: Vec<(u8, V)>,
     /// Root `RaytracingAccelerationStructure` SRVs ([`SLOT_TLAS_BASE`]), likewise.
     pub root_tlas: Vec<(u8, V)>,
+    /// The SM 6.9 opacity-micromap route is on for this translation
+    /// ([`super::with_omm_sm69`]): a lifted `RayQuery` is allocated with
+    /// `dx.op.allocateRayQuery2` and [`RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS`].
+    pub omm_sm69: bool,
+    /// A `RayQuery` was allocated by `dx.op.allocateRayQuery2`: [`Shader::finish`]
+    /// stamps the module SM 6.9 / DXIL 1.9. A module without one stays SM 6.6
+    /// even under the route.
+    pub sm69: bool,
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
@@ -406,6 +474,8 @@ impl Shader {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_tlas: Vec::new(),
+            omm_sm69: super::omm_sm69_route(),
+            sm69: false,
             flags: 0,
             nonuniform_handles: 0,
             threads: None,
@@ -548,12 +618,27 @@ impl Shader {
         h
     }
 
-    /// Allocates a DXR 1.1 `RayQuery` handle (`dx.op.allocateRayQuery`).
+    /// Allocates a DXR 1.1 `RayQuery` handle (`dx.op.allocateRayQuery`, or
+    /// with [`Shader::omm_sm69`] `dx.op.allocateRayQuery2` and the
+    /// opacity-micromap flag, which stamps the module SM 6.9).
     pub fn allocate_ray_query(&mut self, block: usize, const_ray_flags: u32) -> V {
         self.flags |= flags::RAYTRACING_TIER_1_1;
         let f = self.m.i32(const_ray_flags);
         let i32t = self.t.i32;
-        self.op(block, "allocateRayQuery", Attr::NoUnwind, i32t, rq_op::ALLOCATE, &[f])
+        if self.omm_sm69 {
+            self.sm69 = true;
+            let flags = self.m.i32(OMM_RAY_QUERY_FLAGS[0]);
+            self.op(
+                block,
+                "allocateRayQuery2",
+                Attr::NoUnwind,
+                i32t,
+                rq_op::ALLOCATE2,
+                &[f, flags],
+            )
+        } else {
+            self.op(block, "allocateRayQuery", Attr::NoUnwind, i32t, rq_op::ALLOCATE, &[f])
+        }
     }
 
     /// Starts an inline ray traversal (`dx.op.rayQuery_TraceRayInline`).
@@ -836,6 +921,7 @@ impl Shader {
                 (flags::ROVS, used.rovs),
                 (flags::WAVE_OPS, used.wave_ops),
                 (flags::INT64, used.int64),
+                (flags::DOUBLES, used.doubles),
                 (flags::TYPED_UAV_LOADS, used.typed_uav_loads),
                 (flags::RESOURCE_HEAP, used.heap_views),
                 (flags::SAMPLER_HEAP, used.heap_samplers),
@@ -1180,9 +1266,12 @@ impl Shader {
         let ident = self.m.md_str("lvinux");
         let ident = self.m.md_node(vec![Some(ident)]);
         self.m.named_md("llvm.ident", vec![ident]);
-        let one = i32c(&mut self, 1);
-        let six = i32c(&mut self, 6);
-        let version = self.m.md_node(vec![Some(one), Some(six)]);
+        // (SM 6.6 / DXIL 1.6, or 6.9 / 1.9 for a RayQuery allocated with the
+        // opacity-micromap route: [`stamp`])
+        let (dxil_major, dxil_minor, sm_major, sm_minor, program_word, dxil_word) = stamp(self.sm69);
+        let major = i32c(&mut self, dxil_major);
+        let minor = i32c(&mut self, dxil_minor);
+        let version = self.m.md_node(vec![Some(major), Some(minor)]);
         self.m.named_md("dx.version", vec![version]);
         self.m.named_md("dx.valver", vec![version]);
         // Program kinds: 0 pixel, 1 vertex, 2 geometry, 5 compute, 13 mesh.
@@ -1194,7 +1283,11 @@ impl Shader {
             (None, false) => ("vs", 1),
         };
         let name = self.m.md_str(name);
-        let sm = self.m.md_node(vec![Some(name), Some(six), Some(six)]);
+        // (the shader model's major is the DXIL minor's value in the 6.6
+        // stamp, so it reuses that constant and the module is unchanged)
+        let sm_major = if sm_major == dxil_minor { minor } else { i32c(&mut self, sm_major) };
+        let sm_minor = if sm_minor == dxil_minor { minor } else { i32c(&mut self, sm_minor) };
+        let sm = self.m.md_node(vec![Some(name), Some(sm_major), Some(sm_minor)]);
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
@@ -1206,10 +1299,10 @@ impl Shader {
         let bitcode = self.m.write();
         super::bitcode::census::note(&self.m, &bitcode);
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
-        dxil.extend((kind << 16 | 0x66).to_le_bytes());
+        dxil.extend((kind << 16 | program_word).to_le_bytes());
         dxil.extend((((24 + bitcode.len()) / 4) as u32).to_le_bytes());
         dxil.extend(b"DXIL");
-        dxil.extend(0x106u32.to_le_bytes());
+        dxil.extend(dxil_word.to_le_bytes());
         dxil.extend(16u32.to_le_bytes());
         dxil.extend((bitcode.len() as u32).to_le_bytes());
         dxil.extend(&bitcode);
@@ -1402,5 +1495,149 @@ mod tests {
         assert_eq!(elems[1].interp, 1);
         assert_eq!(elems[2].interp, 3);
         assert_eq!(elems[3].interp, 3);
+    }
+
+    /// The DXIL part's program version word and `DxilBitcodeHeader.DxilVersion`
+    /// (offsets 0 and 12: [`Shader::finish`]).
+    fn stamped_words(container: &[u8]) -> (u32, u32) {
+        let c = crate::dxbc::Container::parse(container).expect("a container");
+        let dxil = c.part(crate::dxbc::FourCC(*b"DXIL")).expect("the DXIL part").data;
+        (
+            u32::from_le_bytes(dxil[..4].try_into().expect("4 bytes")),
+            u32::from_le_bytes(dxil[12..16].try_into().expect("4 bytes")),
+        )
+    }
+
+    /// `LVINUX_HW_RT_OMM_SM69` (with its host gate, through
+    /// [`super::super::with_omm_sm69`]): a module without a `RayQuery` is
+    /// SM 6.6 / DXIL 1.6 either way, byte for byte, so the route can never
+    /// restamp a non-RT program.
+    #[test]
+    fn the_omm_route_leaves_a_module_without_a_ray_query_sm_6_6_byte_for_byte() {
+        let plain = || {
+            let mut s = Shader::new(false);
+            s.threads = Some([32, 1, 1]);
+            s.m.terminate(s.entry, super::super::bitcode::Term::Ret);
+            s.finish()
+        };
+        let off = plain();
+        let on = super::super::with_omm_sm69(true, plain);
+        assert_eq!(off, on, "no RayQuery: the route changes nothing");
+        assert_eq!(stamped_words(&off), (5 << 16 | 0x66, 0x106), "compute, SM 6.6 / DXIL 1.6");
+    }
+
+    /// The route stamps SM 6.9 / DXIL 1.9 — DXC's words, the program header
+    /// and the bitcode header — only for a module whose `RayQuery` was
+    /// allocated by `dx.op.allocateRayQuery2`; without the route (or without
+    /// a `RayQuery`) the same module stays SM 6.6 / DXIL 1.6.
+    #[test]
+    fn the_omm_route_stamps_sm_6_9_only_for_a_module_with_a_ray_query() {
+        let build = |on: bool| {
+            super::super::with_omm_sm69(on, || {
+                let mut s = Shader::new(false);
+                s.threads = Some([32, 1, 1]);
+                s.allocate_ray_query(s.entry, 0);
+                s.m.terminate(s.entry, super::super::bitcode::Term::Ret);
+                s.finish()
+            })
+        };
+        let off = build(false);
+        let on = build(true);
+        assert_eq!(stamped_words(&off), (5 << 16 | 0x66, 0x106), "the route off");
+        assert_eq!(stamped_words(&on), (5 << 16 | 0x69, 0x109), "the route on");
+        // The words the const asserts pin, as a function of the route: the
+        // metadata ([1, 9] twice, [stage, 6, 9]), the program header and the
+        // bitcode header's version.
+        assert_eq!(stamp(false), (1, 6, 6, 6, 0x66, 0x106));
+        assert_eq!(stamp(true), (1, 9, 6, 9, 0x69, 0x109));
+    }
+
+    /// The route's allocation is DXC's `dx.op.allocateRayQuery2` (opcode 258)
+    /// with `[constRayFlags, RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS = 0x1]`;
+    /// off the route it is `dx.op.allocateRayQuery` (178) with the flags alone.
+    #[test]
+    fn the_route_allocates_ray_query_2_with_the_opacity_micromap_flag() {
+        let build = |on: bool| {
+            super::super::with_omm_sm69(on, || {
+                let mut s = Shader::new(false);
+                s.allocate_ray_query(s.entry, 0x2a);
+                s
+            })
+        };
+        let on = build(true);
+        let calls: Vec<_> = on.m.call_args("dx.op.allocateRayQuery2").collect();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].len(), 3, "opcode, const ray flags, RayQueryFlag");
+        assert_eq!(on.m.int_value(calls[0][0]), Some(258));
+        assert_eq!(on.m.int_value(calls[0][1]), Some(0x2a));
+        assert_eq!(on.m.int_value(calls[0][2]), Some(0x1), "allow opacity micromaps");
+        assert_eq!(on.m.call_args("dx.op.allocateRayQuery").count(), 0);
+        assert!(on.sm69, "the allocation stamps the module");
+
+        let off = build(false);
+        let calls: Vec<_> = off.m.call_args("dx.op.allocateRayQuery").collect();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].len(), 2, "opcode and the const ray flags only");
+        assert_eq!(off.m.int_value(calls[0][0]), Some(178));
+        assert_eq!(off.m.int_value(calls[0][1]), Some(0x2a));
+        assert_eq!(off.m.call_args("dx.op.allocateRayQuery2").count(), 0);
+        assert!(!off.sm69);
+    }
+
+    /// [`flags::DOUBLES`] is declared only while the optimised module holds
+    /// a 64-bit float: `DEAD` removes a `makeDouble` whose result nothing
+    /// reads, and the flag goes with it (the validator compares the flags
+    /// with what the code uses). A live one keeps the flag.
+    #[test]
+    fn the_doubles_flag_is_cleared_with_its_last_use() {
+        use super::super::bitcode::{Attr, Term, opt};
+        let sfi0 = |container: &[u8]| {
+            let c = crate::dxbc::Container::parse(container).expect("a container");
+            let part = c
+                .part(crate::dxbc::FourCC(*b"SFI0"))
+                .expect("the SFI0 part")
+                .data;
+            u64::from_le_bytes(part[..8].try_into().expect("8 bytes"))
+        };
+        let build = |alive: bool| {
+            super::super::with_shader_opt(opt::MODULE, || {
+                let mut s = Shader::new(false);
+                s.threads = Some([32, 1, 1]);
+                let (f64t, i32t) = (s.m.double(), s.t.i32);
+                let fty = s.m.func_ty(f64t, vec![i32t, i32t]);
+                s.m.ptr(fty);
+                let make =
+                    s.m.function("dx.op.makeDouble.f64", fty, Some(Attr::ReadNone), false);
+                let (lo, hi) = (s.m.i32(0), s.m.i32(1));
+                let d = s.m.call(s.entry, make, vec![lo, hi]);
+                s.flags |= flags::DOUBLES;
+                if alive {
+                    let pair = s.m.named_struct("dx.types.splitdouble", vec![i32t, i32t]);
+                    let sfty = s.m.func_ty(pair, vec![f64t]);
+                    s.m.ptr(sfty);
+                    let split = s.m.function(
+                        "dx.op.splitDouble.f64",
+                        sfty,
+                        Some(Attr::ReadNone),
+                        false,
+                    );
+                    let sp = s.m.call(s.entry, split, vec![d]);
+                    let low = s.m.extract(s.entry, sp, 0);
+                    let sty = s.m.func_ty(i32t, vec![i32t, i32t]);
+                    s.m.ptr(sty);
+                    let store =
+                        s.m.function("dx.op.bufferStore.i32", sty, Some(Attr::NoUnwind), false);
+                    s.m.call(s.entry, store, vec![low, lo]);
+                }
+                s.m.terminate(s.entry, Term::Ret);
+                s.finish()
+            })
+        };
+        assert_eq!(
+            sfi0(&build(false)) & 0x1,
+            0,
+            "a dead double leaves no DOUBLES requirement"
+        );
+        assert_eq!(sfi0(&build(true)) & 0x1, 0x1, "a live double is declared");
     }
 }

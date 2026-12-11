@@ -763,15 +763,60 @@ fn bvh_no_hit_policy_is_opt_in_and_blocked_when_builder_is_on() {
 }
 
 /// Shadow-ray programs are told by name: the shadow programs, not the other
-/// tracers (reflections, probes, the collision rays).
+/// tracers (reflections, probes, the collision rays). The test forces
+/// `LVINUX_SHADOW_RAYS_LIT` both ways, so its expectations do not depend on
+/// the ambient environment (whose value the process caches in a `OnceLock`).
 #[test]
 fn shadow_ray_programs_are_told_by_name() {
-    use super::lower::intersect::occlusion_program;
+    use super::lower::intersect::{TEST_SHADOW_RAYS_LIT, occlusion_program};
+
+    /// Forces [`super::lower::intersect::shadow_rays_lit`]'s answer for this
+    /// test thread and restores the previous override on drop.
+    struct ForceLit(Option<bool>);
+    impl ForceLit {
+        fn set(on: bool) -> Self {
+            let previous = TEST_SHADOW_RAYS_LIT.with(std::cell::Cell::get);
+            TEST_SHADOW_RAYS_LIT.set(Some(on));
+            ForceLit(previous)
+        }
+    }
+    impl Drop for ForceLit {
+        fn drop(&mut self) {
+            TEST_SHADOW_RAYS_LIT.set(self.0);
+        }
+    }
+
+    let _lit = ForceLit::set(false);
     assert!(occlusion_program(b"..CS_RaytraceShadows_Mixed_22f3acbc_Wrapped.."));
     assert!(!occlusion_program(b"..CS_RaytraceVBuffer_0a1b2c3d_Wrapped.."));
     assert!(!occlusion_program(b"..CS_ScreenProbes_TraceRays_BVH.."));
     assert!(!occlusion_program(b"..CS_CollisionRaytraced.."));
     assert!(!occlusion_program(b"..CS_RayMiss_de6b91a6_Wrapped.."));
+    // The translate entry point receives a built container, and the bytes are
+    // searched over all of it: a name in a part's body is found, a container
+    // without it is not (`occlusion_program` states why no part is known to
+    // carry the program's name as a field).
+    let shadow = crate::dxbc::build(&[
+        (crate::dxbc::FourCC::DXIL, &[0u8; 8]),
+        (
+            crate::dxbc::FourCC(*b"NAME"),
+            b"CS_RaytraceShadows_Mixed_22f3acbc_Wrapped\0",
+        ),
+    ]);
+    assert!(occlusion_program(&shadow));
+    let other = crate::dxbc::build(&[
+        (crate::dxbc::FourCC::DXIL, &[0u8; 8]),
+        (crate::dxbc::FourCC(*b"NAME"), b"CS_RaytraceVBuffer_0a1b2c3d_Wrapped\0"),
+    ]);
+    assert!(!occlusion_program(&other));
+
+    // `LVINUX_SHADOW_RAYS_LIT=1`: the same names are not shadow programs, so
+    // their rays are let through as the switch documents.
+    drop(_lit);
+    let _lit = ForceLit::set(true);
+    assert!(!occlusion_program(b"..CS_RaytraceShadows_Mixed_22f3acbc_Wrapped.."));
+    assert!(!occlusion_program(&shadow));
+    assert!(!occlusion_program(&other));
 }
 
 /// With `LVINUX_BVH_NO_HIT=1` a node test lowers and validates with zero

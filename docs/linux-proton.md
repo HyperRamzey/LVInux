@@ -251,6 +251,47 @@ So on this setup MFG Unlocker does not give frame generation; FSR 3 frame
 generation is the way on RTX 20 and 30 cards. Why NGX refuses the feature
 under Proton was not found.
 
+## DXR 1.2 and `VKD3D_CONFIG=dxr12` (source reading, not yet run)
+
+The launch environment sets `VKD3D_CONFIG=dxr12`; this records what the flag
+does in the vkd3d-proton source we have (tag `v3.2`, commit `16ff748`). The
+working runbook with the full citations and the A/B arms is
+`target/dxr12-runbook.md`.
+
+The tier ladder is in `libs/vkd3d/device.c:9142-9215`. 1.0 needs the
+ray-tracing and acceleration-structure features and the tier-1.0 RTAS VBO
+formats (`:9172-9192`, `:9153-9161`); 1.1 adds `rayQuery`, primitive culling
+and the tier-1.1 formats (`:9194-9207`); 1.2 is reached when
+`supports_opacity_micromap` is true (`:9210-9214`), which is the Vulkan
+`VK_KHR_opacity_micromap` feature (`:1735-1738`, `:1885`). That extension is
+enabled unless `nodxr` (`:99`).
+
+`dxr12` itself is declared (`include/private/config_flag_decl.h:32`) and the
+README calls it "enables experimental support for DXR 1.2"
+(`README.md:208`), but no code in the v3.2 source reads the flag: `git grep
+DXR_1_2` finds only the declaration. On that source a driver with the
+extension reports tier 12 with or without the variable, and one without it
+reports tier 11 either way. Whether Proton's shipped build matches the tag
+cannot be settled from this checkout: its
+`files/lib/wine/vkd3d-proton/version` names commit `2576c0b4`, not
+`16ff748`.
+
+The list syntax is commas or semicolons, members matching exactly
+(`libs/vkd3d-common/debug.c:439-442`): `VKD3D_CONFIG=dxr12`, never
+`dxr12=1`. Proton's launcher inherits the host environment (`proton:1507`)
+and appends its own options (`proton:66-70`), so the variable should reach
+the layer; the proof is the `VKD3D_CONFIG='...'` line vkd3d-proton logs at
+`VKD3D_DEBUG=info` (`device.c:621`).
+
+Tier 12 does not by itself make a RayQuery consult a micromap. That needs
+the NVAPI `SetCreatePipelineStateFlagsNVAPI` opt-in
+(`device_vkd3d_ext.c:437-482`), which lvinux never calls, so its shaders and
+PSOs do not change with the reported tier; the only visible difference is
+`D3D12_FEATURE_D3D12_OPTIONS5.RaytracingTier`, and our own gate accepts
+`>= 1.1` (`crates/lvinux-gpu/src/hwrt.rs:600-604`). A driver without the
+extension reports tier 11 and refuses OMM-array prebuilds
+(`device.c:8011-8015`).
+
 ## Not tested
 
 DLSS in the title, frame generation (DLSS or FSR 3), HDR, other cards and

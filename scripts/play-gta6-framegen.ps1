@@ -17,14 +17,17 @@ param(
     [string]$GameDir = '',
     [switch]$Check,
     [switch]$NoBackup,
-    # 启用人脸网格重定位计算，修复人物只剩眼睛、牙齿而脸部网格缺失的问题。
+    # Enables the face-mesh relocation pass: fixes characters left with only eyes and teeth
+    # when the face mesh is missing.
     [switch]$FaceMeshFix
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
+. (Join-Path $PSScriptRoot 'rig-rules.ps1')
 
-# 标题管线哈希：前者是贴花堆整理（不是人脸），后者是热浪/折射。
-# 默认启动两者都运行；-FaceMeshFix 现在只说明它不再需要。
+# Title pipeline hashes: the first is the decal heap tidy-up (not a face pass), the second is
+# heat haze/refraction. Both run by default at start; -FaceMeshFix now only says it is no
+# longer needed.
 $FACE_MESH_RELOCATION_HASH = '02384a60fda6f2d0'
 $HEAT_HAZE_HASH = '731a39171b568298'
 
@@ -69,15 +72,17 @@ $lvinux = Join-Path $repo 'target\release\lvinux.exe'
 $fx = Join-Path $repo 'amd-sdk\FidelityFX\bin'
 
 # DLSS frame generation is RTX 40 and later; before it the layer falls back to AMD's FSR 3 (2x at most),
-# which needs AMD's own DLLs. The same test the layer makes (lvinux-gpu, streamline::dlss_framegen_card).
+# which needs AMD's own DLLs. The layer's own test (lvinux-gpu, streamline::dlss_framegen_card) is the
+# card's generation from its name, 40 or more (rig-rules.ps1, shared with play-rig.ps1's tests).
 function Test-DlssFrameGenCard([string]$name) {
-    if (-not $name) { return $false }
-    $u = $name.ToUpperInvariant()
-    if ($u -match 'QUADRO') { return $false }
-    if ($u -match ' ADA|BLACKWELL|RTX PRO') { return $true }
-    return [bool]($u -match 'RTX\s*(40|50)\d\d(?!\d)')
+    return ((Get-RtxGeneration $name) -ge 40)
 }
-$gpuName = (Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'NVIDIA' } | Select-Object -First 1).Name
+# The adapter's name whatever its vendor: the FSR fallback below must know when DLSS frame
+# generation is not available, and a non-NVIDIA card has no DLSS at all. An NVIDIA adapter wins
+# on a machine that has one too.
+$adapters = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object { $_.Name })
+$gpuName = ($adapters | Where-Object { $_.Name -match 'NVIDIA' } | Select-Object -First 1).Name
+if (-not $gpuName) { $gpuName = ($adapters | Select-Object -First 1).Name }
 # Which frame generation is asked for: GTA6_FG_TYPE, then what was last chosen in the F1 menu, which wins
 # because play-foxhound.ps1 reads that same file over anything passed to it.
 $fgType = 'auto'
@@ -91,7 +96,7 @@ if (Test-Path -LiteralPath $menuFile) {
     }
 }
 # AMD's files are wanted when FSR 3 was chosen outright, or when auto has no DLSS frame generation to use.
-$needsFsr = ($fgType -eq 'fsr') -or ($fgType -eq 'auto' -and $gpuName -and -not (Test-DlssFrameGenCard $gpuName))
+$needsFsr = ($fgType -eq 'fsr') -or ($fgType -eq 'auto' -and -not (Test-DlssFrameGenCard $gpuName))
 $hasFsr = Test-Path (Join-Path $fx 'amd_fidelityfx_framegeneration_dx12.dll')
 $fsrText = if ($hasFsr) {
     "present ($fx)"
@@ -101,9 +106,10 @@ $fsrText = if ($hasFsr) {
     'not needed (this card does DLSS frame generation)'
 }
 $hags = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' -Name HwSchMode -ErrorAction SilentlyContinue).HwSchMode
-$isWin11 = [Environment]::OSVersion.Version.Build -ge 22000
-$hagsOn = ($hags -eq 2) -or ($null -eq $hags -and $isWin11)
-$hagsOff = -not $hagsOn
+$build = [Environment]::OSVersion.Version.Build
+$isWin11 = $build -ge 22000
+# Absent on Windows 11 means on by default (rig-rules.ps1 Test-HagsOn, shared with play-rig.ps1).
+$hagsOn = Test-HagsOn $hags $build
 $hagsText = if ($hags -eq 2) {
     'on'
 } elseif ($null -eq $hags -and $isWin11) {
@@ -117,7 +123,7 @@ if ($Check) {
     Write-Host "game:    $gameExe"
     Write-Host "mode:    $Mode ($what)"
     Write-Host "DLSS:    $(if (Test-Path (Join-Path $sl 'sl.interposer.dll')) { 'present' } else { 'not yet (downloaded at first start)' })"
-    Write-Host "GPU:     $(if ($gpuName) { $gpuName } else { 'no NVIDIA card found' })"
+    Write-Host "GPU:     $(if ($gpuName) { $gpuName } else { 'no video card found' })"
     Write-Host "FSR 3:   $fsrText"
     Write-Host "built:   $(if (Test-Path $lvinux) { 'yes' } else { 'no (built at first start)' })"
     Write-Host "HAGS:    $hagsText"
@@ -182,7 +188,9 @@ if ($opts.FrameGen -and $needsFsr -and -not $hasFsr) {
     } catch { Write-Host "Could not get them ($($_.Exception.Message)): the game runs without frame generation." }
     if (-not $hasFsr) { Write-Host "AMD's files are still not in ${fx}: frame generation stays off. Get-AMD-FSR.cmd gets them on its own." }
 }
-if ($hagsOff) { Write-Host 'Hardware-accelerated GPU scheduling is off: frame generation will not work until it is on.' }
+# Only when frame generation was asked for: mode 2 runs without it and the warning would be noise.
+$hagsNotice = Get-FrameGenHagsNotice ([bool]$opts.FrameGen) $hagsOn
+if ($hagsNotice) { Write-Host $hagsNotice }
 
 # 4. Start (play-foxhound.ps1 builds target\release\lvinux.exe the first time).
 if (-not (Test-Path $lvinux)) { Write-Host 'First start: building the layer, a few minutes ...' }

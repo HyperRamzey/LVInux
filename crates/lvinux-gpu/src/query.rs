@@ -222,6 +222,14 @@ mod occlusion {
             address
         }
 
+        /// Whether anything of a query was recorded on the list since its
+        /// reset: a segment still open, a segment begun or ended, or a
+        /// resolve's destination held. An empty submission must keep such a
+        /// list (`LVINUX_EMPTY_SUBMIT`; CNF `d964563` `queries.has_work`).
+        pub(crate) fn has_work(&self) -> bool {
+            !self.open.is_empty() || !self.slots.is_empty() || !self.destinations.is_empty()
+        }
+
         pub(crate) fn result_slot(&mut self, heap: This, index: u32) -> Option<usize> {
             Some(self.hold_slot(occlusion_heap(heap, index)?, index))
         }
@@ -287,12 +295,50 @@ mod occlusion {
         begin_kind == end_kind && !dropped
     }
 
-    pub(crate) fn readback() -> Option<(ID3D12Resource, usize)> {
+    /// A read-back buffer mapped for the list that took it: [`readback`]'s
+    /// mapping, released when that list lets the value go. The pool hands a
+    /// buffer out once nobody else holds it (`crate::host::Host::read_back_buffer`),
+    /// so what matters is the pairing: without this value's `Unmap` the
+    /// buffer keeps an unpaired mapping, a leaked map count carried across
+    /// pooled reuse, and the pointer handed out would outlive the value
+    /// that owns it. `Map` nests (the API counts mappings), so a second
+    /// `Map` is not refused: the leak is silent.
+    pub(crate) struct Readback {
+        buffer: ID3D12Resource,
+        data: usize,
+    }
+
+    impl Readback {
+        pub(crate) fn buffer(&self) -> &ID3D12Resource {
+            &self.buffer
+        }
+
+        pub(crate) fn data(&self) -> usize {
+            self.data
+        }
+    }
+
+    impl Drop for Readback {
+        fn drop(&mut self) {
+            // SAFETY: `readback` mapped this buffer and nothing has unmapped
+            // it since; the mapping lives exactly as long as this value.
+            unsafe { self.buffer.Unmap(0, None) };
+        }
+    }
+
+    pub(crate) fn readback() -> Option<Readback> {
         let buffer = crate::host::host_made()?.read_back_buffer((READBACK_SLOTS * size_of::<u64>()) as u64)?;
         let mut data = std::ptr::null_mut();
-        // SAFETY: CPU-readable readback memory. Kept mapped for the lifetime of the buffer.
+        // SAFETY: CPU-readable readback memory. The mapping is released by
+        // the `Readback` when the list that holds it is done.
         unsafe { buffer.Map(0, None, Some(&mut data)) }.ok()?;
-        (!data.is_null()).then_some((buffer, data as usize))
+        if data.is_null() {
+            // A mapping with no pointer is still a mapping: give it back.
+            // SAFETY: `Map` succeeded just above and nothing unmapped it.
+            unsafe { buffer.Unmap(0, None) };
+            return None;
+        }
+        Some(Readback { buffer, data: data as usize })
     }
 
     #[cfg(test)]
@@ -330,6 +376,33 @@ mod occlusion {
             let reference = Reference::heap(heap);
             assert_eq!(release(heap), 1);
             assert_eq!(reference.get(), heap);
+        }
+
+        /// The read-back mapping is released when the list that mapped it
+        /// lets it go: with the pool on, the second `readback()` is lent the
+        /// same buffer and maps it again, exercising the pairing on the
+        /// pooled path. Nested `Map` is supported, so this run does not by
+        /// itself discriminate a missing `Unmap`; that leak is silent.
+        #[test]
+        #[ignore = "wants a host device, LVINUX_READ_BACK_POOL=1 LVINUX_QUERIES=1"]
+        fn a_dropped_readback_is_released_before_the_pool_lends_it_again() {
+            assert_eq!(
+                std::env::var("LVINUX_READ_BACK_POOL").as_deref(),
+                Ok("1"),
+                "the pool must be on, or the second `readback()` takes a fresh buffer and proves nothing"
+            );
+            if crate::host::host_made().is_none() {
+                return;
+            }
+            let first = readback().expect("the first list maps a read-back");
+            let buffer = windows::core::Interface::as_raw(first.buffer()) as usize;
+            drop(first);
+            let second = readback().expect("the pool's buffer maps again once the first list let it go");
+            assert_eq!(
+                windows::core::Interface::as_raw(second.buffer()) as usize,
+                buffer,
+                "the pool lent another buffer: the same-buffer case was not exercised"
+            );
         }
     }
 }

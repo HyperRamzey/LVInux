@@ -588,11 +588,35 @@ pub fn use_library(shaders: PathBuf) {
     crate::shader_cache::use_shader_cache(shaders);
 }
 
-/// Writes the library [`use_library`] filled. Returns whether the library's
-/// file was written; false when there is no cache folder, nothing new was
-/// stored, or the write failed (which `save` warns about).
-pub fn keep_library() -> bool {
-    super::library::save(true)
+/// What [`keep_library`] made of the library's file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kept {
+    /// The file was written and holds every pipeline stored so far.
+    Written,
+    /// Nothing new had to be written: the file already holds every pipeline
+    /// stored, so a mark made now is as true as after a write.
+    Already,
+    /// The file was not written (no cache folder, a write deferred or held, or
+    /// an error; the log says why): a mark would promise what it does not hold.
+    Failed,
+}
+
+/// [`keep_library`]'s answer from the library's own three-way report: only a
+/// real failure is a failure ("nothing new" leaves the file holding what the
+/// marks promise).
+fn kept(saved: super::library::Saved) -> Kept {
+    match saved {
+        super::library::Saved::Written => Kept::Written,
+        super::library::Saved::NothingNew => Kept::Already,
+        super::library::Saved::Failed => Kept::Failed,
+    }
+}
+
+/// Writes the library [`use_library`] filled, and says what came of it: a
+/// caller that marks pipelines done keeps its marks for [`Kept::Written`] and
+/// [`Kept::Already`], and only [`Kept::Failed`] leaves a mark untrue.
+pub fn keep_library() -> Kept {
+    kept(super::library::save_report(true))
 }
 
 /// Makes the host pipelines of those of `which` (numbers in the file) and
@@ -828,6 +852,17 @@ impl GraphicsState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A save with nothing new to write is not a failed save: the file still
+    /// holds what was stored, so `warm` may keep its marks and stop re-making
+    /// those pipelines.
+    #[test]
+    fn a_save_with_nothing_new_is_not_a_failure() {
+        use super::super::library::Saved;
+        assert_eq!(kept(Saved::Written), Kept::Written);
+        assert_eq!(kept(Saved::NothingNew), Kept::Already, "nothing new is not a failure");
+        assert_eq!(kept(Saved::Failed), Kept::Failed);
+    }
 
     #[test]
     fn a_state_comes_back_as_it_was() {

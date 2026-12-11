@@ -540,6 +540,11 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
     if u32_at(meta, 8)? as usize * 4 != code.len() {
         return Err(Malformed("FSPX code size disagrees"));
     }
+    // The kind-7 header's size field counts the bytes after +0x14; the loose
+    // path checks the same header in `loose_metadata`.
+    if u32_at(meta, 4)? as usize + 0x14 != meta.len() {
+        return Err(Malformed("FSPX metadata size disagrees"));
+    }
     let wave64 = u16_at(packet, PACKET_FLAGS)? & PACKET_WAVE32 == 0;
     // VGPRs in granules of 4 (wave64) or 8 (wave32).
     let granules = (u32_at(packet, PACKET_RSRC1)? & 0x3F) + 1;
@@ -565,7 +570,13 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
 fn records(meta: &[u8], from: usize) -> Result<(Vec<RootParam>, Vec<UsedResource>), ShaderError> {
     let mut layout: Vec<RootParam> = Vec::new();
     let mut used = Vec::new();
-    for e in meta.get(from..).unwrap_or(&[]).as_chunks::<FSPX_RECORD>().0 {
+    let data = meta
+        .get(from..)
+        .ok_or(Malformed("FSPX metadata shorter than its records"))?;
+    if data.len() % FSPX_RECORD != 0 {
+        return Err(Malformed("FSPX metadata record cut short"));
+    }
+    for e in data.as_chunks::<FSPX_RECORD>().0 {
         match e[0] {
             0x41 => {}
             0x42 => continue,
@@ -665,16 +676,20 @@ pub fn loose_metadata(meta: &[u8]) -> Result<LooseMetadata, ShaderError> {
 /// metadata ([`loose_metadata`]). The parts go into an `ACCC` part as the
 /// FSPX layout [`fspx_program`] reads, so the program takes the path a
 /// container's does. Refused unless the registers name a thread group of
-/// at most 1024 threads and the SGPRs it starts with, since a guessed one
-/// would run the code wrong.
+/// at most 1024 threads, since a guessed one would run the code wrong. A
+/// zero `COMPUTE_PGM_RSRC2` is a legal register set (no user SGPRs, no
+/// system SGPRs, no scratch), so it is not refused.
 pub fn loose_compute(packet: &[u8], code: &[u8], meta: &[u8]) -> Result<Vec<u8>, ShaderError> {
     if packet.len() != 0x1c {
         return Err(Malformed("loose pipeline registers of an unknown size"));
     }
-    let threads: u32 = (0..3)
-        .map(|i| u16_at(packet, PACKET_THREADS + 2 * i).map(u32::from))
-        .product::<Result<u32, _>>()?;
-    if threads == 0 || threads > 1024 || u32_at(packet, PACKET_RSRC2)? == 0 {
+    // Taken wide: a u32 product of the three u16 dimensions wraps before the
+    // guard can see it (24832 * 257 * 673 is 2^32 + 256, which would read as
+    // 256 threads and pass the limit).
+    let threads: u64 = (0..3)
+        .map(|i| u16_at(packet, PACKET_THREADS + 2 * i).map(u64::from))
+        .product::<Result<u64, _>>()?;
+    if threads == 0 || threads > 1024 {
         return Err(Malformed("loose pipeline registers without a thread group"));
     }
     let m = loose_metadata(meta)?;
@@ -692,7 +707,15 @@ pub fn loose_compute(packet: &[u8], code: &[u8], meta: &[u8]) -> Result<Vec<u8>,
     kind7.extend([0; 8]);
     kind7.extend([0x40, 0, 0, 0]);
     kind7.extend(records);
-    let parts: [(u32, &[u8]); 3] = [(FSPX_PACKET, packet), (FSPX_CODE, code), (FSPX_METADATA, &kind7)];
+    let fspx = fspx_part(packet, code, &kind7);
+    fspx_program(&fspx)?;
+    Ok(crate::dxbc::build(&[(crate::FourCC::ACCC, &fspx)]))
+}
+
+/// The `ACCC` part [`fspx_program`] reads, from the three parts
+/// [`loose_compute`] hands over.
+fn fspx_part(packet: &[u8], code: &[u8], meta: &[u8]) -> Vec<u8> {
+    let parts: [(u32, &[u8]); 3] = [(FSPX_PACKET, packet), (FSPX_CODE, code), (FSPX_METADATA, meta)];
     let mut fspx = Vec::new();
     fspx.extend(b"FSPX");
     fspx.extend(FSPX_VERSION.to_le_bytes());
@@ -711,8 +734,7 @@ pub fn loose_compute(packet: &[u8], code: &[u8], meta: &[u8]) -> Result<Vec<u8>,
     }
     let size = fspx.len() as u32;
     fspx[12..16].copy_from_slice(&size.to_le_bytes());
-    fspx_program(&fspx)?;
-    Ok(crate::dxbc::build(&[(crate::FourCC::ACCC, &fspx)]))
+    fspx
 }
 
 fn u16_at(data: &[u8], at: usize) -> Result<u16, ShaderError> {
@@ -1790,6 +1812,53 @@ mod tests {
         // group, no RSRC2.
         assert!(loose_compute(&packet([0x49ef, 0, 1], 0), &code, &loose_v3()).is_err());
         assert!(loose_compute(&packet([64, 32, 1], 0x8c), &code, &loose_v3()).is_err());
+    }
+
+    #[test]
+    fn loose_compute_accepts_no_user_sgprs() {
+        let mut code = vec![0u8; 0x40];
+        code[0x3c..].copy_from_slice(&0xbf81_0000u32.to_le_bytes());
+        // COMPUTE_PGM_RSRC2 == 0: no user SGPRs, no system SGPRs, no scratch,
+        // one thread-id VGPR. The thread group alone makes it a real packet.
+        let c = loose_compute(&packet([8, 8, 1], 0), &code, &loose_v3()).unwrap();
+        let c = crate::Container::parse(&c).unwrap();
+        let p = native_programs(c.part(crate::FourCC::ACCC).unwrap().data).unwrap().remove(0);
+        assert_eq!(p.io, StageIo::Cs(ComputeIo { rsrc2: 0, threads: [8, 8, 1] }));
+    }
+
+    #[test]
+    fn a_thread_group_that_overflows_is_refused() {
+        let mut code = vec![0u8; 0x40];
+        code[0x3c..].copy_from_slice(&0xbf81_0000u32.to_le_bytes());
+        // 24832 * 257 * 673 is 2^32 + 256: a u32 product wraps to a legal
+        // 256-thread group, which the guard would accept. In u64 the guard
+        // sees the real 4294967552-thread group and refuses it.
+        assert!(loose_compute(&packet([24832, 257, 673], 0x8c), &code, &loose_v3()).is_err());
+    }
+
+    #[test]
+    fn fspx_metadata_size_and_a_cut_record_are_refused() {
+        let mut code = vec![0u8; 0x60 * 4];
+        code[0x17c..].copy_from_slice(&0xbf81_0000u32.to_le_bytes());
+        let packet = packet([64, 1, 1], 0x8c);
+        let meta = loose_v403();
+        assert!(fspx_program(&fspx_part(&packet, &code, &meta)).is_ok());
+        let declared = u32::from_le_bytes(meta[4..8].try_into().unwrap());
+        // The kind-7 size field names fewer bytes than the entry holds.
+        let mut short = meta.clone();
+        short[4..8].copy_from_slice(&(declared - 4).to_le_bytes());
+        assert_eq!(
+            fspx_program(&fspx_part(&packet, &code, &short)).unwrap_err(),
+            Malformed("FSPX metadata size disagrees")
+        );
+        // One byte past the last record, with the size field naming it.
+        let mut cut = meta.clone();
+        cut.push(0);
+        cut[4..8].copy_from_slice(&(declared + 1).to_le_bytes());
+        assert_eq!(
+            fspx_program(&fspx_part(&packet, &code, &cut)).unwrap_err(),
+            Malformed("FSPX metadata record cut short")
+        );
     }
 
     /// A pixel program: `words` of code and `patches` over it.
