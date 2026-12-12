@@ -20,7 +20,7 @@ user=steamuser
 [[ -d $prefix/drive_c/users/$user ]] || user=$(id -un)
 dest=$prefix/drive_c/users/$user/AppData/Local/lvinux/nvidia-sdk/Streamline
 bin=$dest/bin/x64
-dlls=(sl.interposer.dll sl.common.dll sl.dlss.dll sl.dlss_g.dll sl.reflex.dll sl.pcl.dll nvngx_dlss.dll nvngx_dlssg.dll)
+dlls=(sl.interposer.dll sl.common.dll sl.dlss.dll sl.dlss_d.dll sl.dlss_g.dll sl.reflex.dll sl.pcl.dll nvngx_dlss.dll nvngx_dlssd.dll nvngx_dlssg.dll)
 
 # The tag the files came from is kept beside them. This is no integrity check: it only says
 # whether a fetch is needed (another tag asked for, or a file missing). Delete the folder to fetch again.

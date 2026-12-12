@@ -2781,7 +2781,13 @@ impl State {
         self.targets.clear();
         let mut views = Few::<_, 8>::default();
         let mut keys = Few::<_, 8>::default();
-        for &h in handles {
+        // The title's resource and format in each colour slot, for the
+        // G-buffer watcher (`crate::rr::gbuffer`): the same walk as the views
+        // below, taken only while it watches (`LVINUX_RR=1`, or the probe).
+        let watching = crate::rr::gbuffer::watching();
+        let mut gformats = [0u32; 9];
+        let mut gslots = [0usize; 8];
+        for (at, &h) in handles.iter().enumerate() {
             let Some(record) = crate::descriptor::rtv_record(h) else {
                 once!(
                     handle = format_args!("{h:#x}"),
@@ -2794,6 +2800,10 @@ impl State {
                 // 2D R8G8B8A8 null view stands for it (the same placeholder
                 // `replay` uses). Its key names a slot no record has
                 // (`resource` is never `usize::MAX`).
+                if watching && at < 8 {
+                    // The placeholder's format: not the G-buffer's.
+                    gformats[at] = 28;
+                }
                 views.push((
                     None,
                     Some(D3D12_RENDER_TARGET_VIEW_DESC {
@@ -2813,6 +2823,11 @@ impl State {
                 let null = record
                     .desc()
                     .filter(|d| d.Format.0 != 0 && d.ViewDimension.0 != 0);
+                if watching && at < 8 {
+                    // A target without a host copy: its declared format, or
+                    // the placeholder's.
+                    gformats[at] = null.as_ref().map_or(28, |d| d.Format.0 as u32);
+                }
                 match null {
                     Some(desc) => {
                         views.push((None, Some(desc)));
@@ -2842,14 +2857,34 @@ impl State {
             self.targets.push(record.resource as usize);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
+            if watching && at < 8 {
+                // The view's own format (the usual form has none: the
+                // texture's then), as the G-buffer classifier takes it.
+                // SAFETY: a live texture.
+                gformats[at] = record
+                    .desc()
+                    .filter(|d| d.Format.0 != 0)
+                    .map(|d| d.Format.0 as u32)
+                    .unwrap_or_else(|| unsafe { texture.GetDesc().Format.0 as u32 });
+                gslots[at] = record.resource as usize;
+            }
             views.push((Some(texture), record.desc()));
             keys.push((texture.as_raw() as usize, record.key()));
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
+        // The depth target's format for the G-buffer watcher: the view's, or
+        // the texture's where the view has none.
+        let mut dformat = 0u32;
         let dsv = crate::descriptor::dsv_record(depth).and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
             let desc = record.depth_desc();
+            // SAFETY: a live texture.
+            dformat = desc
+                .as_ref()
+                .map(|d| d.Format.0 as u32)
+                .filter(|&f| f != 0)
+                .unwrap_or_else(|| unsafe { texture.GetDesc().Format.0 as u32 });
             self.depth = record.resource as usize;
             self.depth_state = depth_state(texture, desc.as_ref());
             if crate::resource::depth_and_unordered(record.resource) {
@@ -2860,6 +2895,13 @@ impl State {
             Some((texture, record.key(), desc))
         });
         let depth_key = dsv.as_ref().map(|&(texture, key, _)| (texture.as_raw() as usize, key));
+        // Before the bind cache can return: the same targets are bound again
+        // every frame, and the watcher dates the G-buffer by the frames it is
+        // bound in.
+        if watching {
+            gformats[8] = dformat;
+            crate::rr::gbuffer::targets_bound(&gformats, &gslots);
+        }
         static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *CACHE.get_or_init(|| std::env::var("LVINUX_BIND_CACHE").map_or(true, |v| v != "0"))
             && self.host_targets.as_ref().is_some_and(|bound| {

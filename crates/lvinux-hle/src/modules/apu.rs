@@ -5,15 +5,39 @@
 //! A title connects once for one kind of processing, gets a block of memory
 //! for its packets and output, and then queues per-stream commands
 //! (activate, process, reset, deactivate) and dequeues one result per
-//! command. We decode each command when it is queued, so its result is ready
-//! at once; the order of results is the order of commands.
+//! command. By default each command is decoded when it is queued, so its
+//! result is ready at once; the order of results is the order of commands.
+//!
+//! Decoding can instead run on a pool of worker threads, as the console's
+//! decoder works beside the title's CPU: `LVINUX_APU_POOL` (on unless `0`;
+//! a switch `LVINUX_AB` names is read on every connect through the public
+//! [`lvinux_gpu::ab_pick`], so its phase is followed, and otherwise the
+//! variable is read once) with `LVINUX_APU_THREADS` (default 4, clamped to
+//! 1..=16). A stream's commands run one at a time in FIFO order on its
+//! worker; only a pool with no worker for the stream (it could not start)
+//! runs them on the title's thread, where nothing of that stream is queued.
+//! Results are still dequeued in the order the commands were queued; a
+//! result not finished yet returns [`PENDING_RESULTS`]. Setting
+//! `LVINUX_APU_POOL=0` decodes when queued, as before, and a pool that cannot
+//! start falls back to that per command. Unit tests run in one process, where
+//! the switch cannot be set per test, so a test connection starts synchronous
+//! and turns its own pool on.
+//!
+//! The decode pool is ported from MiniXS
+//! (`crates/larp-hle/src/modules/apu.rs:10-16,233-246`, see
+//! `target/forks-audit/minixs/report.md`), which cites MiniVI Wave 8B
+//! (`1193611`) / `ReTerryDavis/ReVIctory` PR `#37` (`073fc17`,
+//! `GPL-3.0-or-later`).
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::alloc::Layout;
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::JoinHandle;
 
 use opus_pure::OpusDecoder;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -24,6 +48,7 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
 
 const E_NOTIMPL: HRESULT = 0x8000_4001_u32 as i32;
+const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 const QUEUE_FULL: HRESULT = 0x8AC8_1000_u32 as i32;
 /// No result yet, which titles poll for.
@@ -139,20 +164,283 @@ pub struct Connection {
     /// `XApuProcessType`, and the frames of each converted output.
     process: u32,
     chunk: usize,
+    /// Decode on the worker pool ([`asynchronous`]), else when queued.
+    asynchronous: bool,
+    shared: Arc<Shared>,
     state: Mutex<State>,
 }
 
+/// What a connection's commands share with the decode workers.
+struct Shared {
+    /// The connection's address, a diagnostic log key only (never dereferenced).
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    connection_addr: usize,
+    /// The result event as a `HANDLE` value, 0 for none.
+    event: usize,
+    /// One state per stream; a stream's commands run on one worker
+    /// (`stream % threads`) in the order they were queued, so its lock is
+    /// never contended.
+    streams: Vec<Mutex<Option<Stream>>>,
+    /// `(slot, signal)` pairs in queue order, mirroring [`State::results`]
+    /// when there is an event, so `SetEvent` fires only once the finished FIFO
+    /// prefix covers a command that asked for it. Never held across a decode
+    /// or a send.
+    pending_signals: Mutex<VecDeque<(Arc<Slot>, bool)>>,
+    /// Commands queued and not yet finished.
+    in_flight: AtomicU32,
+}
+
 struct State {
-    streams: Vec<Option<Stream>>,
-    /// Results not yet dequeued, per stream.
+    /// Commands queued and not yet dequeued, per stream.
     queued: Vec<u32>,
-    results: VecDeque<ApuResult>,
+    /// One slot per command not yet dequeued, in the order the commands were
+    /// queued; a result is taken only once the slot at the front is finished.
+    results: VecDeque<Arc<Slot>>,
     commands: u32,
     dequeued: u32,
 }
 
+/// One command's result, published once the command has finished.
+struct Slot {
+    done: AtomicBool,
+    result: Mutex<ApuResult>,
+}
+
+impl Slot {
+    fn is_done(&self) -> bool {
+        self.done.load(Ordering::Acquire)
+    }
+}
+
+/// A command as a decode worker executes it.
+enum Command {
+    Activate { channels: u32, start_pitch: f32 },
+    Deactivate,
+    Reset { decoder_only: bool },
+    Notify,
+    Process(Process),
+    /// The queue and ordering seam: a test command whose work is a closure.
+    #[cfg(test)]
+    Probe(Arc<dyn Fn() + Send + Sync>),
+}
+
+struct Job {
+    shared: Arc<Shared>,
+    options: u32,
+    process: u32,
+    chunk: usize,
+    stream: usize,
+    command: Command,
+    slot: Arc<Slot>,
+}
+
+// SAFETY: a process command's pointers are into the connection's memory, which
+// `XApuDisconnect` frees only once `shared.in_flight` reaches zero.
+unsafe impl Send for Job {}
+
 fn lock(c: &Connection) -> std::sync::MutexGuard<'_, State> {
     c.state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `LVINUX_APU_POOL`, for a new connection. A switch `LVINUX_AB` names is read
+/// on every connect, so its phase bit is followed while the title runs; the
+/// variable itself is on unless exactly `0`. Unit tests run in one process,
+/// where a process-wide switch cannot be set per test, so a test connection
+/// starts synchronous and the tests that exercise the pool turn it on for
+/// their own connection.
+fn asynchronous() -> bool {
+    // This crate cannot call [`lvinux_gpu::toggled!`]: the macro names
+    // `lvinux-gpu`'s private `ab` module and expands only without diagnostics
+    // outside that crate. `ab_pick` is the public same rule, as
+    // `kernel::title_slow_spread` uses it, and stays outside the `OnceLock` so
+    // an A/B build follows the switch's phase.
+    #[cfg(all(windows, any(feature = "ab", feature = "diagnostics")))]
+    if let Some(on) = lvinux_gpu::ab_pick("LVINUX_APU_POOL") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !cfg!(test) && pool_from(std::env::var_os("LVINUX_APU_POOL").as_deref());
+        tracing::info!(
+            on,
+            threads = threads(),
+            "audio decoder: Opus decode pool (LVINUX_APU_POOL)"
+        );
+        on
+    })
+}
+
+/// The variable's own rule: on when unset, off only for exactly `0`.
+fn pool_from(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v != "0")
+}
+
+/// `LVINUX_APU_THREADS` (default 4, clamped to 1..=16).
+fn threads() -> usize {
+    threads_from(std::env::var("LVINUX_APU_THREADS").ok().as_deref())
+}
+
+fn threads_from(value: Option<&str>) -> usize {
+    value.and_then(|v| v.trim().parse::<usize>().ok()).map_or(4, |n| n.clamp(1, 16))
+}
+
+/// A pool of decode workers: a command goes to `stream % workers`, so one
+/// stream's commands run one at a time in queue order. The queues are
+/// unbounded: the title-visible per-stream cap (`commands_per_stream`) bounds
+/// a connection's outstanding commands, so a job comes back only when the
+/// pool has no worker for its stream, never for want of room.
+struct WorkerPool {
+    senders: Vec<Mutex<Option<Sender<Job>>>>,
+    handles: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl WorkerPool {
+    fn new(count: usize) -> WorkerPool {
+        let count = count.max(1);
+        let mut senders = Vec::with_capacity(count);
+        let mut handles = Vec::with_capacity(count);
+        for worker in 0..count {
+            let (sender, receiver) = channel::<Job>();
+            let spawned = std::thread::Builder::new()
+                .name(format!("lvinux-apu-{worker}"))
+                .spawn(move || {
+                    while let Ok(job) = receiver.recv() {
+                        run_job(job);
+                    }
+                });
+            match spawned {
+                Ok(handle) => {
+                    senders.push(Mutex::new(Some(sender)));
+                    handles.push(handle);
+                }
+                Err(error) => {
+                    tracing::warn!(error = %error, worker, "audio decoder: worker thread not started");
+                    senders.push(Mutex::new(None));
+                }
+            }
+        }
+        WorkerPool { senders, handles: Mutex::new(handles) }
+    }
+
+    /// Queues a job for its stream's worker. The channel is unbounded, so a
+    /// live worker always takes it; the job comes back only when the pool has
+    /// no worker for the stream, and the caller runs it there. That is
+    /// order-safe: with no worker, nothing of the stream is queued.
+    fn submit(&self, stream: usize, job: Job) -> Result<(), Job> {
+        let sender = self.senders[stream % self.senders.len()]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        match sender {
+            Some(sender) => sender.send(job).map_err(|error| error.0),
+            None => Err(job),
+        }
+    }
+
+    /// Stops taking work, then waits for every queued and running job: nothing
+    /// is decoded after this returns.
+    fn shutdown(&self) {
+        for sender in &self.senders {
+            let _ = sender.lock().unwrap_or_else(|e| e.into_inner()).take();
+        }
+        let handles = std::mem::take(&mut *self.handles.lock().unwrap_or_else(|e| e.into_inner()));
+        for handle in handles {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for WorkerPool {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// The process-wide decode pool, made on first use. It is never dropped, so
+/// process exit cannot block joining workers from a loader-locked thread.
+fn workers() -> &'static WorkerPool {
+    static WORKERS: OnceLock<WorkerPool> = OnceLock::new();
+    WORKERS.get_or_init(|| WorkerPool::new(threads()))
+}
+
+/// Hands a job to its stream's worker; with no worker for the stream the job
+/// runs here instead, as the synchronous path does.
+fn dispatch(pool: &WorkerPool, stream: usize, job: Job) {
+    if let Err(job) = pool.submit(stream, job) {
+        run_job(job);
+    }
+}
+
+/// Runs one command with panic isolation and publishes its result.
+fn run_job(job: Job) {
+    let Job { shared, options, process: process_kind, chunk, stream, command, slot } = job;
+    let mut result = *slot.result.lock().unwrap_or_else(|e| e.into_inner());
+    let executed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut state = shared.streams[stream].lock().unwrap_or_else(|e| e.into_inner());
+        match command {
+            Command::Activate { channels, start_pitch } => {
+                tracing::debug!(stream, channels, process = process_kind, "audio stream activated");
+                result.error = if state.is_some() {
+                    ALREADY_ACTIVE
+                } else {
+                    match Stream::new(process_kind, channels, start_pitch) {
+                        Some(activated) => {
+                            *state = Some(activated);
+                            S_OK
+                        }
+                        None => E_INVALIDARG,
+                    }
+                };
+            }
+            Command::Deactivate => {
+                *state = None;
+                #[cfg(feature = "diagnostics")]
+                opus_log(shared.connection_addr as *const Connection, stream, None);
+            }
+            Command::Reset { decoder_only } => {
+                if let Some(stream) = state.as_mut() {
+                    stream.reset(decoder_only);
+                }
+            }
+            Command::Notify => {}
+            Command::Process(command) => {
+                match state.as_mut() {
+                    Some(Stream { decoder: Some(decoder), converter: None, .. }) => {
+                        process(decoder, options, &command, &mut result);
+                    }
+                    Some(stream) => stream.convert(options, chunk, &command, &mut result),
+                    None => result.error = INVALID_STREAM,
+                }
+                #[cfg(feature = "diagnostics")]
+                opus_log(shared.connection_addr as *const Connection, stream, Some(result.frames));
+            }
+            #[cfg(test)]
+            Command::Probe(probe) => probe(),
+        }
+    }));
+    if executed.is_err() {
+        tracing::error!(stream, "audio decoder: panic while executing a command");
+        result.error = E_FAIL;
+    }
+    *slot.result.lock().unwrap_or_else(|e| e.into_inner()) = result;
+    slot.done.store(true, Ordering::Release);
+    if shared.event != 0 {
+        let mut signal = false;
+        {
+            let mut pending = shared.pending_signals.lock().unwrap_or_else(|e| e.into_inner());
+            while pending.front().is_some_and(|(slot, _)| slot.is_done()) {
+                if let Some((_, asked)) = pending.pop_front() {
+                    signal |= asked;
+                }
+            }
+        }
+        if signal {
+            // SAFETY: the connection's event; it is closed only once every
+            // in-flight job has finished (`XApuDisconnect`).
+            unsafe { SetEvent(shared.event as HANDLE) };
+        }
+    }
+    shared.in_flight.fetch_sub(1, Ordering::AcqRel);
 }
 
 pub extern "system" fn XApuConnect(
@@ -208,7 +496,14 @@ pub extern "system" fn XApuConnect(
         options = input.options,
         "audio decoder connected"
     );
-    let connection = Box::new(Connection {
+    let shared = Arc::new(Shared {
+        connection_addr: 0,
+        event: event as usize,
+        streams: (0..streams).map(|_| Mutex::new(None)).collect(),
+        pending_signals: Mutex::new(VecDeque::new()),
+        in_flight: AtomicU32::new(0),
+    });
+    let mut connection = Box::new(Connection {
         memory,
         layout,
         event,
@@ -216,21 +511,29 @@ pub extern "system" fn XApuConnect(
         per_stream: input.commands_per_stream,
         process: input.process,
         chunk: input.frames_per_output as usize,
+        asynchronous: asynchronous(),
+        shared,
         state: Mutex::new(State {
-            streams: (0..streams).map(|_| None).collect(),
             queued: vec![0; streams],
             results: VecDeque::new(),
             commands: 0,
             dequeued: 0,
         }),
     });
+    // The address is only a diagnostic key (see `opus_log`), known once the
+    // connection stops moving.
+    let address = (&*connection) as *const Connection as usize;
+    if let Some(shared) = Arc::get_mut(&mut connection.shared) {
+        shared.connection_addr = address;
+    }
+    let connection = Box::into_raw(connection);
     // SAFETY: checked non-null.
     unsafe {
         output.write(ConnectOutput {
             memory: memory.cast(),
             result_event: event,
         });
-        handle.write(Box::into_raw(connection));
+        handle.write(connection);
     }
     S_OK
 }
@@ -241,13 +544,46 @@ pub extern "system" fn XApuDisconnect(handle: *mut Connection) -> HRESULT {
     }
     // SAFETY: made by `XApuConnect`; disconnected once.
     let connection = unsafe { Box::from_raw(handle) };
+    disconnect(connection, std::time::Duration::from_secs(5));
+    S_OK
+}
+
+/// Waits up to `wait` for every in-flight command: true once none is running.
+fn settle(shared: &Shared, wait: std::time::Duration) -> bool {
+    let started = std::time::Instant::now();
+    let mut spins = 0u32;
+    while shared.in_flight.load(Ordering::Acquire) != 0 {
+        if started.elapsed() > wait {
+            return false;
+        }
+        spins = spins.saturating_add(1);
+        if spins <= 64 {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+    }
+    true
+}
+
+/// Ends a connection. Commands already queued write into the connection's
+/// memory and may signal its event, so both are released only once every one
+/// has finished; a command still running after `wait` keeps the connection
+/// (leaked) rather than having the memory and event freed under it.
+fn disconnect(connection: Box<Connection>, wait: std::time::Duration) {
+    if !settle(&connection.shared, wait) {
+        tracing::warn!(
+            "audio decoder: commands still running at disconnect; keeping connection memory"
+        );
+        std::mem::forget(connection);
+        return;
+    }
     if !connection.event.is_null() {
-        // SAFETY: our event.
+        // SAFETY: our event, and no worker can signal it once `in_flight` is 0.
         unsafe { CloseHandle(connection.event) };
     }
     // SAFETY: allocated in `XApuConnect` with this layout.
     unsafe { std::alloc::dealloc(connection.memory, connection.layout) };
-    S_OK
 }
 
 pub extern "system" fn XApuEnqueueCommand(
@@ -262,81 +598,79 @@ pub extern "system" fn XApuEnqueueCommand(
     let (connection, id) = unsafe { (&*handle, command.read_unaligned()) };
     let mut state = lock(connection);
     let stream = id.stream as usize;
-    if stream >= state.streams.len() {
+    if stream >= state.queued.len() {
         return INVALID_STREAM;
     }
     if state.queued[stream] >= connection.per_stream {
         return QUEUE_FULL;
     }
-    let mut result = ApuResult {
-        id,
-        state: 0,
-        state_data: 0,
-        usec: 0,
-        error: S_OK,
-        frames: 0,
-        output_length: 0,
-        output: std::ptr::null_mut(),
-        pitch: 1.0,
-        input_length: 0,
-        input: std::ptr::null(),
-    };
-    let slot = &mut state.streams[stream];
-    match id.kind {
+    let command = match id.kind {
         ACTIVATE => {
             // SAFETY: an activate command is this struct.
             let activate = unsafe { command.cast::<Activate>().read_unaligned() };
-            let (channels, start_pitch) = (activate.channels, activate.start_pitch);
-            tracing::debug!(stream, channels, process = connection.process, "audio stream activated");
-            result.error = if slot.is_some() {
-                ALREADY_ACTIVE
-            } else {
-                match Stream::new(connection.process, channels, start_pitch) {
-                    Some(s) => {
-                        *slot = Some(s);
-                        S_OK
-                    }
-                    None => E_INVALIDARG,
-                }
-            };
+            Command::Activate { channels: activate.channels, start_pitch: activate.start_pitch }
         }
-        DEACTIVATE => {
-            *slot = None;
-            #[cfg(feature = "diagnostics")]
-            opus_log(handle, stream, None);
-        }
-        RESET => {
-            if let Some(s) = slot {
-                s.reset(id.options & RESET_DECODER != 0);
-            }
-        }
-        NOTIFY => {}
-        PROCESS => {
-            // SAFETY: a process command is this struct.
-            let command = unsafe { command.cast::<Process>().read_unaligned() };
-            match slot {
-                Some(Stream { decoder: Some(d), converter: None, .. }) => {
-                    process(d, connection.options, &command, &mut result);
-                }
-                Some(s) => s.convert(connection, &command, &mut result),
-                None => result.error = INVALID_STREAM,
-            }
-            #[cfg(feature = "diagnostics")]
-            opus_log(handle, stream, Some(result.frames));
-        }
+        DEACTIVATE => Command::Deactivate,
+        RESET => Command::Reset { decoder_only: id.options & RESET_DECODER != 0 },
+        NOTIFY => Command::Notify,
+        // SAFETY: a process command is this struct.
+        PROCESS => Command::Process(unsafe { command.cast::<Process>().read_unaligned() }),
         _ => return INVALID_COMMAND,
-    }
+    };
+    let slot = Arc::new(Slot {
+        done: AtomicBool::new(false),
+        result: Mutex::new(ApuResult {
+            id,
+            state: 0,
+            state_data: 0,
+            usec: 0,
+            error: S_OK,
+            frames: 0,
+            output_length: 0,
+            output: std::ptr::null_mut(),
+            pitch: 1.0,
+            input_length: 0,
+            input: std::ptr::null(),
+        }),
+    });
+    let signal = id.options & SIGNAL != 0;
     state.queued[stream] += 1;
     state.commands = state.commands.wrapping_add(1);
-    state.results.push_back(result);
+    state.results.push_back(slot.clone());
+    if connection.shared.event != 0 {
+        connection
+            .shared
+            .pending_signals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back((slot.clone(), signal));
+    }
     if !total.is_null() {
         // SAFETY: optional out parameter.
         unsafe { total.write(state.commands) };
     }
-    if id.options & SIGNAL != 0 && !connection.event.is_null() {
-        // SAFETY: our event.
-        unsafe { SetEvent(connection.event) };
+    let job = Job {
+        shared: connection.shared.clone(),
+        options: connection.options,
+        process: connection.process,
+        chunk: connection.chunk,
+        stream,
+        command,
+        slot,
+    };
+    connection.shared.in_flight.fetch_add(1, Ordering::AcqRel);
+    // Keep `state` locked across submission so the worker's queue order
+    // matches the result queue's order across concurrent submitters; workers
+    // never take this lock. The worker queue is unbounded, so submission
+    // never waits and a queued command cannot be overtaken; only a stream
+    // with no worker at all (the pool could not start) decodes here, as the
+    // synchronous path does.
+    if connection.asynchronous {
+        dispatch(workers(), stream, job);
+    } else {
+        run_job(job);
     }
+    drop(state);
     S_OK
 }
 
@@ -378,7 +712,7 @@ impl Stream {
     /// from `first_frame` on and at most `frame_count`, or the title's float
     /// PCM) go into the converter, and a whole output of converted frames
     /// comes out once there is one (all there is, with `Flush`).
-    fn convert(&mut self, connection: &Connection, command: &Process, result: &mut ApuResult) {
+    fn convert(&mut self, options: u32, chunk: usize, command: &Process, result: &mut ApuResult) {
         let Some(converter) = &mut self.converter else {
             result.error = INVALID_STREAM;
             return;
@@ -407,7 +741,7 @@ impl Stream {
             None => {
                 let samples: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
                 let count = samples.len() / channels;
-                if connection.options & DEINTERLEAVED_INPUT != 0 && channels == 2 {
+                if options & DEINTERLEAVED_INPUT != 0 && channels == 2 {
                     (0..count).flat_map(|i| [samples[i], samples[count + i]]).collect()
                 } else {
                     samples[..count * channels].to_vec()
@@ -419,8 +753,7 @@ impl Stream {
         let used = converter.run(command.target_pitch, command.pitch_ramp);
         let used_here = used.min(unconverted_before + frames.len() / channels);
 
-        let chunk = connection.chunk;
-        let deinterleaved = connection.options & DEINTERLEAVED_OUTPUT != 0 && channels == 2;
+        let deinterleaved = options & DEINTERLEAVED_OUTPUT != 0 && channels == 2;
         let ready = converter.output.len() / channels;
         let flush = command.id.options & FLUSH != 0;
         let mut give = if ready >= chunk { chunk } else if flush { ready } else { 0 };
@@ -613,9 +946,13 @@ pub extern "system" fn XApuDequeueResult(handle: *mut Connection, out: *mut ApuR
     }
     // SAFETY: a connection from `XApuConnect`.
     let mut state = lock(unsafe { &*handle });
-    let Some(result) = state.results.pop_front() else {
+    if !state.results.front().is_some_and(|slot| slot.is_done()) {
+        return PENDING_RESULTS;
+    }
+    let Some(slot) = state.results.pop_front() else {
         return PENDING_RESULTS;
     };
+    let result = *slot.result.lock().unwrap_or_else(|e| e.into_inner());
     let stream = result.id.stream as usize;
     state.queued[stream] -= 1;
     state.dequeued = state.dequeued.wrapping_add(1);
@@ -634,7 +971,7 @@ pub extern "system" fn XApuGetResultCount(handle: *mut Connection, total: *mut u
         // SAFETY: optional out parameter.
         unsafe { total.write(state.dequeued) };
     }
-    state.results.len() as u32
+    state.results.iter().take_while(|slot| slot.is_done()).count() as u32
 }
 
 pub(crate) fn module() -> HleModule {
@@ -1057,6 +1394,624 @@ mod tests {
             );
             assert_eq!(XApuDisconnect(handle), S_OK);
         }
+    }
+
+    /// The result a command starts with, as [`XApuEnqueueCommand`] makes one.
+    fn empty_result(kind: u32, stream: u32, sequence: u32) -> ApuResult {
+        ApuResult {
+            id: CommandId { kind, stream, sequence, options: 0, context: 0 },
+            state: 0,
+            state_data: 0,
+            usec: 0,
+            error: S_OK,
+            frames: 0,
+            output_length: 0,
+            output: std::ptr::null_mut(),
+            pitch: 1.0,
+            input_length: 0,
+            input: std::ptr::null(),
+        }
+    }
+
+    /// Releases a held probe when it drops, so an assertion that panics before
+    /// the test opens the gate cannot deadlock the pool's shutdown on it.
+    struct Release(Arc<AtomicBool>);
+
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    fn test_shared(streams: usize) -> Arc<Shared> {
+        Arc::new(Shared {
+            connection_addr: 0,
+            event: 0,
+            streams: (0..streams).map(|_| Mutex::new(None)).collect(),
+            pending_signals: Mutex::new(VecDeque::new()),
+            in_flight: AtomicU32::new(0),
+        })
+    }
+
+    /// A job whose work is `probe`, for the queue and ordering tests.
+    fn probe_job(
+        shared: &Arc<Shared>,
+        stream: usize,
+        sequence: u32,
+        probe: impl Fn() + Send + Sync + 'static,
+    ) -> (Arc<Slot>, Job) {
+        let slot = Arc::new(Slot {
+            done: AtomicBool::new(false),
+            result: Mutex::new(empty_result(NOTIFY, stream as u32, sequence)),
+        });
+        shared.in_flight.fetch_add(1, Ordering::AcqRel);
+        let job = Job {
+            shared: shared.clone(),
+            options: 0,
+            process: DECODE_OPUS,
+            chunk: 0,
+            stream,
+            command: Command::Probe(Arc::new(probe)),
+            slot: slot.clone(),
+        };
+        (slot, job)
+    }
+
+    /// Two streams interleaved through a four-worker pool: each stream's
+    /// commands run on one worker in the order they were queued. Each
+    /// stream's first command holds its worker until every command is queued,
+    /// so a pool that spread a stream over several workers would run the later
+    /// commands first.
+    #[test]
+    fn the_pool_keeps_each_streams_commands_in_queue_order() {
+        let pool = Arc::new(WorkerPool::new(4));
+        let shared = test_shared(2);
+        let open = Arc::new(AtomicBool::new(false));
+        let _release = Release(open.clone());
+        let order: Arc<Vec<Mutex<Vec<usize>>>> =
+            Arc::new((0..2).map(|_| Mutex::new(Vec::new())).collect());
+        for round in 0..16u32 {
+            for stream in 0..2usize {
+                let opened = open.clone();
+                let order = order.clone();
+                let (slot, job) = probe_job(&shared, stream, round, move || {
+                    if round == 0 {
+                        while !opened.load(Ordering::Acquire) {
+                            std::thread::yield_now();
+                        }
+                    }
+                    order[stream].lock().unwrap().push(round as usize);
+                });
+                assert!(pool.submit(stream, job).is_ok(), "submit stream {stream} round {round}");
+                drop(slot);
+            }
+        }
+        // Both workers are held by their stream's first probe, so nothing can
+        // have run yet in a pool that honours a stream's worker.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        open.store(true, Ordering::Release);
+        pool.shutdown();
+        let expected: Vec<usize> = (0..16).collect();
+        assert_eq!(*order[0].lock().unwrap(), expected, "stream 0 ran out of order");
+        assert_eq!(*order[1].lock().unwrap(), expected, "stream 1 ran out of order");
+        assert_eq!(shared.in_flight.load(Ordering::Acquire), 0, "shutdown left work in flight");
+    }
+
+    /// Shutdown waits for queued and running commands, then takes no more.
+    #[test]
+    fn shutdown_drains_every_queued_command_and_takes_no_more() {
+        let pool = Arc::new(WorkerPool::new(2));
+        let shared = test_shared(1);
+        let open = Arc::new(AtomicBool::new(false));
+        let _release = Release(open.clone());
+        let closed = Arc::new(AtomicBool::new(false));
+        let ran = Arc::new(AtomicU32::new(0));
+        let late = Arc::new(AtomicU32::new(0));
+        for sequence in 0..32u32 {
+            let opened = open.clone();
+            let closed = closed.clone();
+            let ran = ran.clone();
+            let late = late.clone();
+            let (_, job) = probe_job(&shared, 0, sequence, move || {
+                if sequence == 0 {
+                    while !opened.load(Ordering::Acquire) {
+                        std::thread::yield_now();
+                    }
+                }
+                if closed.load(Ordering::Acquire) {
+                    late.fetch_add(1, Ordering::AcqRel);
+                }
+                ran.fetch_add(1, Ordering::AcqRel);
+            });
+            assert!(pool.submit(0, job).is_ok(), "submit {sequence}");
+        }
+        let closing = pool.clone();
+        let shutdown = std::thread::spawn(move || closing.shutdown());
+        // Every command but the held first one has run by now; shutdown must
+        // still be waiting for that one.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(
+            !shutdown.is_finished(),
+            "shutdown returned while a queued command was still running"
+        );
+        open.store(true, Ordering::Release);
+        shutdown.join().unwrap();
+        closed.store(true, Ordering::Release);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(ran.load(Ordering::Acquire), 32, "shutdown lost a queued command");
+        assert_eq!(late.load(Ordering::Acquire), 0, "a command ran after shutdown");
+        assert_eq!(shared.in_flight.load(Ordering::Acquire), 0, "shutdown left work in flight");
+        let (slot, job) = probe_job(&shared, 0, 99, || {});
+        assert!(pool.submit(0, job).is_err(), "a closed pool took a command");
+        assert!(!slot.is_done(), "a closed pool decoded a returned command");
+    }
+
+    /// Disconnect waits for a command already handed to a worker: its memory
+    /// and event are not released under it.
+    #[test]
+    fn disconnect_waits_for_a_command_still_running() {
+        let (handle, _base) = connect(DECODE_OPUS, 0, 0);
+        // SAFETY: just created; no command has been queued.
+        unsafe { (*handle).asynchronous = true };
+        // SAFETY: the connection is alive until the disconnect below.
+        let shared = unsafe { (*handle).shared.clone() };
+        // Hold stream 0's state so its worker cannot finish the command.
+        let held = shared.streams[0].lock().unwrap_or_else(|e| e.into_inner());
+        let notify = id(NOTIFY, 0);
+        assert_eq!(
+            XApuEnqueueCommand(handle, (&raw const notify).cast(), std::ptr::null_mut()),
+            S_OK
+        );
+        assert_eq!(shared.in_flight.load(Ordering::Acquire), 1);
+        let address = handle as usize;
+        let disconnected = std::thread::spawn(move || XApuDisconnect(address as *mut Connection));
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert!(
+            !disconnected.is_finished(),
+            "disconnect returned while a queued command was still in flight"
+        );
+        drop(held);
+        assert_eq!(disconnected.join().unwrap(), S_OK);
+        assert_eq!(
+            shared.in_flight.load(Ordering::Acquire),
+            0,
+            "a command was still in flight after disconnect"
+        );
+    }
+
+    /// A connection without the pool finishes each command as it is queued.
+    #[test]
+    fn without_the_pool_a_command_is_finished_when_queued() {
+        let (handle, _base) = connect(DECODE_OPUS, 0, 0);
+        // SAFETY: just created; no command has been queued.
+        let asynchronous = unsafe { (*handle).asynchronous };
+        assert!(!asynchronous, "unit tests start synchronous");
+        let start = activate(0, 1, 1.0);
+        assert_eq!(
+            XApuEnqueueCommand(handle, (&raw const start).cast(), std::ptr::null_mut()),
+            S_OK
+        );
+        // No sleep or poll: the result is ready as the enqueue returns.
+        let mut result = std::mem::MaybeUninit::<ApuResult>::zeroed();
+        assert_eq!(XApuDequeueResult(handle, result.as_mut_ptr()), S_OK);
+        assert_eq!(XApuDisconnect(handle), S_OK);
+    }
+
+    #[test]
+    fn the_pool_size_defaults_to_four_and_is_clamped() {
+        assert_eq!(threads_from(None), 4);
+        assert_eq!(threads_from(Some("1")), 1);
+        assert_eq!(threads_from(Some("16")), 16);
+        assert_eq!(threads_from(Some("0")), 1);
+        assert_eq!(threads_from(Some("64")), 16);
+        assert_eq!(threads_from(Some("four")), 4);
+        assert_eq!(threads_from(Some(" 8 ")), 8);
+    }
+
+    /// The pool decodes interleaved streams to the same results, in the same
+    /// order, as decoding when queued.
+    #[test]
+    fn the_pool_decodes_interleaved_streams_as_the_synchronous_path_does() {
+        const STREAMS: u32 = 4;
+        const ROUNDS: u32 = 6;
+        let mut encoder = OpusEncoder::new(48_000, 2, Application::Audio).unwrap();
+        let mut packets = Vec::new();
+        let mut buffer = [0u8; 1500];
+        for round in 0..ROUNDS {
+            // A different tone per round, so a swapped packet changes the samples.
+            let hz = 220.0 * (round + 1) as f32;
+            let tone: Vec<f32> = (0..960 * 2)
+                .map(|i| ((i / 2) as f32 * hz * std::f32::consts::TAU / 48_000.0).sin() * 0.5)
+                .collect();
+            let n = encoder.encode(&tone, 960, &mut buffer).unwrap();
+            packets.push(buffer[..n].to_vec());
+        }
+
+        let decode = |pool: bool| -> (Vec<(u32, u32, u32, i32, u32, u32)>, Vec<u8>) {
+            let input = ConnectInput {
+                process: DECODE_OPUS,
+                streams: STREAMS,
+                commands_per_stream: ROUNDS + 1,
+                memory: 0x20_0000,
+                frames_per_output: 0,
+                options: 0,
+            };
+            let mut output = ConnectOutput {
+                memory: std::ptr::null_mut(),
+                result_event: std::ptr::null_mut(),
+            };
+            let mut handle = std::ptr::null_mut();
+            assert_eq!(XApuConnect(&input, &mut output, &mut handle), S_OK);
+            // SAFETY: directly after `XApuConnect`, before any command is queued.
+            unsafe { (*handle).asynchronous = pool };
+            let base = output.memory.cast::<u8>();
+            // Each packet at `base + round * 0x800`, each command's output at
+            // `base + 0x8000 + (stream * ROUNDS + round) * 0x2000`.
+            for (round, packet) in packets.iter().enumerate() {
+                // SAFETY: inside the connection's memory, which holds 2 MiB.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(packet.as_ptr(), base.add(round * 0x800), packet.len())
+                };
+            }
+            for stream in 0..STREAMS {
+                let start = Activate {
+                    id: id(ACTIVATE, stream),
+                    channels: 2,
+                    init_length: 0,
+                    init: std::ptr::null(),
+                    start_pitch: 1.0,
+                    processing_length: 0,
+                    processing: std::ptr::null_mut(),
+                };
+                assert_eq!(
+                    XApuEnqueueCommand(handle, (&raw const start).cast(), std::ptr::null_mut()),
+                    S_OK
+                );
+            }
+            for round in 0..ROUNDS {
+                for stream in 0..STREAMS {
+                    let command = Process {
+                        id: CommandId { kind: PROCESS, stream, sequence: round, options: 0, context: 0 },
+                        pitch_ramp: 0.0,
+                        target_pitch: 1.0,
+                        first_frame: 0,
+                        frame_count: 960,
+                        input_length: packets[round as usize].len() as u32,
+                        input: base.wrapping_add(round as usize * 0x800),
+                        output_length: 960 * 2 * 4,
+                        output: base.wrapping_add(
+                            0x8000 + (stream as usize * ROUNDS as usize + round as usize) * 0x2000,
+                        ),
+                    };
+                    assert_eq!(
+                        XApuEnqueueCommand(handle, (&raw const command).cast(), std::ptr::null_mut()),
+                        S_OK
+                    );
+                }
+            }
+            let total = (STREAMS * (ROUNDS + 1)) as usize;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let mut results = Vec::with_capacity(total);
+            let mut pcm = Vec::new();
+            while results.len() < total {
+                let mut result = std::mem::MaybeUninit::<ApuResult>::zeroed();
+                match XApuDequeueResult(handle, result.as_mut_ptr()) {
+                    S_OK => {
+                        // SAFETY: written by `XApuDequeueResult`.
+                        let result = unsafe { result.assume_init() };
+                        results.push((
+                            result.id.kind,
+                            result.id.stream,
+                            result.id.sequence,
+                            result.error,
+                            result.frames,
+                            result.output_length,
+                        ));
+                        if result.id.kind == PROCESS {
+                            // SAFETY: the command's output region of `output_length` bytes.
+                            let bytes = unsafe {
+                                std::slice::from_raw_parts(result.output, result.output_length as usize)
+                            };
+                            pcm.extend_from_slice(bytes);
+                        }
+                    }
+                    PENDING_RESULTS => {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "the pool did not finish 10 s after the last enqueue"
+                        );
+                        std::thread::yield_now();
+                    }
+                    other => panic!("dequeue {other:#x}"),
+                }
+            }
+            assert_eq!(XApuDisconnect(handle), S_OK);
+            (results, pcm)
+        };
+
+        let (sync_results, sync_pcm) = decode(false);
+        let (pool_results, pool_pcm) = decode(true);
+        assert_eq!(pool_results, sync_results, "different results or order through the pool");
+        assert_eq!(pool_pcm, sync_pcm, "different samples through the pool");
+        for stream in 0..STREAMS {
+            let sequences: Vec<u32> = pool_results
+                .iter()
+                .filter(|result| result.0 == PROCESS && result.1 == stream)
+                .map(|result| result.2)
+                .collect();
+            assert_eq!(
+                sequences,
+                (0..ROUNDS).collect::<Vec<_>>(),
+                "stream {stream} decoded out of order"
+            );
+        }
+    }
+
+    /// A command is refused only when its stream has no worker at all; while
+    /// its stream's work is queued behind another stream on the shared
+    /// worker, nothing of it runs on the caller's thread, so a fallback
+    /// cannot overtake queued work.
+    #[test]
+    fn a_fallback_never_overtakes_queued_work_on_its_stream() {
+        let pool = Arc::new(WorkerPool::new(1));
+        let shared = test_shared(2);
+        let open = Arc::new(AtomicBool::new(false));
+        let _release = Release(open.clone());
+        let started = Arc::new(AtomicBool::new(false));
+        let order: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
+        // Stream 1 holds the shared worker; stream 0's commands queue behind
+        // it, so a refused stream-0 command would run here, on this thread,
+        // while they wait (its stream state is not held by the worker).
+        let (_, held) = probe_job(&shared, 1, 99, {
+            let open = open.clone();
+            let started = started.clone();
+            move || {
+                started.store(true, Ordering::Release);
+                while !open.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+            }
+        });
+        dispatch(&pool, 1, held);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !started.load(Ordering::Acquire) {
+            assert!(std::time::Instant::now() < deadline, "the worker did not start");
+            std::thread::yield_now();
+        }
+        for sequence in 0..3u32 {
+            let order = order.clone();
+            let (_, job) = probe_job(&shared, 0, sequence, move || {
+                order.lock().unwrap_or_else(|e| e.into_inner()).push(sequence);
+            });
+            dispatch(&pool, 0, job);
+        }
+        assert!(
+            order.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+            "a command overtook queued work on its stream"
+        );
+        open.store(true, Ordering::Release);
+        pool.shutdown();
+        assert_eq!(
+            *order.lock().unwrap_or_else(|e| e.into_inner()),
+            vec![0u32, 1, 2],
+            "a stream's commands ran out of order"
+        );
+        assert_eq!(shared.in_flight.load(Ordering::Acquire), 0, "work left in flight");
+    }
+
+    /// The result event fires only once the finished FIFO prefix covers a
+    /// command that asked for it: a later stream finishing first stays quiet.
+    #[test]
+    fn the_result_event_waits_for_a_finished_signal_in_queue_order() {
+        use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+        let (handle, _base) = connect(DECODE_OPUS, 0, RESULT_EVENT);
+        // SAFETY: the connection is alive until the disconnect below.
+        let (shared, event) = unsafe { ((*handle).shared.clone(), (*handle).event) };
+        assert!(!event.is_null(), "a connection that asked for a result event has none");
+        let pool = WorkerPool::new(2);
+        let open = Arc::new(AtomicBool::new(false));
+        let _release = Release(open.clone());
+        let (front, front_job) = probe_job(&shared, 0, 0, {
+            let open = open.clone();
+            move || {
+                while !open.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+            }
+        });
+        let (back, back_job) = probe_job(&shared, 1, 1, || {});
+        // As `XApuEnqueueCommand` records them for a connection with an event.
+        shared
+            .pending_signals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend([(front.clone(), true), (back.clone(), true)]);
+        assert!(pool.submit(0, front_job).is_ok());
+        assert!(pool.submit(1, back_job).is_ok());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        // The back command finishes while the front one is held: the finished
+        // prefix stops at the front, so nothing signals.
+        while shared.in_flight.load(Ordering::Acquire) != 1 {
+            assert!(std::time::Instant::now() < deadline, "the unheld command did not finish");
+            std::thread::yield_now();
+        }
+        // SAFETY: the connection's event.
+        assert_eq!(
+            unsafe { WaitForSingleObject(event, 0) },
+            WAIT_TIMEOUT,
+            "a finished command signalled past an unfinished earlier one"
+        );
+        open.store(true, Ordering::Release);
+        while shared.in_flight.load(Ordering::Acquire) != 0 {
+            assert!(std::time::Instant::now() < deadline, "the held command did not finish");
+            std::thread::yield_now();
+        }
+        // SAFETY: the connection's event.
+        assert_eq!(
+            unsafe { WaitForSingleObject(event, 0) },
+            WAIT_OBJECT_0,
+            "the finished prefix did not signal the event"
+        );
+        assert_eq!(XApuDisconnect(handle), S_OK);
+        pool.shutdown();
+    }
+
+    /// A command that panics is published as `E_FAIL` and its slot is done:
+    /// nothing stays pending, and its worker keeps its place in the queue.
+    #[test]
+    fn a_panicking_command_fails_as_e_fail() {
+        let pool = WorkerPool::new(1);
+        let shared = test_shared(1);
+        let (slot, job) = probe_job(&shared, 0, 0, || panic!("probe"));
+        assert!(pool.submit(0, job).is_ok());
+        pool.shutdown();
+        assert!(slot.is_done(), "a panicking command left its result pending");
+        let error = slot.result.lock().unwrap_or_else(|e| e.into_inner()).error;
+        assert_eq!(error, E_FAIL, "a panicking command was not reported as E_FAIL");
+        assert_eq!(shared.in_flight.load(Ordering::Acquire), 0, "work left in flight");
+    }
+
+    /// A command the pool refuses (here its worker is already shut down) runs
+    /// on the caller's thread, with its result recorded and none in flight.
+    #[test]
+    fn a_command_the_pool_refuses_runs_inline() {
+        let pool = WorkerPool::new(1);
+        pool.shutdown();
+        let shared = test_shared(1);
+        let (slot, job) = probe_job(&shared, 0, 0, || {});
+        dispatch(&pool, 0, job);
+        assert!(slot.is_done(), "a refused command was dropped");
+        let error = slot.result.lock().unwrap_or_else(|e| e.into_inner()).error;
+        assert_eq!(error, S_OK, "a refused command did not run to completion");
+        assert_eq!(shared.in_flight.load(Ordering::Acquire), 0, "a refused command stayed in flight");
+    }
+
+    /// The result count stops at the first unfinished command: finished
+    /// results behind a held one are not reported before it finishes.
+    #[test]
+    fn the_result_count_stops_at_the_first_unfinished_command() {
+        let (handle, _base) = connect(DECODE_OPUS, 0, 0);
+        // SAFETY: the connection is alive until the disconnect below.
+        let shared = unsafe { (*handle).shared.clone() };
+        let pool = WorkerPool::new(2);
+        let open = Arc::new(AtomicBool::new(false));
+        let _release = Release(open.clone());
+        let (front, front_job) = probe_job(&shared, 0, 0, {
+            let open = open.clone();
+            move || {
+                while !open.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+            }
+        });
+        let (back, back_job) = probe_job(&shared, 1, 1, || {});
+        // The two slots as `XApuEnqueueCommand` would have queued them.
+        {
+            let mut state = lock(unsafe { &*handle });
+            state.results.push_back(front.clone());
+            state.results.push_back(back.clone());
+        }
+        assert!(pool.submit(0, front_job).is_ok());
+        assert!(pool.submit(1, back_job).is_ok());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !back.is_done() {
+            assert!(std::time::Instant::now() < deadline, "the unheld command did not finish");
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            XApuGetResultCount(handle, std::ptr::null_mut()),
+            0,
+            "an unfinished front result was counted"
+        );
+        open.store(true, Ordering::Release);
+        while !front.is_done() {
+            assert!(std::time::Instant::now() < deadline, "the held command did not finish");
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            XApuGetResultCount(handle, std::ptr::null_mut()),
+            2,
+            "finished results were not counted once the front finished"
+        );
+        assert_eq!(XApuDisconnect(handle), S_OK);
+        pool.shutdown();
+    }
+
+    /// The pool switch follows `LVINUX_APU_POOL`'s own rule: on when unset,
+    /// off only for exactly `0`.
+    #[test]
+    fn the_pool_switch_is_on_unless_exactly_zero() {
+        use std::ffi::OsStr;
+
+        assert!(pool_from(None), "an unset switch must leave the pool on");
+        for on in ["1", "2", "", "off", "00", "0 "] {
+            assert!(
+                pool_from(Some(OsStr::new(on))),
+                "LVINUX_APU_POOL={on:?} must leave the pool on"
+            );
+        }
+        assert!(
+            !pool_from(Some(OsStr::new("0"))),
+            "LVINUX_APU_POOL=0 must restore the synchronous path"
+        );
+    }
+
+    /// A disconnect that gives up waiting keeps the connection alive for the
+    /// command still running: its event and memory are still the worker's.
+    #[test]
+    fn a_timed_out_disconnect_keeps_the_connection_for_late_commands() {
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+        let (handle, _base) = connect(DECODE_OPUS, 0, RESULT_EVENT);
+        // SAFETY: the connection is alive until the disconnect below.
+        let (shared, event) = unsafe { ((*handle).shared.clone(), (*handle).event) };
+        let pool = WorkerPool::new(1);
+        let open = Arc::new(AtomicBool::new(false));
+        let _release = Release(open.clone());
+        let started = Arc::new(AtomicBool::new(false));
+        let (slot, job) = probe_job(&shared, 0, 0, {
+            let open = open.clone();
+            let started = started.clone();
+            move || {
+                started.store(true, Ordering::Release);
+                while !open.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+            }
+        });
+        shared
+            .pending_signals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back((slot.clone(), true));
+        assert!(pool.submit(0, job).is_ok());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !started.load(Ordering::Acquire) {
+            assert!(std::time::Instant::now() < deadline, "the held command did not start");
+            std::thread::yield_now();
+        }
+        // The production deadline is 5 s; a shorter one reaches the same
+        // branch, as `XApuDisconnect` does.
+        // SAFETY: made by `XApuConnect`, disconnected once.
+        disconnect(unsafe { Box::from_raw(handle) }, std::time::Duration::from_millis(10));
+        // The late command finishes against the kept connection: its event
+        // still signals, and the connection's `Shared` was never dropped.
+        open.store(true, Ordering::Release);
+        pool.shutdown();
+        assert_eq!(
+            Arc::strong_count(&shared),
+            2,
+            "a timed-out disconnect dropped the connection under its commands"
+        );
+        // SAFETY: the connection's event, kept open by the leak above.
+        assert_eq!(
+            unsafe { WaitForSingleObject(event, 0) },
+            WAIT_OBJECT_0,
+            "the event was closed under a command still running"
+        );
     }
 }
 

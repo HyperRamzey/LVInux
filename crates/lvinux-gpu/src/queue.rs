@@ -1162,7 +1162,12 @@ pub(crate) extern "system" fn create_x(
         return E_INVALIDARG;
     };
     if census() {
-        tracing::info!(kind = %kind_name(x.kind), engine_or_pipe = x.engine_or_pipe, queue = x.queue, flags = x.flags, "the title makes a queue (all run on our one direct queue)");
+        let where_ = if crate::host::two_queues::real() && x.kind == crate::host::two_queues::COMPUTE {
+            "its compute lists on the host's compute queue (LVINUX_ASYNC_QUEUE=compute)"
+        } else {
+            "its lists on our one direct queue"
+        };
+        tracing::info!(kind = %kind_name(x.kind), engine_or_pipe = x.engine_or_pipe, queue = x.queue, flags = x.flags, "the title makes a queue ({where_})");
     } else {
         tracing::debug!(desc = ?x, "console command queue");
     }

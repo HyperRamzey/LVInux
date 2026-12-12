@@ -456,6 +456,10 @@ fn upscale(d: &DispatchUpscale, created: &Created, context: usize) -> Upscale {
         pre_exposure: d.pre_exposure,
         frame_ms: d.frame_time_delta,
         view_space_to_meters: d.view_space_to_meters_factor,
+        // DLSS Ray Reconstruction's guides (`LVINUX_RR=1`), from the
+        // G-buffer the title bound last (`crate::streamline::Upscale`); none
+        // without it, and the upscaling then stays Super Resolution.
+        guides: lvinux_gpu::rr::gbuffer::guides(d.render_size).ok(),
     }
 }
 

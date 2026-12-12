@@ -26,12 +26,15 @@ own upscaling and our plain present run as before.
      `sl.pcl.dll` (Streamline's plugins; it checks their NVIDIA signatures),
    - `nvngx_dlss.dll` (DLSS Super Resolution, 310.x), `nvngx_dlssg.dll` (DLSS
      Frame Generation).
+   - `sl.dlss_d.dll` (Ray Reconstruction's plugin) and `nvngx_dlssd.dll` (its
+     model); without both, `LVINUX_RR` stays off and Super Resolution runs.
    A newer `nvngx_dlss.dll` (the DLSS SDK, <https://github.com/NVIDIA/DLSS>,
    `lib\Windows_x86_64\rel`) can replace the one in that folder.
 2. `LVINUX_STREAMLINE_DIR=<that bin\x64 folder>`; the default is
    `C:\dev\sdk\streamline-sdk-v2.14.16\bin\x64`.
 3. Check the PC without the title (a few seconds):
-   - `lvinux upscaler-check`: Streamline loads, and what this GPU supports.
+   - `lvinux upscaler-check`: Streamline loads, and what this GPU supports —
+     Ray Reconstruction's files and support included.
    - `lvinux upscaler-check --device`: the host device is made and handed over
      to Streamline, DLSS's render sizes for the output are listed, and DLSS runs
      three times on stand-in textures.
@@ -77,6 +80,9 @@ the logs and what to include.
 | `LVINUX_FRAMEGEN` | `1` | off | DLSS Frame Generation on our present; needs `LVINUX_THIN=1` or `LVINUX_ASYNC_SUBMIT=1` (the line of submissions) |
 | `LVINUX_DLSS_MODE` | `dlaa`, `quality`, `balanced`, `performance`, `ultraperformance` | `quality` (`dlaa` with frame generation alone) | the scene's size: 1, 2/3, 0.58, 1/2, 1/3 of the output; the DLSS mode follows the sizes the title then passes |
 | `LVINUX_DLSS_PRESET` | `default`, `auto`, `j`, `k`, `l`, `m` (`e`, `f` deprecated) | `default` | the DLSS model: one letter for every mode, or `auto` for what NVIDIA's own override recommends per mode (`m` at performance, `l` at ultra performance, `k` elsewhere). `m`/`l` cost extra tensor work without native FP8 (RTX 20 and 30), so `default` stays the shipped default |
+| `LVINUX_RR` | `1` | off | DLSS Ray Reconstruction in place of Super Resolution wherever the title's G-buffer guides, a usable camera and the decoded guides are all there. An LDR scene, an unusable camera, a missing decode or a failed evaluation falls back to Super Resolution with one log line saying which; a failed evaluation replays the title's list so it re-sends its bindings. Needs `sl.dlss_d.dll` and `nvngx_dlssd.dll` in `LVINUX_STREAMLINE_DIR`, and HDR input; turns DLSS on. A quality upgrade, not a frame-rate one |
+| `LVINUX_RR_PRESET` | `default`, `d`, `e`, `f` | `default` | Ray Reconstruction's model, independent of `LVINUX_DLSS_PRESET`: the three transformer presets NVIDIA's 2.14.16 header still recommends, or `default` for the driver's choice. Anything else is refused when RR is asked for, and ignored when it is not |
+| `LVINUX_RR_PROBE` | `1` | off | one line saying whether the title's G-buffer was found and how it matches the decode pass; changes nothing else, and watches the binds even with RR off |
 | `LVINUX_STREAMLINE_DIR` | a folder | see above | where `sl.interposer.dll` and the rest are |
 | `LVINUX_STREAMLINE_LOG` | a folder | none | Streamline's own log files there, verbose |
 | `LVINUX_DLSS_JITTER` | `x,y` | `1,1` | multipliers for the jitter DLSS is given (`-1,1` flips x) |
@@ -86,6 +92,12 @@ the logs and what to include.
 | `LVINUX_FRAMEGEN_HUDLESS` | `0` | on (with `LVINUX_FRAMEGEN=1`) | `0`: no colour without the interface is copied or tagged on Series X (generated frames then warp the interface) |
 | `LVINUX_STREAMLINE_PRESENT` | `1` | off | DLSS without frame generation: our swap chain is Streamline's proxy of it, so Streamline sees the presents (no "presentCommon() was not observed") |
 | `LVINUX_EXPOSURE` | `-2.0`..`+2.0` (EV) | `0` (off) | a live exposure offset over the upscaled scene, not the interface. One compute pass right after DLSS, before the title's interface composite (Series X blends its HUD in afterwards; Series S's overlay plane is untouched), so real frames, DLSS-G and FSR 3 FG all read the same exposed scene and the HUD-less copy keeps the interface extraction exact. SDR: sRGB decode → ×2^EV → encode, saturate; HDR: PQ decode → multiply → PQ encode (no output clamp). Non-finite is off; clamped to ±2 EV; read at each frame, no restart. The F1 menu's EXPOSURE (EV) row offers −2.0, −1.5, −1.0, −0.75, −0.5, −0.25, 0, +0.25, +0.5, +0.75, +1.0, +1.5, +2.0. **Coverage:** the DLSS/DLAA route only — the title's own FidelityFX path and a present without an upscaler do not pass the hook, and the log says so once when `LVINUX_EXPOSURE` is set there. The pass is GPU-gated: the scene must be a texture a compute shader can write (8- or 10-bit SDR, 16-bit float HDR) |
+
+Ray Reconstruction costs video memory on top of the upscaling: an audit
+figure (not measured on this checkout) puts it at about 489 MB at 1440p with
+frame generation; compare the `video memory … frame generation on` lines of a
+run (item 10 of the first-run list). It stays a quality upgrade: Super
+Resolution is the default and the fallback.
 
 ## How it works
 

@@ -30,6 +30,10 @@ mod crash;
 #[cfg(windows)]
 pub mod descriptor_sites;
 pub mod detail;
+/// Two of ZiZc3's VI-Patch effects (`LVINUX_NO_AIM_VIGNETTE`, `LVINUX_NO_LENS_FLARE`).
+pub mod effects;
+/// The title's first-person view (`LVINUX_FIRST_PERSON`).
+pub mod firstperson;
 #[cfg(windows)]
 pub mod heap_sites;
 pub mod frame_rate;
@@ -42,6 +46,10 @@ pub mod resolve;
 pub mod scenes;
 /// The title's own TAA beside an external upscaler (`LVINUX_TAA_BYPASS`).
 pub mod taa_bypass;
+/// Dynamic weather and seasonal schedule fixes (`LVINUX_WEATHER_FIX`), from
+/// sov87's larp-weather-fix through the Gimmzy fork. The eleven sites are
+/// pinned; the loader cannot place the detours yet, so nothing is written.
+pub mod weather;
 #[cfg(windows)]
 mod profile;
 #[cfg(windows)]

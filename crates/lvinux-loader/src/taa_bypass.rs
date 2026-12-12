@@ -48,6 +48,32 @@
 //! only when the switch and hardware ray tracing are on; otherwise the block
 //! is left byte-identical.
 //!
+//! The same detour carries the ray-tracing quality mode
+//! (`LVINUX_RAY_TRACING=off|reduced|full`, default `full`: no writes).
+//! Gimmzy's F10 `ray_tracing` (`crates/larp-hle/src/settings.rs:914-950`):
+//! `off` writes every `rt_*` field of the block to 0, `reduced` writes
+//! every `rt_*_shadows` field to 0, and `full` leaves the block as the
+//! title has it. The complete `rt_*` table for this build and block
+//! (`crates/larp-game/src/settings.rs:946-949`) is four fields:
+//! `rt_directional_shadows` (`i32`, `+0x588`), `rt_local_shadows` (`i32`,
+//! `+0x58c`), `rt_lod_light_shadows` (`bool`, one byte, `+0x590`) and
+//! `rt_dynamic_shadows` (`bool`, one byte, `+0x591`). The table's two other
+//! `rt_*` keys, `rt_fast_trace` and `rt_struct_cache` (`:763`, `:773`), are
+//! `Target::Switch` environment switches, not fields of the block (gimmzy's
+//! `get` answers `None` for them, so its `applying` skips them before
+//! `floor` is reached), so this tree's mode cannot write them. Every `rt_*`
+//! block field of this build ends in `_shadows`, which makes `off` and
+//! `reduced` the same write here. A block is written only when it passes
+//! the same documented-field check as the other writes, and each field is
+//! compared first: a field already 0 is not rewritten, and a block whose
+//! fields are outside their documented domains is refused whole and left
+//! byte-identical.
+//!
+//! The mode and the sun-shadow floor conflict on `rt_directional_shadows`
+//! when both are on: gimmzy's `floor` checks the mode before the floor
+//! (`crates/larp-hle/src/settings.rs:937-943`), so the mode wins and the
+//! floor is not applied while `LVINUX_RAY_TRACING` is `off` or `reduced`.
+//!
 //! The offsets are build-specific, so the field is read back and logged
 //! before it is trusted: the first settings apply after the hook reports
 //! `rt_directional_shadows` read through the same documented-field check the
@@ -73,7 +99,7 @@
 //! cost, which is why this is not on by default.
 
 #[cfg(windows)]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 /// Image offset of `frame_settings_mgr_apply` in the retail build
 /// (`larp-game/src/hooks.rs`, `settings.apply`; the same BLAKE3 build).
@@ -103,6 +129,15 @@ pub const TAA_OFF: i32 = 0;
 pub const RT_SHADOWS_AT: usize = 0x588;
 /// The lowest ray-traced sun-shadow value without the staircase: Medium.
 pub const RT_SHADOWS_MIN: i32 = 1;
+/// `rt_local_shadows` (`i32`) in the block: 0 Low .. 3 Ultra
+/// (`crates/larp-game/src/settings.rs:947`, the same table).
+pub const RT_LOCAL_SHADOWS_AT: usize = 0x58c;
+/// `rt_lod_light_shadows` (`bool`, one byte) at `+0x590` (same table,
+/// `:948`).
+pub const RT_LOD_LIGHT_SHADOWS_AT: usize = 0x590;
+/// `rt_dynamic_shadows` (`bool`, one byte) at `+0x591` (same table,
+/// `:949`).
+pub const RT_DYNAMIC_SHADOWS_AT: usize = 0x591;
 /// `bvh_quality` (`i32`) in the block: 0 Low, 1 Medium, 2 High, 3 Ultra
 /// (larp's table for this build, `crates/larp-game/src/settings.rs:915`).
 pub const BVH_QUALITY_AT: usize = 0x4f8;
@@ -143,15 +178,15 @@ impl Domain {
 /// domain. Every offset is a field start from `larp-game/src/settings.rs`
 /// (the same build and block size), never a value of ours.
 ///
-/// One list serves every write ([`mutate`] and [`raise_rt_shadows`]): the
-/// ray-traced shadows field and the two low-floor fields are needed by the
-/// seed alone, but a second list would let the writes disagree about what a
-/// settings block is, and each is a documented member of the same table --
-/// in its domain on any real block -- so their presence cannot reject one.
-/// Deliberate coupling, not an oversight: it does mean a build whose
-/// `+0x4f8`, `+0x588` or `+0x5ac` is not that field would make a TAA-only
-/// run refuse the block too (`NotTheBlock`, one `debug!` line from
-/// `entered`).
+/// One list serves every write ([`mutate`], [`mutate_rt`] and
+/// [`raise_rt_shadows`]): the four `rt_*` fields and the two low-floor
+/// fields are needed by those writes alone, but a second list would let them
+/// disagree about what a settings block is, and each is a documented member
+/// of the same table -- in its domain on any real block -- so their
+/// presence cannot reject one. Deliberate coupling, not an oversight: it
+/// does mean a build whose `+0x4f8`, `+0x588`, `+0x58c`, `+0x590`, `+0x591`
+/// or `+0x5ac` is not that field would make a TAA-only run refuse the block
+/// too (`NotTheBlock`, one `debug!` line from `entered`).
 const SIGNATURE: &[(usize, Domain)] = &[
     (0x490, Domain::U32(0, 100)),   // graphics.gamma, default 15 of 0..=30
     (0x4a0, Domain::I32(-1, 8)),    // directional shadow quality, enum 0..=5
@@ -162,6 +197,9 @@ const SIGNATURE: &[(usize, Domain)] = &[
     (0x56c, Domain::Bool),          // advancedGraphics.motionBlur
     (SOFT_SHADOWS_AT, Domain::I32(-1, 8)), // shadow_soft_shadows, enum 0..=5
     (RT_SHADOWS_AT, Domain::I32(-1, 8)), // rt_directional_shadows, 0 Low .. 3 Ultra
+    (RT_LOCAL_SHADOWS_AT, Domain::I32(-1, 8)), // rt_local_shadows, 0 Low .. 3 Ultra
+    (RT_LOD_LIGHT_SHADOWS_AT, Domain::Bool), // rt_lod_light_shadows
+    (RT_DYNAMIC_SHADOWS_AT, Domain::Bool), // rt_dynamic_shadows
     (0x594, Domain::I32(-1, 16)),   // advancedGraphics.scalingMode, enum 0..=10
     (0x654, Domain::U32(160, 16384)), // video.resolutionFullscreen width
     (0x658, Domain::U32(120, 8640)), // video.resolutionFullscreen height
@@ -304,6 +342,178 @@ pub fn hardware_rt() -> bool {
     std::env::var_os("LVINUX_HW_RT").is_some_and(|v| v == "1")
 }
 
+/// The ray-tracing quality mode (`LVINUX_RAY_TRACING`): what the detour
+/// writes into the title's `rt_*` fields. Gimmzy's F10 `ray_tracing`
+/// (`crates/larp-hle/src/settings.rs:914-950`): `off` turns every ray-traced
+/// switch off, `reduced` turns the ray-traced shadows off, `full` leaves the
+/// block as the title has it (the default).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RtMode {
+    Off,
+    Reduced,
+    Full,
+}
+
+impl RtMode {
+    /// Whether the mode writes any field of the block.
+    pub const fn writes(self) -> bool {
+        !matches!(self, RtMode::Full)
+    }
+
+    /// The name the run's line uses.
+    pub const fn name(self) -> &'static str {
+        match self {
+            RtMode::Off => "off",
+            RtMode::Reduced => "reduced",
+            RtMode::Full => "full",
+        }
+    }
+
+    /// The byte the detour's static holds (the switch is parsed once, at
+    /// install, so a settings apply does not read the environment).
+    #[cfg(any(windows, test))]
+    const fn code(self) -> u8 {
+        match self {
+            RtMode::Off => 0,
+            RtMode::Reduced => 1,
+            RtMode::Full => 2,
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    const fn from_code(code: u8) -> RtMode {
+        match code {
+            0 => RtMode::Off,
+            1 => RtMode::Reduced,
+            _ => RtMode::Full,
+        }
+    }
+}
+
+/// Parses `LVINUX_RAY_TRACING`: `off`/`0`, `reduced`/`1`, `full`/`2` (the
+/// F10 menu's numbers, any case, trimmed); anything else -- unset, a typo,
+/// `on` -- is [`RtMode::Full`], the title's own settings and no writes.
+pub fn parse_rt_mode(value: Option<&str>) -> RtMode {
+    match value.map(|value| value.trim().to_ascii_lowercase()).as_deref() {
+        Some("off" | "0") => RtMode::Off,
+        Some("reduced" | "reduce" | "1") => RtMode::Reduced,
+        _ => RtMode::Full,
+    }
+}
+
+/// The mode `LVINUX_RAY_TRACING` asks for; parsed once by [`install`] and
+/// kept in the detour's static, so the environment is not read per apply.
+pub fn ray_tracing_mode() -> RtMode {
+    parse_rt_mode(std::env::var("LVINUX_RAY_TRACING").ok().as_deref())
+}
+
+/// A `rt_*` field's kind: the quality fields are `i32`, the on/off ones a
+/// single byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RtKind {
+    I32,
+    Bool,
+}
+
+/// One `rt_*` field of the settings block: where it lies, its kind, and
+/// whether it is one of the ray-traced *shadow* fields the reduced mode
+/// zeroes (gimmzy's key suffix `_shadows`).
+#[derive(Debug, Clone, Copy)]
+struct RtField {
+    at: usize,
+    kind: RtKind,
+    shadows: bool,
+}
+
+impl RtField {
+    /// The field's value as an `i32` (a `bool` is one byte, 0 or 1).
+    fn value(self, block: &[u8]) -> i32 {
+        match self.kind {
+            RtKind::I32 => i32_at(block, self.at),
+            RtKind::Bool => i32::from(block[self.at]),
+        }
+    }
+
+    /// Writes 0 into the field.
+    fn off(self, block: &mut [u8]) {
+        match self.kind {
+            RtKind::I32 => set_i32(block, self.at, 0),
+            RtKind::Bool => block[self.at] = 0,
+        }
+    }
+
+    /// The field's width in bytes (the tests' invariant check).
+    #[cfg(test)]
+    fn len(self) -> usize {
+        match self.kind {
+            RtKind::I32 => 4,
+            RtKind::Bool => 1,
+        }
+    }
+}
+
+/// Every `rt_*` field of larp's table for this build and block
+/// (`crates/larp-game/src/settings.rs:946-949`). The table's other two
+/// `rt_*` keys (`rt_fast_trace`, `rt_struct_cache`) are `Target::Switch`
+/// environment switches with no field here, so they cannot be in this list.
+const RT_FIELDS: [RtField; 4] = [
+    RtField { at: RT_SHADOWS_AT, kind: RtKind::I32, shadows: true }, // rt_directional_shadows
+    RtField { at: RT_LOCAL_SHADOWS_AT, kind: RtKind::I32, shadows: true }, // rt_local_shadows
+    RtField { at: RT_LOD_LIGHT_SHADOWS_AT, kind: RtKind::Bool, shadows: true }, // rt_lod_light_shadows
+    RtField { at: RT_DYNAMIC_SHADOWS_AT, kind: RtKind::Bool, shadows: true }, // rt_dynamic_shadows
+];
+
+/// What [`mutate_rt`] did with a block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RtModeOutcome {
+    /// At least one field above off was written to 0; nothing else changed.
+    Written,
+    /// The mode is full: the block is left as the title has it.
+    Full,
+    /// Every field the mode writes is off already.
+    AlreadyOff,
+    /// The slice is not one settings block.
+    WrongLength,
+    /// The documented fields are not in their domains: not a settings block.
+    NotTheBlock,
+}
+
+/// Applies `mode` to a block: `off` writes every `rt_*` field to 0,
+/// `reduced` writes every `rt_*_shadows` field to 0 (every `rt_*` field of
+/// this build's table), `full` writes nothing. Only a block that passes the
+/// same documented-field check as [`mutate`] is written, and each field is
+/// compared first: a field already 0 is not rewritten, while a block whose
+/// fields lie outside their documented domains is refused whole and left
+/// byte-identical (a non-stock value the mode did not expect is never
+/// overwritten at a guessed offset). Pure: the detour and the tests call
+/// the same function.
+pub fn mutate_rt(block: &mut [u8], mode: RtMode) -> RtModeOutcome {
+    if !mode.writes() {
+        return RtModeOutcome::Full;
+    }
+    if block.len() != BLOCK_LEN {
+        return RtModeOutcome::WrongLength;
+    }
+    if !signature_matches(block) {
+        return RtModeOutcome::NotTheBlock;
+    }
+    let mut written = false;
+    for field in RT_FIELDS {
+        if mode == RtMode::Reduced && !field.shadows {
+            continue;
+        }
+        if field.value(block) != 0 {
+            field.off(block);
+            written = true;
+        }
+    }
+    if written {
+        RtModeOutcome::Written
+    } else {
+        RtModeOutcome::AlreadyOff
+    }
+}
+
 /// Applies the floors a block asks for: with `gates.low_floors`, lowers
 /// `bvh_quality` and `shadow_soft_shadows` to Low (only values above Low;
 /// zero stays Low and a negative sentinel is left alone), and with
@@ -416,7 +626,8 @@ fn f32_at(block: &[u8], at: usize) -> f32 {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Installed {
     /// `LVINUX_TAA_BYPASS`, `LVINUX_RT_SHADOWS` and `LVINUX_RT_LOW_FLOORS`
-    /// are all off.
+    /// are all off and `LVINUX_RAY_TRACING` asks for `full` (a mode that
+    /// writes the `rt_*` fields would otherwise hook the entry on its own).
     Off,
     /// `LVINUX_KEEP_GAME_TAA` asks for the title's own TAA.
     Keep,
@@ -424,11 +635,14 @@ pub enum Installed {
     NoUpscaler,
     /// `LVINUX_RT_SHADOWS` is on but `LVINUX_HW_RT` is not: nothing seeded.
     NoHardwareRt,
-    /// The entry matched [`ENTRY_HASH`] and the detour is in place; `taa`
-    /// and `rt_shadows` say which of the two older writes it will make. The
-    /// low floors are a third, independent write with its own switch, so a
-    /// request for them alone also returns this variant (`rt_shadows` false).
-    Hooked { taa: bool, rt_shadows: bool },
+    /// The entry matched [`ENTRY_HASH`] and the detour is in place; `taa`,
+    /// `rt_shadows` and `ray_tracing` say which writes it will make.
+    /// `rt_shadows` is false while `ray_tracing` is `off` or `reduced`: the
+    /// mode owns `rt_directional_shadows` then, and [`entered`] suppresses
+    /// the floor (gimmzy's precedence). The low floors are a fourth,
+    /// independent write with its own switch, so a request for them alone
+    /// also returns this variant (`rt_shadows` false).
+    Hooked { taa: bool, rt_shadows: bool, ray_tracing: bool },
     /// Not installed, with the reason.
     Failed(String),
 }
@@ -441,18 +655,31 @@ static TAA_ACTIVE: AtomicBool = AtomicBool::new(false);
 static RT_SHADOWS_ACTIVE: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
 static RT_LOW_FLOORS_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// The switch [`install`] parsed once; a settings apply reads this, never
+/// the environment.
+#[cfg(windows)]
+static RT_MODE: AtomicU8 = AtomicU8::new(RtMode::Full.code());
 
 /// What [`install`] decides from its gates alone, before the entry is
 /// touched: which writes the detour will make (`Hooked`), or why no hook is
 /// wanted. `Hooked` means the entry should be hooked with those writes; the
 /// caller then checks the entry itself. The low floors ride the same hook
-/// (`RT_LOW_FLOORS_ACTIVE`), so their switch alone is enough for `Hooked`.
+/// (`RT_LOW_FLOORS_ACTIVE`), so their switch alone is enough for `Hooked`,
+/// and so does a ray-tracing mode other than `full` (the `rt_*` write).
 #[cfg(any(windows, test))]
-fn decide(taa_gates: Gates, rt_gates: RtShadowsGates) -> Installed {
+fn decide(taa_gates: Gates, rt_gates: RtShadowsGates, rt_mode: RtMode) -> Installed {
     let taa = taa_gates.enabled && !taa_gates.keep_game_taa && taa_gates.external_upscaler;
-    let rt_shadows = rt_gates.enabled && rt_gates.hardware_rt;
-    if taa || rt_shadows || rt_gates.low_floors {
-        return Installed::Hooked { taa, rt_shadows };
+    // The name is what [`entered`] will actually do: with the mode off or
+    // reduced it owns `rt_directional_shadows`, so the floor does not run
+    // (gimmzy's `floor` checks `RT_MODE` first,
+    // `crates/larp-hle/src/settings.rs:937-943`). [`rt_shadows_floor`] folds
+    // the same two gates for the detour, and
+    // `the_ray_tracing_mode_suppresses_the_sun_shadow_floor` keeps them in
+    // step.
+    let rt_shadows = rt_gates.enabled && rt_gates.hardware_rt && rt_mode == RtMode::Full;
+    let ray_tracing = rt_mode.writes();
+    if taa || rt_shadows || rt_gates.low_floors || ray_tracing {
+        return Installed::Hooked { taa, rt_shadows, ray_tracing };
     }
     if !taa_gates.enabled && !rt_gates.enabled {
         return Installed::Off;
@@ -466,10 +693,20 @@ fn decide(taa_gates: Gates, rt_gates: RtShadowsGates) -> Installed {
     Installed::NoHardwareRt
 }
 
+/// Whether [`entered`] applies the sun-shadow floor this apply: its own
+/// gates, and a mode that does not own `rt_directional_shadows`. The same
+/// precedence as [`decide`], kept pure so the two are tested without the
+/// detour's statics and cannot drift apart.
+#[cfg(any(windows, test))]
+fn rt_shadows_floor(active: bool, mode: RtMode) -> bool {
+    active && mode == RtMode::Full
+}
+
 /// Turns the entry of `frame_settings_mgr_apply` into a detour that runs
 /// [`entered`] before the function body, when the TAA bypass, the
-/// ray-traced sun-shadow seed, or both ask for it. Call after the image is
-/// mapped and bound, before any title thread runs.
+/// ray-traced sun-shadow seed, the low floors, or a ray-tracing mode other
+/// than `full` ask for it. Call after the image is mapped and bound, before
+/// any title thread runs.
 ///
 /// # Safety
 /// `base` is the mapped title image of `size` bytes, nothing of it runs
@@ -481,11 +718,13 @@ pub unsafe fn install(base: usize, size: usize, external_upscaler: bool) -> Inst
         hardware_rt: hardware_rt(),
         low_floors: low_floors_asked(),
     };
-    let (taa, rt_shadows) = match decide(
+    let rt_mode = ray_tracing_mode();
+    let (taa, rt_shadows, ray_tracing) = match decide(
         Gates { enabled: asked(), keep_game_taa: keep_game_taa(), external_upscaler },
         rt_gates,
+        rt_mode,
     ) {
-        Installed::Hooked { taa, rt_shadows } => (taa, rt_shadows),
+        Installed::Hooked { taa, rt_shadows, ray_tracing } => (taa, rt_shadows, ray_tracing),
         other => return other,
     };
     if APPLY_AT.checked_add(ENTRY_LEN).is_none_or(|end| end > size) {
@@ -500,7 +739,8 @@ pub unsafe fn install(base: usize, size: usize, external_upscaler: bool) -> Inst
             TAA_ACTIVE.store(taa, Ordering::Relaxed);
             RT_SHADOWS_ACTIVE.store(rt_shadows, Ordering::Relaxed);
             RT_LOW_FLOORS_ACTIVE.store(rt_gates.low_floors, Ordering::Relaxed);
-            Installed::Hooked { taa, rt_shadows }
+            RT_MODE.store(rt_mode.code(), Ordering::Relaxed);
+            Installed::Hooked { taa, rt_shadows, ray_tracing }
         }
         Err(error) => Installed::Failed(format!("{error:#}")),
     }
@@ -526,9 +766,11 @@ unsafe extern "C" fn entered(regs: *mut crate::callhook::Regs) {
     }
     // SAFETY: `frame_settings_mgr_apply`'s second argument is the settings block
     // it is about to copy over its current one: BLOCK_LEN writable bytes
-    // (larp's table, this block and build). `mutate` and `raise_rt_shadows`
-    // read only documented field offsets and write only `TAA_AT` and
-    // `RT_SHADOWS_AT`.
+    // (larp's table, this block and build). `mutate`, `mutate_rt` and
+    // `raise_rt_shadows` read only documented field offsets and write only
+    // `TAA_AT` (0x4cc), `RT_SHADOWS_AT` (0x588), `RT_LOCAL_SHADOWS_AT`
+    // (0x58c), `RT_LOD_LIGHT_SHADOWS_AT` (0x590), `RT_DYNAMIC_SHADOWS_AT`
+    // (0x591), `BVH_QUALITY_AT` (0x4f8) and `SOFT_SHADOWS_AT` (0x5ac).
     let bytes = unsafe { std::slice::from_raw_parts_mut(block as *mut u8, BLOCK_LEN) };
     if TAA_ACTIVE.load(Ordering::Relaxed) {
         match mutate(bytes, Gates::ACTIVE) {
@@ -546,7 +788,36 @@ unsafe extern "C" fn entered(regs: *mut crate::callhook::Regs) {
             other => tracing::debug!(?other, "taa bypass: the settings block is left as it is"),
         }
     }
-    let rt_shadows = RT_SHADOWS_ACTIVE.load(Ordering::Relaxed);
+    // The mode's `rt_*` write (`LVINUX_RAY_TRACING`): before the floors, and
+    // owning `rt_directional_shadows` while it writes. Gimmzy's `floor`
+    // checks `RT_MODE` before the sun-shadow floor
+    // (`crates/larp-hle/src/settings.rs:937-943`), so with the mode off or
+    // reduced the floor must not raise the field the mode just turned off.
+    let rt_mode = RtMode::from_code(RT_MODE.load(Ordering::Relaxed));
+    if rt_mode.writes() {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        let first = !SAID.swap(true, Ordering::Relaxed);
+        // Read back only through the documented-field check the write makes:
+        // an unrecognized slice is not interpreted at a guessed offset.
+        let recognized = bytes.len() == BLOCK_LEN && signature_matches(bytes);
+        let before: Option<Vec<(usize, i32)>> =
+            recognized.then(|| RT_FIELDS.iter().map(|field| (field.at, field.value(bytes))).collect());
+        let outcome = mutate_rt(bytes, rt_mode);
+        if first {
+            tracing::info!(
+                mode = rt_mode.name(),
+                outcome = ?outcome,
+                at = %format_args!(
+                    "{RT_SHADOWS_AT:#x}/{RT_LOCAL_SHADOWS_AT:#x}/{RT_LOD_LIGHT_SHADOWS_AT:#x}/{RT_DYNAMIC_SHADOWS_AT:#x}"
+                ),
+                before = ?before,
+                "ray tracing: the first settings apply after the hook, every rt field read back through the settings-block signature"
+            );
+        } else if outcome != RtModeOutcome::Written {
+            tracing::debug!(?outcome, "ray tracing: the settings block is left as it is");
+        }
+    }
+    let rt_shadows = rt_shadows_floor(RT_SHADOWS_ACTIVE.load(Ordering::Relaxed), rt_mode);
     let low_floors = RT_LOW_FLOORS_ACTIVE.load(Ordering::Relaxed);
     if rt_shadows || low_floors {
         // One line for the first apply after the hook: each field read back
@@ -602,6 +873,9 @@ mod tests {
         put_i32(&mut block, BVH_QUALITY_AT, 2); // bvh_quality: high, above the low floor
         put_i32(&mut block, SOFT_SHADOWS_AT, 2); // soft shadows: high, above the low floor
         put_i32(&mut block, RT_SHADOWS_AT, 0); // ray-traced sun shadows: Low
+        put_i32(&mut block, RT_LOCAL_SHADOWS_AT, 2); // ray-traced local shadows: High
+        block[RT_LOD_LIGHT_SHADOWS_AT] = 1; // ray-traced distant lights: on
+        block[RT_DYNAMIC_SHADOWS_AT] = 1; // ray-traced moving shadows: on
         block[0x56c] = 1; // motion blur on
         put_i32(&mut block, 0x594, 2); // scaling mode 2/3
         put_u32(&mut block, 0x654, 3840);
@@ -855,6 +1129,112 @@ mod tests {
         assert!(!low_floors_asked(), "unset");
     }
 
+    /// The mode's table: `off` zeroes every `rt_*` field, `reduced` every
+    /// `rt_*_shadows` one (all four in this build's table), `full` nothing.
+    /// The synthetic block starts with all four above off, so each mode's
+    /// write is visible; nothing outside the four fields changes, and a
+    /// second pass rewrites nothing.
+    #[test]
+    fn the_ray_tracing_modes_write_exactly_their_fields() {
+        let mut before = stock();
+        put_i32(&mut before, RT_SHADOWS_AT, 2); // High
+        put_i32(&mut before, RT_LOCAL_SHADOWS_AT, 3); // Ultra
+        before[RT_LOD_LIGHT_SHADOWS_AT] = 1;
+        before[RT_DYNAMIC_SHADOWS_AT] = 1;
+
+        // full: nothing written, whatever the fields hold.
+        let mut full = before;
+        assert_eq!(mutate_rt(&mut full, RtMode::Full), RtModeOutcome::Full);
+        assert_eq!(full, before, "full leaves the block as the title has it");
+
+        for mode in [RtMode::Off, RtMode::Reduced] {
+            let mut after = before;
+            assert_eq!(mutate_rt(&mut after, mode), RtModeOutcome::Written, "{mode:?}");
+            for field in RT_FIELDS {
+                assert_eq!(field.value(&after), 0, "{mode:?}: the field at {:#x}", field.at);
+            }
+            // Off and reduced are the same write in this build: every rt_*
+            // field of the table ends in `_shadows`; the table's two other
+            // rt_* keys are Switch environment variables, not block fields.
+            let changed: Vec<usize> = before
+                .iter()
+                .zip(&after)
+                .enumerate()
+                .filter(|(_, (a, b))| a != b)
+                .map(|(i, _)| i)
+                .collect();
+            assert!(
+                changed.iter().all(|at| RT_FIELDS.iter().any(|f| (f.at..f.at + f.len()).contains(at))),
+                "{mode:?}: only the rt fields may change, changed {changed:x?}"
+            );
+            // Compare-then-write: a block already off is not rewritten.
+            let once = after;
+            assert_eq!(mutate_rt(&mut after, mode), RtModeOutcome::AlreadyOff, "{mode:?}");
+            assert_eq!(after, once, "{mode:?}: the second pass writes nothing");
+        }
+    }
+
+    /// A value the documented-field check does not expect is never
+    /// overwritten: the whole block is refused and left byte-identical, for
+    /// each field the mode writes and for a non-rt field.
+    #[test]
+    fn the_ray_tracing_write_refuses_a_block_it_does_not_expect() {
+        let before = stock();
+        for (at, kind) in [
+            (RT_SHADOWS_AT, RtKind::I32),
+            (RT_LOCAL_SHADOWS_AT, RtKind::I32),
+            (RT_LOD_LIGHT_SHADOWS_AT, RtKind::Bool),
+            (RT_DYNAMIC_SHADOWS_AT, RtKind::Bool),
+        ] {
+            let mut wrong = before;
+            match kind {
+                RtKind::I32 => put_i32(&mut wrong, at, 99),
+                RtKind::Bool => wrong[at] = 2,
+            }
+            let unchanged = wrong;
+            assert_eq!(mutate_rt(&mut wrong, RtMode::Off), RtModeOutcome::NotTheBlock, "at {at:#x}");
+            assert_eq!(wrong, unchanged, "nothing written at {at:#x}");
+        }
+        // A documented field outside the list (the fullscreen width) refuses
+        // the block the same way.
+        let mut wrong = before;
+        put_u32(&mut wrong, 0x654, 99999);
+        let unchanged = wrong;
+        assert_eq!(mutate_rt(&mut wrong, RtMode::Off), RtModeOutcome::NotTheBlock);
+        assert_eq!(wrong, unchanged);
+        // Length: not a settings block either; nothing written.
+        let mut short = before[..BLOCK_LEN - 1].to_vec();
+        let unchanged = short.clone();
+        assert_eq!(mutate_rt(&mut short, RtMode::Off), RtModeOutcome::WrongLength);
+        assert_eq!(short, unchanged);
+        // full writes nothing even on a block that is not recognized.
+        let mut blank = [0u8; BLOCK_LEN];
+        assert_eq!(mutate_rt(&mut blank, RtMode::Full), RtModeOutcome::Full);
+        assert_eq!(blank, [0u8; BLOCK_LEN]);
+    }
+
+    /// The switch's mapping: `off`/`0`, `reduced`/`1`, `full`/`2`, any case
+    /// and trimmed; anything else (unset, empty, a typo) is `full`, the
+    /// default of no writes.
+    #[test]
+    fn the_ray_tracing_switch_is_off_reduced_or_full() {
+        for value in ["off", " OFF ", "0"] {
+            assert_eq!(parse_rt_mode(Some(value)), RtMode::Off, "{value:?}");
+        }
+        for value in ["reduced", "REDUCED", " reduce ", "1"] {
+            assert_eq!(parse_rt_mode(Some(value)), RtMode::Reduced, "{value:?}");
+        }
+        for value in ["full", "Full", "2"] {
+            assert_eq!(parse_rt_mode(Some(value)), RtMode::Full, "{value:?}");
+        }
+        for value in [None, Some(""), Some("on"), Some("true"), Some("ultra"), Some("3")] {
+            assert_eq!(parse_rt_mode(value), RtMode::Full, "{value:?}");
+        }
+        assert_eq!(RtMode::from_code(RtMode::Off.code()), RtMode::Off);
+        assert_eq!(RtMode::from_code(RtMode::Reduced.code()), RtMode::Reduced);
+        assert_eq!(RtMode::from_code(RtMode::Full.code()), RtMode::Full);
+    }
+
     /// The read-back the first apply logs: a sentinel seeded at the field is
     /// observed before the write and the written value after it. The
     /// sentinel is `-1` (inside the field's domain, so the block stays
@@ -900,37 +1280,99 @@ mod tests {
         let rt_off = RtShadowsGates { enabled: false, hardware_rt: true, low_floors: false };
         let rt_on = RT_ON;
         let rt_no_hw = RtShadowsGates { enabled: true, hardware_rt: false, low_floors: false };
+        let full = RtMode::Full;
 
         // LVINUX_RT_SHADOWS unset: nothing is seeded, whatever the hardware.
-        assert_eq!(decide(taa_off, rt_off), Installed::Off);
+        assert_eq!(decide(taa_off, rt_off, full), Installed::Off);
         // Asked without hardware ray tracing: refused before the hook.
-        assert_eq!(decide(taa_off, rt_no_hw), Installed::NoHardwareRt);
+        assert_eq!(decide(taa_off, rt_no_hw, full), Installed::NoHardwareRt);
         // Each write named on its own; keeping the title's TAA leaves only
         // the RT write, and an absent upscaler leaves only the RT write too.
-        assert_eq!(decide(taa_on, rt_on), Installed::Hooked { taa: true, rt_shadows: true });
-        assert_eq!(decide(taa_on, rt_off), Installed::Hooked { taa: true, rt_shadows: false });
-        assert_eq!(decide(taa_off, rt_on), Installed::Hooked { taa: false, rt_shadows: true });
-        assert_eq!(decide(keep, rt_on), Installed::Hooked { taa: false, rt_shadows: true });
-        assert_eq!(decide(no_upscaler, rt_on), Installed::Hooked { taa: false, rt_shadows: true });
+        assert_eq!(
+            decide(taa_on, rt_on, full),
+            Installed::Hooked { taa: true, rt_shadows: true, ray_tracing: false }
+        );
+        assert_eq!(
+            decide(taa_on, rt_off, full),
+            Installed::Hooked { taa: true, rt_shadows: false, ray_tracing: false }
+        );
+        assert_eq!(
+            decide(taa_off, rt_on, full),
+            Installed::Hooked { taa: false, rt_shadows: true, ray_tracing: false }
+        );
+        assert_eq!(
+            decide(keep, rt_on, full),
+            Installed::Hooked { taa: false, rt_shadows: true, ray_tracing: false }
+        );
+        assert_eq!(
+            decide(no_upscaler, rt_on, full),
+            Installed::Hooked { taa: false, rt_shadows: true, ray_tracing: false }
+        );
         // The TAA-only reasons survive an RT request that cannot seed.
-        assert_eq!(decide(keep, rt_no_hw), Installed::Keep);
-        assert_eq!(decide(no_upscaler, rt_off), Installed::NoUpscaler);
+        assert_eq!(decide(keep, rt_no_hw, full), Installed::Keep);
+        assert_eq!(decide(no_upscaler, rt_off, full), Installed::NoUpscaler);
         // The low floors' own switch installs the hook even when neither of
         // the two older writes will act: it rides the same detour. With the
         // floors asked, an RT switch without hardware ray tracing still
         // installs (the floors are the write that will act).
         let floors_only = RtShadowsGates { enabled: false, hardware_rt: false, low_floors: true };
         let rt_no_hw_floors = RtShadowsGates { enabled: true, hardware_rt: false, low_floors: true };
-        assert_eq!(decide(taa_off, floors_only), Installed::Hooked { taa: false, rt_shadows: false });
-        assert_eq!(decide(taa_on, floors_only), Installed::Hooked { taa: true, rt_shadows: false });
         assert_eq!(
-            decide(taa_off, rt_no_hw_floors),
-            Installed::Hooked { taa: false, rt_shadows: false }
+            decide(taa_off, floors_only, full),
+            Installed::Hooked { taa: false, rt_shadows: false, ray_tracing: false }
         );
         assert_eq!(
-            decide(taa_on, rt_no_hw_floors),
-            Installed::Hooked { taa: true, rt_shadows: false }
+            decide(taa_on, floors_only, full),
+            Installed::Hooked { taa: true, rt_shadows: false, ray_tracing: false }
         );
+        assert_eq!(
+            decide(taa_off, rt_no_hw_floors, full),
+            Installed::Hooked { taa: false, rt_shadows: false, ray_tracing: false }
+        );
+        assert_eq!(
+            decide(taa_on, rt_no_hw_floors, full),
+            Installed::Hooked { taa: true, rt_shadows: false, ray_tracing: false }
+        );
+        // A mode other than full installs the hook on its own, names its
+        // write, and needs neither the RT switch nor its hardware gate: the
+        // `rt_*` fields are the title's own settings block fields.
+        assert_eq!(
+            decide(taa_off, rt_off, RtMode::Off),
+            Installed::Hooked { taa: false, rt_shadows: false, ray_tracing: true }
+        );
+        assert_eq!(
+            decide(taa_off, rt_no_hw, RtMode::Reduced),
+            Installed::Hooked { taa: false, rt_shadows: false, ray_tracing: true }
+        );
+        // With the mode off or reduced the floor does not run: the mode owns
+        // `rt_directional_shadows`, so `decide` names `rt_shadows` false
+        // even with both RT gates on -- the same answer `entered` acts on.
+        assert_eq!(
+            decide(taa_on, rt_on, RtMode::Off),
+            Installed::Hooked { taa: true, rt_shadows: false, ray_tracing: true }
+        );
+        assert_eq!(
+            decide(taa_on, rt_on, RtMode::Reduced),
+            Installed::Hooked { taa: true, rt_shadows: false, ray_tracing: true }
+        );
+    }
+
+    /// The mode owns `rt_directional_shadows`: while it is `off` or
+    /// `reduced`, the sun-shadow floor does not run, even with both of its
+    /// own gates on. Deleting the mode check in [`rt_shadows_floor`] turns
+    /// the two `!` assertions red.
+    #[test]
+    fn the_ray_tracing_mode_suppresses_the_sun_shadow_floor() {
+        assert!(rt_shadows_floor(true, RtMode::Full), "full leaves the floor its own gates");
+        assert!(
+            !rt_shadows_floor(true, RtMode::Off),
+            "off owns rt_directional_shadows, so the floor must not raise it"
+        );
+        assert!(
+            !rt_shadows_floor(true, RtMode::Reduced),
+            "reduced owns the shadow fields, so the floor must not raise one"
+        );
+        assert!(!rt_shadows_floor(false, RtMode::Full), "the floor's own gates still decide");
     }
 
     #[test]

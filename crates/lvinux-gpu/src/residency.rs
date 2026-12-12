@@ -464,6 +464,7 @@ pub(crate) fn refresh() {
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
         if pressure {
+            crate::drivercache::trim_now();
             tracing::warn!(
                 pid = std::process::id(),
                 frame = crate::frame::current(),

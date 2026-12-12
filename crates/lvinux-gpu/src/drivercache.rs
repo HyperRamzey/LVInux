@@ -7,42 +7,65 @@
 //! on such a view, which is not locked, fails with `ERROR_NOT_LOCKED` and has taken its
 //! pages out of the working set; the driver reads them back through the same view when
 //! it needs them. An address-space walk finds the views (`VirtualQuery`, and
-//! `K32GetMappedFileNameW` for the mapped file's name), and five looks a minute apart
-//! catch what the title compiles as it runs.
+//! `K32GetMappedFileNameW` for the mapped file's name), and a look a minute catches
+//! what the title compiles as it runs.
+//!
+//! While the PC is short of memory a look also re-trims what was trimmed before: with
+//! available physical RAM under `LVINUX_DRIVER_CACHE_PRESSURE_MB` (default 3072 MiB,
+//! `0` never), every mapped view of the cache is taken out again at each look, because
+//! the driver has faulted the pages freed earlier back in. [`trim_now`] cuts the minute
+//! short, so the pressure path (`residency::refresh`, on the rising edge) has the views
+//! re-trimmed at once instead of up to a minute later; under the wait mutex it bumps a
+//! generation counter and signals a condvar, holding that mutex only for those two
+//! steps and never across I/O or a scan.
+//!
+//! Where the host will not say how much RAM is free (`GlobalMemoryStatusEx` fails)
+//! there is no pressure line to watch: the worker keeps the first port's fixed run of
+//! [`LOOKS`] looks and ends.
 //!
 //! Ported from the vodka fork (`target/fork-review/vodka`, its
 //! `crates/larp-gpu/src/drivercache.rs`; GPL-3.0, ours GPL-3.0-or-later), identifiers
-//! renamed one for one. Its measurement, not ours: its 0.3.0 changelog records up to
-//! 2,992 MB (~3.0 GB) of working set released in live open-world runs, and makes no
-//! frame-time claim; neither does this port. Ours is opt-in until measured on our
-//! title: the fork's switch is on by default, this one is exactly `1` and off.
+//! renamed one for one. The once-a-minute pressure worker, the 3072 MiB default and
+//! the immediate wake are from MiniXS (`crates/larp-gpu/src/drivercache.rs:1-25,83-129`;
+//! GPL-3.0-or-later; its own header: "Ported from DropItLikeItsHot"). Its measurement,
+//! not ours: its 0.3.0 changelog records up to 2,992 MB (~3.0 GB) of working set
+//! released in live open-world runs, and makes no frame-time claim; neither does this
+//! port. Ours is opt-in until measured on our title: the fork's switch is on by
+//! default, this one is exactly `1` and off.
 //!
-//! What it costs: one thread at `THREAD_PRIORITY_IDLE`, five walks of the address space
-//! in O(log N) probes per allocation (the fork cut its walk from ~80,000 ms / 35 %
-//! kernel CPU to under 50 ms by skipping an allocation instead of stepping through its
-//! regions), and `VirtualUnlock` in 64 MiB pieces with 2 ms between pieces. The walk
-//! allocates nothing per region: the mapped name is matched in a stack buffer. The
-//! thread stops on [`stop`] (`host::shut_down`); the switch is read once
-//! (`crate::asked_for!`). `LVINUX_DRIVER_CACHE_PATH` overrides the path fragment
-//! matched (default [`DEFAULT_PATTERN`], `\nvidia\dxcache\`), for a driver that keeps
-//! its cache elsewhere.
+//! What it costs: one thread at `THREAD_PRIORITY_IDLE`, a walk of the address space a
+//! minute for the life of the process in O(log N) probes per allocation (the fork cut
+//! its walk from ~80,000 ms / 35 % kernel CPU to under 50 ms by skipping an allocation
+//! instead of stepping through its regions), and `VirtualUnlock` in 64 MiB pieces with
+//! 2 ms between pieces. The walk allocates nothing per region: the mapped name is
+//! matched in a stack buffer. The thread stops on [`stop`] (`host::shut_down`); the
+//! switch is read once (`crate::asked_for!`) and so is the pressure line (`OnceLock`).
+//! `LVINUX_DRIVER_CACHE_PATH` overrides the path fragment matched (default
+//! [`DEFAULT_PATTERN`], `\nvidia\dxcache\`), for a driver that keeps its cache
+//! elsewhere.
 //!
-//! `shortcut:` the fork's switch also takes `report` and an interval in seconds, and
-//! reports working-set residency through `K32QueryWorkingSetEx` (hundreds of syscalls
-//! across gigabytes per look). This port has no reader for either: exact-`1` on, and
-//! the trim's own line only.
+//! `shortcut:` the MiniXS switch takes the scan interval in seconds (`0` disables) and
+//! the fork's original also takes `report`, reporting working-set residency through
+//! `K32QueryWorkingSetEx` (hundreds of syscalls across gigabytes per look). This port
+//! has no reader for either: exact-`1` on, a fixed [`EVERY`], the trim's own lines
+//! only.
 
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 /// The path fragment by which a mapped file is the driver's shader cache, in the path
 /// as the system gives it (`\Device\HarddiskVolumeN\...\NVIDIA\DXCache\x.nvph`).
 const DEFAULT_PATTERN: &str = r"\nvidia\dxcache\";
 
-/// Looks per process, then the thread ends.
+/// Looks per process in the fixed run, then the thread ends.
 const LOOKS: u32 = 5;
 
-/// Pause before each look.
+/// Wait before each look, and between looks.
 const EVERY: Duration = Duration::from_secs(60);
+
+/// Available physical RAM under which every view is trimmed again, in MiB.
+const DEFAULT_LOW_MB: u64 = 3072;
 
 /// Bytes taken out of the working set per `VirtualUnlock`.
 const PIECE: usize = 64 << 20;
@@ -50,21 +73,55 @@ const PIECE: usize = 64 << 20;
 /// The page size the walk aligns its bisection to.
 const PAGE: usize = 4096;
 
-/// What one run does: [`LOOKS`] looks, [`EVERY`] apart.
+/// What one look takes out of the working set.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct Plan {
-    looks: u32,
-    every: Duration,
+enum Trim {
+    /// Nothing to take out: no view is new, and none was trimmed before to take
+    /// out again (RAM may still be short).
+    Nothing,
+    /// The views mapped since the last look.
+    Fresh,
+    /// Every view of the cache: RAM is under the pressure line and views were
+    /// trimmed before.
+    Again,
 }
 
-impl Plan {
-    /// The run the switch asks for; `None` when it is off.
-    fn asked(asked: bool) -> Option<Self> {
-        asked.then_some(Self {
-            looks: LOOKS,
-            every: EVERY,
-        })
-    }
+/// One look's decision: what it trims, and when the next look is (`None`: the
+/// host will not say how much RAM is free and the fixed run is over).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Step {
+    trim: Trim,
+    next: Option<Duration>,
+}
+
+/// What the look numbered `look` does: `free` bytes of available physical RAM
+/// (`None` where the host will not say), the pressure line `low_mb` in MiB (`0`:
+/// never again), `fresh` views mapped since the last look and `done` views trimmed
+/// before (both among the views mapped now).
+///
+/// The line is strict: exactly `low_mb` MiB free is not short. Without a
+/// measurement there is no pressure line to watch, so the first port's fixed run
+/// applies: [`LOOKS`] looks, then the thread ends.
+fn decide(free: Option<u64>, low_mb: u64, fresh: usize, done: usize, look: u32) -> Step {
+    let short = free.is_some_and(|available| short_of_memory(available, low_mb));
+    let trim = if short && done > 0 {
+        Trim::Again
+    } else if fresh > 0 {
+        Trim::Fresh
+    } else {
+        Trim::Nothing
+    };
+    let next = match free {
+        None if look >= LOOKS => None,
+        _ => Some(EVERY),
+    };
+    Step { trim, next }
+}
+
+/// Whether `available` bytes are under the `low_mb` MiB pressure line; `0` MiB is
+/// never short.
+fn short_of_memory(available: u64, low_mb: u64) -> bool {
+    low_mb != 0 && available < low_mb.saturating_mul(1 << 20)
 }
 
 /// One view of a mapped file: where it starts and how long it is.
@@ -132,35 +189,119 @@ fn contains_ascii_ci(hay: &[u16], needle: &[u8]) -> bool {
 #[cfg(windows)]
 static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Generation counter and condvar: [`trim_now`] bumps the generation and signals the
+/// trimmer's wait, which cuts the rest of the minute.
+static WAKE: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
+
+/// Whether [`start`] spawned the trimmer; [`trim_now`] is a no-op before that.
+static STARTED_TRIM: AtomicBool = AtomicBool::new(false);
+
+/// How a wait for the next look ended.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Cycle {
+    /// [`stop`] was called: the trimmer ends.
+    Stop,
+    /// [`EVERY`] passed: the scheduled look.
+    Waited,
+    /// [`trim_now`] cut the wait short: look now.
+    Woken,
+}
+
+/// Waits up to `timeout` for the scheduled look, or until [`trim_now`] bumps the
+/// generation, or until [`stop`]. `seen` is the generation the wait starts from and is
+/// updated with the one it ended at.
+fn wait_for_cycle(seen: &mut u64, timeout: Duration) -> Cycle {
+    let guard = WAKE.0.lock().unwrap_or_else(|error| error.into_inner());
+    let (guard, timed_out) = WAKE
+        .1
+        .wait_timeout_while(guard, timeout, |generation| {
+            *generation == *seen && !stopping()
+        })
+        .unwrap_or_else(|error| error.into_inner());
+    *seen = *guard;
+    if stopping() {
+        Cycle::Stop
+    } else if timed_out.timed_out() {
+        Cycle::Waited
+    } else {
+        Cycle::Woken
+    }
+}
+
+/// Whether [`stop`] was called.
+#[cfg(windows)]
+fn stopping() -> bool {
+    STOP.load(Ordering::Relaxed)
+}
+
+/// The trimmer never runs where [`stop`] does not exist.
+#[cfg(not(windows))]
+fn stopping() -> bool {
+    false
+}
+
+/// Wakes the trimmer so it looks and trims the cache now instead of at the next
+/// [`EVERY`]. Called by the pressure path (`residency::refresh`, on the rising edge);
+/// a no-op while the trimmer is off. It takes [`WAKE`]'s mutex, so on the title thread
+/// it can wait briefly behind [`stop`], another [`trim_now`], or the trimmer copying
+/// the generation after a wake; the wait itself releases the mutex, so it never waits
+/// across I/O or a scan.
+pub(crate) fn trim_now() {
+    if !STARTED_TRIM.load(Ordering::Acquire) {
+        return;
+    }
+    let mut generation = WAKE.0.lock().unwrap_or_else(|error| error.into_inner());
+    *generation = generation.wrapping_add(1);
+    WAKE.1.notify_all();
+}
+
 /// Starts the trimmer, once per process, when `LVINUX_DRIVER_CACHE_TRIM=1`. Called at
 /// every submission (`host::sweep`); only the first call does anything.
 #[cfg(windows)]
 pub(crate) fn start() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
-        let Some(plan) = Plan::asked(switch_asked()) else {
+        if !switch_asked() {
             return;
-        };
+        }
+        STARTED_TRIM.store(true, Ordering::Release);
         if let Err(error) = std::thread::Builder::new()
             .name("lvinux-driver-cache".into())
-            .spawn(move || run(plan))
+            .spawn(run)
         {
+            STARTED_TRIM.store(false, Ordering::Release);
             tracing::warn!(%error, "could not start the driver cache trimmer");
         }
     });
 }
 
-/// Asks the trimmer to stop: its next pause or piece is its last. Called at process
-/// end (`host::shut_down`); the thread is detached, so nothing waits for it.
+/// Asks the trimmer to stop: its next wait, region or piece is its last. Called at
+/// process end (`host::shut_down`); the thread is detached, so nothing waits for it.
 #[cfg(windows)]
 pub(crate) fn stop() {
-    STOP.store(true, std::sync::atomic::Ordering::Relaxed);
+    STOP.store(true, Ordering::Relaxed);
+    // Cut the minute short so the thread need not sleep it out before ending.
+    let _guard = WAKE.0.lock().unwrap_or_else(|error| error.into_inner());
+    WAKE.1.notify_all();
 }
 
 /// Whether the trimmer was asked for: exactly `LVINUX_DRIVER_CACHE_TRIM=1`, read once.
 #[cfg(windows)]
 fn switch_asked() -> bool {
     crate::asked_for!("LVINUX_DRIVER_CACHE_TRIM")
+}
+
+/// The pressure line in MiB: `LVINUX_DRIVER_CACHE_PRESSURE_MB`, or [`DEFAULT_LOW_MB`];
+/// `0` never re-trims. Read once.
+#[cfg(windows)]
+fn low_mb() -> u64 {
+    static LOW_MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LOW_MB.get_or_init(|| {
+        std::env::var("LVINUX_DRIVER_CACHE_PRESSURE_MB")
+            .ok()
+            .and_then(|value| value.trim().parse().ok())
+            .unwrap_or(DEFAULT_LOW_MB)
+    })
 }
 
 /// The path fragment matched: `LVINUX_DRIVER_CACHE_PATH`, or [`DEFAULT_PATTERN`].
@@ -176,10 +317,12 @@ fn pattern() -> &'static str {
     })
 }
 
-/// The trimmer: [`LOOKS`] looks, [`EVERY`] apart, each trimming the views that
-/// appeared since the look before.
+/// The trimmer: a look a minute, or when [`trim_now`] asks, taking out the views that
+/// appeared since the look before; while RAM is under the pressure line, every view is
+/// taken out again. Where the host will not say how much RAM is free, the first port's
+/// fixed [`LOOKS`] looks and the thread ends.
 #[cfg(windows)]
-fn run(plan: Plan) {
+fn run() {
     use windows_sys::Win32::System::Threading::{
         GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_IDLE,
     };
@@ -189,65 +332,81 @@ fn run(plan: Plan) {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE);
     }
     let pattern = pattern();
+    let low_mb = low_mb();
     let mut done: Vec<View> = Vec::new();
-    for look in 1..=plan.looks {
-        if !pause(plan.every) {
+    let mut look = 0u32;
+    // A wake that came before this read is consumed: there was no look to cut short.
+    let mut seen = *WAKE.0.lock().unwrap_or_else(|error| error.into_inner());
+    loop {
+        let cycle = wait_for_cycle(&mut seen, EVERY);
+        if cycle == Cycle::Stop {
             return;
         }
-        let began = std::time::Instant::now();
+        look = look.saturating_add(1);
+        let began = Instant::now();
         let views = find(pattern);
         done.retain(|view| views.contains(view));
-        let mapped: u64 = views.iter().map(|view| view.len as u64).sum();
-        // The candidates are collected first: filtering `views` would borrow
-        // `done` for as long as the loop runs, and the loop pushes into it.
+        // The candidates are collected first: filtering `views` would borrow `done`
+        // for as long as the loop runs, and the loop pushes into it.
         let fresh: Vec<View> = views.iter().copied().filter(|view| !done.contains(view)).collect();
-        let new = fresh.len();
-        let mut skipped = 0u64;
-        let mut stopped = 0u64;
-        if !STOP.load(std::sync::atomic::Ordering::Relaxed) {
-            for view in fresh {
+        let free = crate::host::available_physical_ram();
+        let step = decide(free, low_mb, fresh.len(), done.len(), look);
+        let free_mb = free.map(|bytes| bytes >> 20);
+        let mapped_mb: u64 = views.iter().map(|view| view.len as u64).sum::<u64>() >> 20;
+        tracing::debug!(
+            "driver shader cache (LVINUX_DRIVER_CACHE_TRIM), look {look} ({cycle:?}): {} views of {mapped_mb} MB mapped; {} fresh, {} trimmed before; the PC has {} MB free (pressure line {low_mb} MB); {}; next {}",
+            views.len(),
+            fresh.len(),
+            done.len(),
+            free_mb.map_or_else(|| "unknown".to_owned(), |mb| mb.to_string()),
+            match step.trim {
+                Trim::Nothing => "nothing to trim",
+                Trim::Fresh => "trimming the fresh views",
+                Trim::Again => "trimming every view again",
+            },
+            match step.next {
+                Some(wait) => format!("in {} s", wait.as_secs()),
+                None => "none: the host will not say how much RAM is free, the thread ends"
+                    .to_owned(),
+            },
+        );
+        let targets: &[View] = match step.trim {
+            Trim::Nothing => &[],
+            Trim::Fresh => &fresh,
+            Trim::Again => &views,
+        };
+        if !targets.is_empty() {
+            let trimmed_mb: u64 = targets.iter().map(|view| view.len as u64).sum::<u64>() >> 20;
+            let mut missed = 0u64;
+            let mut stopped = 0u64;
+            for &view in targets {
                 let left = take_out(view, pattern);
-                skipped += left.missed;
+                missed += left.missed;
                 stopped += left.stopped;
-                if left.stopped == 0 && left.missed == 0 {
+                if left.stopped == 0 && left.missed == 0 && !done.contains(&view) {
                     done.push(view);
                 }
             }
-        }
-        let mb = |bytes: u64| bytes >> 20;
-        tracing::info!(
-            "driver shader cache (LVINUX_DRIVER_CACHE_TRIM), look {look} of {}: {} views of {} MB mapped; {} new, {}; pieces skipped as the range was no longer that view {} (must be 0); pieces left as the process was stopping {}; {} ms",
-            plan.looks,
-            views.len(),
-            mb(mapped),
-            new,
-            if new == 0 {
-                "already trimmed"
+            let ms = began.elapsed().as_millis();
+            if step.trim == Trim::Again {
+                tracing::info!(
+                    "driver shader cache: the PC has {} MB available (under LVINUX_DRIVER_CACHE_PRESSURE_MB {low_mb}): {} views of {trimmed_mb} MB taken out of the working set again; pieces skipped as the range was no longer that view {missed} (must be 0); pieces left as the process was stopping {stopped}; {ms} ms",
+                    free_mb.unwrap_or(0),
+                    targets.len(),
+                );
             } else {
-                "trimmed from the working set"
-            },
-            skipped,
-            stopped,
-            began.elapsed().as_millis(),
-        );
-    }
-}
-
-/// Waits `d` in 100 ms steps; `false` when [`stop`] was called meanwhile.
-#[cfg(windows)]
-fn pause(d: Duration) -> bool {
-    /// The step the wait is cut into, so a stop is seen promptly.
-    const STEP: Duration = Duration::from_millis(100);
-    let mut left = d;
-    while !left.is_zero() {
-        if STOP.load(std::sync::atomic::Ordering::Relaxed) {
-            return false;
+                tracing::info!(
+                    "driver shader cache (LVINUX_DRIVER_CACHE_TRIM), look {look}: {} views of {mapped_mb} MB mapped; {} new, trimmed from the working set; the PC has {} MB free; pieces skipped {missed} (must be 0); stopped {stopped}; {ms} ms",
+                    views.len(),
+                    targets.len(),
+                    free_mb.map_or_else(|| "unknown".to_owned(), |mb| mb.to_string()),
+                );
+            }
         }
-        let step = left.min(STEP);
-        std::thread::sleep(step);
-        left -= step;
+        if step.next.is_none() {
+            return;
+        }
     }
-    !STOP.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The views of the driver's shader cache mapped into this process.
@@ -486,6 +645,11 @@ fn region(at: usize) -> Option<windows_sys::Win32::System::Memory::MEMORY_BASIC_
 mod tests {
     use super::*;
 
+    /// `mb` MiB in bytes, the pressure line's unit.
+    fn mib(mb: u64) -> u64 {
+        mb << 20
+    }
+
     /// A mapped path as the system gives it, wide, for [`names_cache`].
     fn wide(path: &str) -> Vec<u16> {
         path.encode_utf16().collect()
@@ -522,6 +686,7 @@ mod tests {
     #[test]
     fn a_view_is_taken_out_in_64_mib_pieces() {
         let base = 0x7f00_0000_0000usize;
+        // 160 MiB: two whole pieces and the 32 MiB left.
         let view = View {
             base,
             len: 160 << 20,
@@ -535,13 +700,34 @@ mod tests {
             ]
         );
         assert!(view.pieces().all(|(_, len)| len <= PIECE));
+        // The piece boundaries: one whole piece, one byte over, one byte under.
+        assert_eq!(
+            View { base, len: PIECE }.pieces().collect::<Vec<_>>(),
+            [(base, PIECE)]
+        );
+        assert_eq!(
+            View { base, len: PIECE + 1 }.pieces().collect::<Vec<_>>(),
+            [(base, PIECE), (base + PIECE, 1)]
+        );
+        assert_eq!(
+            View { base, len: PIECE - 1 }.pieces().collect::<Vec<_>>(),
+            [(base, PIECE - 1)]
+        );
+        // Every length is covered exactly, and no piece goes over 64 MiB.
+        for len in [0, 1, PIECE - 1, PIECE, PIECE + 1, 128 << 20, (160 << 20) + 7] {
+            let pieces: Vec<(usize, usize)> = View { base, len }.pieces().collect();
+            assert_eq!(
+                pieces.iter().map(|&(_, piece)| piece).sum::<usize>(),
+                len,
+                "len {len}"
+            );
+            assert!(
+                pieces.iter().all(|&(_, piece)| piece <= PIECE),
+                "len {len}"
+            );
+        }
         // A whole number of pieces has no empty tail.
         assert_eq!(View { base, len: 128 << 20 }.pieces().count(), 2);
-        // The last piece is what is left, down to one byte.
-        assert_eq!(
-            View { base, len: PIECE + 1 }.pieces().last(),
-            Some((base + PIECE, 1))
-        );
         assert_eq!(View { base, len: 0 }.pieces().count(), 0);
     }
 
@@ -566,11 +752,141 @@ mod tests {
     }
 
     #[test]
-    fn the_run_is_five_looks_a_minute_apart() {
-        assert_eq!(Plan::asked(false), None);
-        let plan = Plan::asked(true).expect("asked for");
-        assert_eq!(plan.looks, LOOKS);
-        assert_eq!(plan.every, EVERY);
-        assert_eq!(plan.every * plan.looks, Duration::from_secs(300));
+    fn the_pressure_line_is_strict_and_can_be_switched_off() {
+        // The default is the fork's line: 3 GiB.
+        assert_eq!(mib(DEFAULT_LOW_MB), 3 << 30);
+        // Exactly the line is not under it; one byte less is.
+        assert!(short_of_memory(mib(DEFAULT_LOW_MB) - 1, DEFAULT_LOW_MB));
+        assert!(!short_of_memory(mib(DEFAULT_LOW_MB), DEFAULT_LOW_MB));
+        assert!(!short_of_memory(mib(DEFAULT_LOW_MB) + 1, DEFAULT_LOW_MB));
+        // Anything is short of zero RAM...
+        assert!(short_of_memory(0, DEFAULT_LOW_MB));
+        // ...and `0` MiB disables the line, whatever is free.
+        assert!(!short_of_memory(0, 0));
+        assert!(!short_of_memory(mib(1), 0));
+    }
+
+    #[test]
+    fn fresh_views_are_trimmed_and_the_next_look_is_a_minute_away() {
+        assert_eq!(EVERY, Duration::from_secs(60));
+        let step = decide(Some(mib(4096)), 3072, 2, 0, 1);
+        assert_eq!(
+            step,
+            Step {
+                trim: Trim::Fresh,
+                next: Some(EVERY),
+            }
+        );
+        // Nothing new, RAM plenty: nothing to do, and still a look a minute later.
+        let step = decide(Some(mib(4096)), 3072, 0, 3, 1);
+        assert_eq!(
+            step,
+            Step {
+                trim: Trim::Nothing,
+                next: Some(EVERY),
+            }
+        );
+    }
+
+    #[test]
+    fn views_are_trimmed_again_only_under_the_line_and_after_a_first_trim() {
+        // Under the line with views trimmed before: again.
+        assert_eq!(
+            decide(Some(mib(3072) - 1), 3072, 0, 3, 1).trim,
+            Trim::Again
+        );
+        // Exactly the line: not short.
+        assert_eq!(decide(Some(mib(3072)), 3072, 0, 3, 1).trim, Trim::Nothing);
+        // Short, but nothing has been trimmed before: the fresh views only.
+        assert_eq!(decide(Some(mib(512)), 3072, 2, 0, 1).trim, Trim::Fresh);
+        // The line switched off: never again, however little is free.
+        assert_eq!(decide(Some(0), 0, 0, 3, 1).trim, Trim::Nothing);
+        // A pressure re-trim still schedules the next look.
+        assert_eq!(decide(Some(0), 3072, 0, 1, 1).next, Some(EVERY));
+    }
+
+    #[test]
+    fn without_a_ram_measurement_the_fixed_run_still_ends_after_five_looks() {
+        // The first port: five looks a minute apart, new views trimmed each look.
+        assert_eq!(LOOKS, 5);
+        for look in 1..LOOKS {
+            assert_eq!(
+                decide(None, 3072, 1, 0, look).next,
+                Some(EVERY),
+                "look {look}"
+            );
+        }
+        let last = decide(None, 3072, 1, 0, LOOKS);
+        assert_eq!(last.trim, Trim::Fresh);
+        assert_eq!(last.next, None);
+        // A look is a look even with nothing new: the bound is the count, not trims.
+        assert_eq!(decide(None, 3072, 0, 0, LOOKS - 1).next, Some(EVERY));
+        assert_eq!(decide(None, 3072, 0, 0, LOOKS).next, None);
+        // 5 looks 60 s apart: the old run.
+        assert_eq!(EVERY * LOOKS, Duration::from_secs(300));
+        // A measured host is not bound by it.
+        assert_eq!(
+            decide(Some(mib(4096)), 3072, 0, 0, LOOKS * 100).next,
+            Some(EVERY)
+        );
+    }
+
+    /// Serialises the tests that drive the process-wide [`WAKE`] and [`STOP`]: each
+    /// one sets global state, so they must not overlap.
+    static WAKE_TESTS: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn the_wait_ends_on_its_timeout_or_at_a_wake() {
+        let _serial = WAKE_TESTS.lock().unwrap_or_else(|error| error.into_inner());
+        // No wake owed: the interval runs out.
+        let mut seen = *WAKE.0.lock().unwrap_or_else(|error| error.into_inner());
+        let began = Instant::now();
+        assert_eq!(
+            wait_for_cycle(&mut seen, Duration::from_millis(20)),
+            Cycle::Waited
+        );
+        assert!(began.elapsed() < Duration::from_secs(2));
+        // A wake already owed: the wait returns at once instead of the full interval.
+        // The switch is global: put it back so the tests stay order-independent.
+        let was_started = STARTED_TRIM.swap(true, Ordering::AcqRel);
+        let mut seen = *WAKE.0.lock().unwrap_or_else(|error| error.into_inner());
+        let began = Instant::now();
+        trim_now();
+        STARTED_TRIM.store(was_started, Ordering::Release);
+        assert_eq!(
+            wait_for_cycle(&mut seen, Duration::from_secs(10)),
+            Cycle::Woken
+        );
+        assert!(
+            began.elapsed() < Duration::from_secs(2),
+            "trim_now did not wake the wait"
+        );
+    }
+
+    /// The stop is what ends the thread at process end; a stop that only set the
+    /// flag would leave a waiting look asleep for the rest of its interval.
+    #[cfg(windows)]
+    #[test]
+    fn a_stop_wakes_a_waiting_look_at_once() {
+        let _serial = WAKE_TESTS.lock().unwrap_or_else(|error| error.into_inner());
+        STOP.store(false, Ordering::Relaxed);
+        let (cycle, elapsed) = std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                let mut seen = *WAKE.0.lock().unwrap_or_else(|error| error.into_inner());
+                let began = Instant::now();
+                let cycle = wait_for_cycle(&mut seen, Duration::from_secs(5));
+                (cycle, began.elapsed())
+            });
+            // Let the waiter reach `wait_timeout_while` before the stop.
+            std::thread::sleep(Duration::from_millis(100));
+            stop();
+            waiter.join().expect("the waiting thread does not panic")
+        });
+        STOP.store(false, Ordering::Relaxed);
+        assert_eq!(cycle, Cycle::Stop, "a stop must end the wait as Stop");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "stop did not wake the wait: {elapsed:?}"
+        );
     }
 }

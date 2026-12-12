@@ -164,6 +164,7 @@ pub fn resolve(asked: u32, mode: u32) -> u32 {
 pub fn preset_name(asked: u32) -> &'static str {
     match asked {
         0 => "default",
+        4 => "d",
         5 => "e",
         6 => "f",
         10 => "j",
@@ -296,6 +297,28 @@ impl Camera {
     /// The size the motion vectors cover.
     pub fn motion_size(&self) -> [u32; 2] {
         if self.display_motion_vectors() { self.output } else { self.render }
+    }
+
+    /// The two matrices a Ray Reconstruction `DlssdOptions` wants: world space
+    /// to camera view space and back. The title names no camera anywhere in
+    /// its FidelityFX dispatch, and [`Camera::constants`] already places the
+    /// camera at the origin looking down +z, with the projection made from the
+    /// field of view, the aspect and the depth range: world space *is* view
+    /// space in what this layer tells Streamline, so both matrices are the
+    /// identity. `None` where the projection is degenerate (the same inputs
+    /// [`projection`] answers the identity for): Ray Reconstruction is left
+    /// off with that reason rather than handed a camera that is not one.
+    ///
+    /// shortcut: a scene whose camera is not at the origin is not described
+    /// to Ray Reconstruction (nothing in the dispatch names where it is). Its
+    /// guides are world-space normals, which is what the packed G-buffer
+    /// holds; the matrices only matter for Ray Reconstruction's own
+    /// world-space work.
+    pub fn rr_matrices(&self) -> Option<(abi::Float4x4, abi::Float4x4)> {
+        if !(self.near > 0.0 && self.fov_y > 0.0 && self.fov_y < std::f32::consts::PI) || self.near.is_nan() {
+            return None;
+        }
+        Some((IDENTITY, IDENTITY))
     }
 
     /// Streamline's motion vector scale: it multiplies by the render size
@@ -582,6 +605,27 @@ mod tests {
         let display = camera(FFX_DISPLAY_RESOLUTION_MOTION_VECTORS);
         assert_eq!(display.motion_size(), [2560, 1440]);
         assert_eq!(display.mvec_scale([1.0, 1.0]), [1706.0 / 2560.0, 960.0 / 1440.0]);
+    }
+
+    /// Ray reconstruction's matrices are the identity where the projection
+    /// is one (the camera stands at the origin, `constants`), and absent —
+    /// never invented — where it is not.
+    #[test]
+    fn ray_reconstruction_takes_the_identity_view_only_from_a_usable_camera() {
+        let good = camera(FFX_HIGH_DYNAMIC_RANGE);
+        assert_eq!(good.rr_matrices(), Some((IDENTITY, IDENTITY)));
+        let mut bad = good;
+        bad.fov_y = 0.0;
+        assert_eq!(bad.rr_matrices(), None);
+        bad = good;
+        bad.fov_y = std::f32::consts::PI;
+        assert_eq!(bad.rr_matrices(), None);
+        bad = good;
+        bad.near = 0.0;
+        assert_eq!(bad.rr_matrices(), None);
+        bad = good;
+        bad.near = f32::NAN;
+        assert_eq!(bad.rr_matrices(), None);
     }
 
     /// Points at the near and far planes land at the depth the convention

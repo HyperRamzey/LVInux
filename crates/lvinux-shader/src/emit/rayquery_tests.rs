@@ -446,3 +446,70 @@ fn the_local_shader_cache_lifts_its_ray_queries() {
     );
     assert_eq!(invalid, 0, "every lifted program validates");
 }
+
+/// `TEST_RAY_SKIP` set for the scope (as `LVINUX_RAY_SKIP_PROCEDURAL=1`).
+struct RaySkip(Option<bool>);
+
+impl RaySkip {
+    fn on(on: bool) -> Self {
+        Self(super::lower::rayquery::TEST_RAY_SKIP.with(|c| c.replace(Some(on))))
+    }
+}
+
+impl Drop for RaySkip {
+    fn drop(&mut self) {
+        super::lower::rayquery::TEST_RAY_SKIP.with(|c| c.set(self.0));
+    }
+}
+
+/// `LVINUX_RAY_SKIP_PROCEDURAL` takes only exactly `1`; unset, `0` and
+/// anything else leave the flag off.
+#[test]
+fn the_procedural_skip_switch_takes_only_exactly_1() {
+    use super::lower::rayquery::skip_procedural_for;
+    use std::ffi::OsStr;
+    assert!(!skip_procedural_for(None));
+    assert!(!skip_procedural_for(Some(OsStr::new(""))));
+    assert!(!skip_procedural_for(Some(OsStr::new("0"))));
+    assert!(!skip_procedural_for(Some(OsStr::new("true"))));
+    assert!(!skip_procedural_for(Some(OsStr::new("2"))));
+    assert!(skip_procedural_for(Some(OsStr::new("1"))));
+}
+
+/// `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` is HLSL's `0x200` (bit 9) and is
+/// OR'd into the lifted query's `dx.op.allocateRayQuery` constant only when
+/// the switch is on. `0x2a` is a typical site word (force opaque |
+/// accept-first-hit | cull front facing).
+#[test]
+fn a_lifted_query_allocates_with_skip_procedural_only_when_asked() {
+    use super::lower::rayquery::{allocated_flags_for, allocate_lifted};
+    assert_eq!(
+        allocated_flags_for(0, true),
+        0x200,
+        "RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES is bit 9"
+    );
+    assert_eq!(allocated_flags_for(0x2a, true), 0x22a);
+    assert_eq!(allocated_flags_for(0x2a, false), 0x2a);
+    assert_eq!(
+        allocated_flags_for(0x2a, true) & !0x200,
+        allocated_flags_for(0x2a, false),
+        "the switch adds that bit and nothing else"
+    );
+    for (skip, expected) in [(false, 0x2a), (true, 0x22a)] {
+        let _g = RaySkip::on(skip);
+        let mut s = Shader::new(false);
+        let _rq = allocate_lifted(&mut s, 0x2a);
+        let calls: Vec<_> = s.m.call_args("dx.op.allocateRayQuery").collect();
+        assert_eq!(calls.len(), 1, "skip={skip}: one allocation");
+        assert_eq!(
+            s.m.int_value(calls[0][0]),
+            Some(178),
+            "skip={skip}: dx.op.allocateRayQuery"
+        );
+        assert_eq!(
+            s.m.int_value(calls[0][1]),
+            Some(expected),
+            "skip={skip}: the const ray flags word"
+        );
+    }
+}

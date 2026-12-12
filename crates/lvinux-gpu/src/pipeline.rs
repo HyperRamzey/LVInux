@@ -667,6 +667,12 @@ pub(crate) fn host_pipeline_masked<'a>(this: This) -> Option<&'a host::HostPipel
         return None;
     }
     let p = pipeline(this);
+    if p.host.left_out_reason().is_some() {
+        // The base was left out on purpose and is never made; its masked
+        // twin's hash (`{hash}-mask`) matches no leave-out list either, so it
+        // must not be made and drawn here.
+        return None;
+    }
     let masked = p
         .masked
         .get_or_init(|| {
@@ -906,6 +912,19 @@ fn copy(stage: &'static str, code: &Bytecode) -> Option<Arc<Shader>> {
     }))
 }
 
+/// The masked-variant cell of a new pipeline. Only a prewarmed variant fills
+/// it: unset is what makes [`host_pipeline_masked`] create one on the first
+/// masked draw, while `Some(None)` would send every masked draw to the plain
+/// shader for good.
+#[cfg(windows)]
+fn masked_cell(prewarmed: Option<Arc<make::Pending>>) -> OnceLock<Option<Arc<make::Pending>>> {
+    let cell = OnceLock::new();
+    if let Some(masked) = prewarmed {
+        let _ = cell.set(Some(masked));
+    }
+    cell
+}
+
 fn hand_out(
     shaders: Vec<Arc<Shader>>,
     #[cfg(windows)] graphics: Option<Box<host::GraphicsState>>,
@@ -920,6 +939,17 @@ fn hand_out(
     known::note(host.key(), &shaders, host.graphics.as_deref());
     #[cfg(windows)]
     make::early(&host);
+    // `LVINUX_QUAD_PREWARM`: the pipeline's quad mask variant (our
+    // `host_pipeline_masked` description, unchanged) is made with the
+    // pipeline while the early book is active (the title's load), instead of
+    // being compiled on its first masked draw in world, 3 to 6 s each (larp
+    // PR #970; `origin/engine/v1` `crates/bogdy-gpu/src/pipeline/make.rs:1634-1685`).
+    #[cfg(windows)]
+    let prewarmed = make::quad_variant_on(&host).map(|(shaders, graphics)| {
+        let masked = Arc::new(make::Pending::new(shaders, graphics));
+        make::prewarm_start(&masked);
+        masked
+    });
     #[cfg(windows)]
     let builder = of_builder(&shaders);
     #[cfg(windows)]
@@ -935,7 +965,7 @@ fn hand_out(
         #[cfg(windows)]
         host,
         #[cfg(windows)]
-        masked: OnceLock::new(),
+        masked: masked_cell(prewarmed),
         #[cfg(windows)]
         builder,
         shaders,
@@ -2099,5 +2129,62 @@ mod safety_tests {
         let mut p = PipelineGuard(raw);
         assert!(shaders(p.0).is_empty());
         assert_eq!(p.release_now(), 0);
+    }
+
+    /// A pipeline with no prewarmed variant leaves its masked cell unset, so
+    /// the first masked draw makes the variant; `Some(None)` would send every
+    /// masked draw to the plain shader instead.
+    #[cfg(windows)]
+    #[test]
+    fn a_pipeline_without_a_prewarmed_variant_leaves_its_masked_cell_unset() {
+        assert!(super::masked_cell(None).get().is_none(), "unset, not Some(None)");
+        let variant = std::sync::Arc::new(super::make::Pending::new(Vec::new(), None));
+        let cell = super::masked_cell(Some(std::sync::Arc::clone(&variant)));
+        assert!(
+            matches!(cell.get(), Some(Some(kept)) if std::sync::Arc::ptr_eq(kept, &variant)),
+            "a prewarmed variant fills the cell"
+        );
+    }
+
+    /// A base left out on purpose (`make::Pending::left_out`) never has its
+    /// masked twin made at its first sample-mask draw either: the guard in
+    /// [`host_pipeline_masked`] returns before the cell is filled, so it stays
+    /// unset, not `Some(None)` and not `Some(Some(_))`. Without the guard the
+    /// draw would create the variant the prewarm refuses to make
+    /// (`make::quad_variant_on`) for a base that is never made.
+    #[cfg(windows)]
+    #[test]
+    fn a_left_out_pipeline_makes_no_masked_variant_on_a_masked_draw() {
+        // The default leave-out: a compute shader that shades ray-tracing
+        // hits while the structure builder is off (no such ambient switch
+        // here, so `left_out` names it).
+        let shaders = vec![
+            super::shader("compute", b"left-out test: CS_RaytracingResolve"),
+            super::shader("pixel", b"left-out test pixel"),
+        ];
+        let host = std::sync::Arc::new(super::make::Pending::new(shaders.clone(), None));
+        assert!(
+            host.left_out_reason().is_some(),
+            "the ray-tracing resolve leaves this base out"
+        );
+        let p = Box::new(super::Pipeline {
+            object: super::Object::new(&super::FUNCTIONS),
+            packet: [0; 8],
+            shaders,
+            bound: std::sync::atomic::AtomicBool::new(false),
+            host,
+            masked: super::masked_cell(None),
+            builder: false,
+            trace_creation: 0,
+        });
+        let this: super::This = std::ptr::from_ref(&*p).cast::<super::Object>();
+        assert!(
+            super::host_pipeline_masked(this).is_none(),
+            "a base left out has no masked pipeline"
+        );
+        assert!(
+            p.masked.get().is_none(),
+            "and its first masked draw leaves the cell unset, not Some(None)"
+        );
     }
 }

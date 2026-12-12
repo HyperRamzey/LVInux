@@ -592,6 +592,13 @@ pub fn run(
         None => images,
     };
     lvinux_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    // The DirectStorage read prefetch's folder, resolved here while the
+    // launcher's config is in hand: the lazy path at the title's first
+    // `DStorageGetFactory` calls `Config::load()`, which opens
+    // "lvinux.toml" against the process cwd, and the title changes it
+    // (review-dstorage finding 1). `use_cache` is idempotent with that
+    // lazy path: whichever runs first starts the prefetch, once.
+    lvinux_hle::modules::dstorage::use_cache(cfg.cache_subdir("dstorage")?);
     let image = lvinux_loader::load(&prepared, &images)?;
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
@@ -878,21 +885,27 @@ pub fn run(
     // The same detour carries the ray-traced sun-shadow floor
     // (`LVINUX_RT_SHADOWS=1` with `LVINUX_HW_RT=1`, off by default: it costs
     // frame rate): `rt_directional_shadows` is raised to Medium at Low.
+    // The same detour also carries the ray-tracing quality mode
+    // (`LVINUX_RAY_TRACING=off|reduced|full`, default `full`: no writes):
+    // every `rt_*` field of the settings block is written to 0 at `off`,
+    // every `rt_*_shadows` field at `reduced` (gimmzy's F10 `ray_tracing`).
     // Nothing is hooked when none asks.
+    let ray_tracing = lvinux_loader::taa_bypass::ray_tracing_mode();
     if lvinux_loader::taa_bypass::asked()
         || lvinux_loader::taa_bypass::rt_shadows_asked()
         || lvinux_loader::taa_bypass::low_floors_asked()
+        || ray_tracing.writes()
     {
         if build.is_none() {
             println!(
                 "settings seed  the apply entry is pinned to the known retail build; this executable is unknown, so it is left alone"
             );
         } else {
-            use lvinux_loader::taa_bypass::{Installed, install};
+            use lvinux_loader::taa_bypass::{Installed, RtMode, install};
             let size = image.info().size_of_image as usize;
             // SAFETY: the image is mapped, imports are bound, and no title thread runs yet.
             match unsafe { install(image.base(), size, external_upscaler) } {
-                Installed::Hooked { taa, rt_shadows } => {
+                Installed::Hooked { taa, rt_shadows, ray_tracing: rt_writes } => {
                     if taa {
                         println!(
                             "taa bypass     the title's TAA is turned off in its settings block while the external upscaler runs (LVINUX_TAA_BYPASS)"
@@ -911,8 +924,30 @@ pub fn run(
                             "rt shadows     the title's ray-traced sun shadows are raised to Medium in its settings block (LVINUX_RT_SHADOWS)"
                         );
                     } else if lvinux_loader::taa_bypass::rt_shadows_asked() {
+                        // The floor is off because the mode owns the field
+                        // (off/reduced) or because hardware ray tracing is
+                        // not on; say which, so the line matches the write
+                        // `entered` will make.
+                        if ray_tracing.writes() && lvinux_loader::taa_bypass::hardware_rt() {
+                            println!(
+                                "rt shadows     not raised: LVINUX_RAY_TRACING={} owns the title's rt fields (the mode's write wins)",
+                                ray_tracing.name()
+                            );
+                        } else {
+                            println!(
+                                "rt shadows     not seeded: LVINUX_RT_SHADOWS=1 needs LVINUX_HW_RT=1"
+                            );
+                        }
+                    }
+                    // The arm's `ray_tracing` is the bool of whether the
+                    // detour writes; the wording is the requested mode,
+                    // parsed once at startup as `install` parses it again
+                    // (`ray_tracing_mode`).
+                    if rt_writes {
                         println!(
-                            "rt shadows     not seeded: LVINUX_RT_SHADOWS=1 needs LVINUX_HW_RT=1"
+                            "ray tracing    the title's ray-traced {} turned off in its settings block (LVINUX_RAY_TRACING={})",
+                            if ray_tracing == RtMode::Off { "settings are" } else { "shadows are" },
+                            ray_tracing.name()
                         );
                     }
                 }
@@ -926,6 +961,74 @@ pub fn run(
                 Installed::Off => {}
                 Installed::Failed(why) => println!("settings seed  not installed: {why}"),
             }
+        }
+    }
+    // Two of ZiZc3's VI-Patch effects (github.com/ZiZc3/VI-Patch, as Darner
+    // ports them: `darner-loader`'s `vi_patch`, GPL-3.0), each off by
+    // default and each pinned to the retail build's bytes by BLAKE3 before
+    // anything is written (`lvinux_loader::effects`): no vignette when
+    // aiming or moving fast (`LVINUX_NO_AIM_VIGNETTE=1`) and no lens flare
+    // (`LVINUX_NO_LENS_FLARE=1`). Each site's window is hashed and compared
+    // first; another build is left byte-identical.
+    let effects = lvinux_loader::effects::asked();
+    if effects.any() {
+        if build.is_none() {
+            println!(
+                "effects patch  the sites are pinned to the known retail build; this executable is unknown, so it is left alone"
+            );
+        } else {
+            let size = image.info().size_of_image as usize;
+            // SAFETY: the image is mapped, imports are bound, and no title thread runs yet.
+            let done = unsafe { lvinux_loader::effects::install(image.base(), size, effects) };
+            match done.aim {
+                Some(Ok(())) => {
+                    println!("effects patch  no vignette when aiming or moving fast (LVINUX_NO_AIM_VIGNETTE)")
+                }
+                Some(Err(why)) => println!("effects patch  {why}"),
+                None => {}
+            }
+            match done.flare {
+                Some(Ok(())) => println!("effects patch  no lens flare (LVINUX_NO_LENS_FLARE)"),
+                Some(Err(why)) => println!("effects patch  {why}"),
+                None => {}
+            }
+        }
+    }
+    // The title's first-person view (`LVINUX_FIRST_PERSON=1`, off by
+    // default), ported in behaviour from the Gimmzy fork's
+    // `larp-hle/src/firstperson.rs`: at the entry of the camera selector our
+    // code holds the view mode at 2 (what the title's own first-person test
+    // reads) while the option is on, remembers the title's own value once,
+    // and gives it back when switched off (`lvinux_loader::firstperson`).
+    // The entry's seven-byte window is pinned by BLAKE3 before the jump is
+    // written; another build is left byte-identical.
+    if lvinux_loader::firstperson::asked() {
+        use lvinux_loader::firstperson::{Installed, install};
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image is mapped, imports are bound, and no title thread runs yet.
+        match unsafe { install(image.base(), size, true) } {
+            Installed::Hooked => println!(
+                "first person   the title's camera selector is held at its first-person mode (LVINUX_FIRST_PERSON)"
+            ),
+            Installed::Off => {}
+            Installed::Failed(why) => println!("first person   {why}"),
+        }
+    }
+    // Dynamic weather and seasonal schedule fixes (github.com/sov87/
+    // larp-weather-fix, commit 4a675df, GPL-3.0-or-later, as the Gimmzy fork
+    // carries them: `apps/larp/src/weather.rs`), off by default and
+    // all-or-nothing over eleven pinned sites (`lvinux_loader::weather`).
+    // The fork detours ten functions through a callable original and shifts
+    // an xmm0 argument; this loader has neither facility, so the eleven
+    // windows are verified and the fix is reported blocked, nothing written.
+    if lvinux_loader::weather::asked() {
+        use lvinux_loader::weather::{Installed, install};
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image is mapped, imports are bound, and no title thread runs yet.
+        match unsafe { install(image.base(), size, true) } {
+            Installed::Blocked(why) => println!("weather fix     {why}"),
+            Installed::Refused(why) => println!("weather fix     {why}"),
+            Installed::Off => {}
         }
     }
     #[cfg(feature = "diagnostics")]

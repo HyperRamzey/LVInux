@@ -275,8 +275,14 @@ static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 static WORK: Condvar = Condvar::new();
 /// The recordings begun, for [`Front::bound`] (some are gone).
 static LIVE: Mutex<Vec<std::sync::Weak<Recording>>> = Mutex::new(Vec::new());
-/// Lists of ours nobody uses, closed.
-static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// Lists of ours nobody uses, closed: the list, and whether its host list is
+/// compute-typed. A list's type is its allocator's, fixed when it was made,
+/// so [`back_list`] may take only a back of the type the next recording's
+/// list is made as: a compute back reused by a direct recording would take
+/// its draws into a list D3D12 refuses them in, as `HostList::pass_plane`'s
+/// pass is refused in a compute one. Retagging `List.kind` (what
+/// [`back_list`] did before) cannot change the type.
+static BACKS: Mutex<Vec<(usize, bool)>> = Mutex::new(Vec::new());
 /// Since the last line of the log: streams handed over; calls translated and
 /// the microseconds that took (all threads), recordings translated, and
 /// recordings let go of in the middle; draws of the bake translated at the
@@ -307,8 +313,11 @@ struct Inner {
     query_objects: std::collections::HashMap<usize, crate::query::Reference>,
     /// It is among [`READY`] or being translated.
     scheduled: bool,
-    /// The list of ours (0: none yet).
+    /// The list of ours (0: none yet), and whether it is compute-typed
+    /// (kept with it for [`BACKS`]: the type cannot be read back off the
+    /// boxed `List` once the recording is gone).
     back: usize,
+    back_compute: bool,
     /// That list was closed by the stream.
     closed: bool,
     /// Streams handed over, and of them translated (in order).
@@ -359,7 +368,9 @@ impl Recording {
                     return;
                 };
                 if inner.back == 0 {
-                    inner.back = back_list(self.kind) as usize;
+                    let (back, compute) = back_list(self.kind);
+                    inner.back = back as usize;
+                    inner.back_compute = compute;
                 }
                 (chunk, inner.back as This)
             };
@@ -385,7 +396,9 @@ impl Recording {
         let back = {
             let mut inner = held(&self.inner);
             if inner.back == 0 {
-                inner.back = back_list(self.kind) as usize;
+                let (back, compute) = back_list(self.kind);
+                inner.back = back as usize;
+                inner.back_compute = compute;
             }
             inner.back as This
         };
@@ -464,7 +477,7 @@ impl Drop for Recording {
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
             }
-            held(&BACKS).push(inner.back);
+            held(&BACKS).push((inner.back, inner.back_compute));
         }
     }
 }
@@ -503,23 +516,37 @@ fn reclaim(stream: &[u64]) {
     }
 }
 
-/// A list of ours, closed (in the tests: none).
+/// A list of ours, closed, and whether it is compute-typed (in the tests:
+/// none).
 #[cfg(test)]
-fn back_list(_kind: u32) -> This {
-    std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast()
+fn back_list(_kind: u32) -> (This, bool) {
+    (std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast(), false)
 }
 
-/// A list of ours, closed.
+/// A list of ours, closed, and whether it is compute-typed.
 #[cfg(not(test))]
-fn back_list(kind: u32) -> This {
-    if let Some(back) = held(&BACKS).pop() {
+fn back_list(kind: u32) -> (This, bool) {
+    let compute = super::list_is_compute(kind, crate::host::host().is_some_and(|h| h.compute_lists()));
+    if let Some(back) = take_back(&mut held(&BACKS), compute) {
         // SAFETY: a list of ours nobody uses.
         unsafe { (*(back as *mut List)).kind = kind };
-        return back as This;
+        return (back as This, compute);
     }
     let list: This = Box::into_raw(super::boxed(kind, std::ptr::null(), false)).cast_const().cast();
     super::close(list);
-    list
+    (list, compute)
+}
+
+/// Takes a back of the type a list of `kind` is made as (`compute`, from
+/// [`super::list_is_compute`], as [`super::fresh_list`] keys its pool) out
+/// of `backs`, leaving the backs of the other type for the recordings they
+/// fit: `None` when there is none. Pure, so the build pins it — a back's
+/// type is the one its allocator was made with, and a compute-typed back
+/// given to a direct recording records its draws into a list D3D12 refuses
+/// them in.
+fn take_back(backs: &mut Vec<(usize, bool)>, compute: bool) -> Option<usize> {
+    let at = backs.iter().rposition(|&(_, is_compute)| is_compute == compute)?;
+    Some(backs.swap_remove(at).0)
 }
 
 fn start() {
@@ -1516,6 +1543,20 @@ mod tests {
             }
         }
         (calls, closed)
+    }
+
+    /// A back is taken only for a recording whose host list is made the same
+    /// type: a compute-typed back given to a direct recording would record
+    /// its draws into a list D3D12 refuses them in (a list's type is its
+    /// allocator's, fixed at creation; `List.kind` alone does not decide it).
+    #[test]
+    fn a_back_of_the_other_type_is_never_reused() {
+        let mut backs = vec![(1usize, false), (2usize, true)];
+        assert_eq!(take_back(&mut backs, true), Some(2), "a compute list takes the compute back");
+        assert_eq!(backs, vec![(1, false)], "the direct back stays for a direct list");
+        assert_eq!(take_back(&mut backs, true), None, "a direct back is never retagged for a compute list");
+        assert_eq!(take_back(&mut backs, false), Some(1));
+        assert_eq!(take_back(&mut backs, false), None);
     }
 
     /// A list that binds a pipeline of the bake is translated at the

@@ -4,6 +4,19 @@
 //! order: slot `i` is made from what the title wrote at slot `i`, when it
 //! writes it (view creation and descriptor copies) and again when a draw
 //! reads it through a table and finds the slot changed.
+//!
+//! A null unordered view is made in the channel class its view's format
+//! declares (issue #819): float and normalized formats get `R32_FLOAT`,
+//! integer ones (signed or not) `R32_UINT`, and buffers the raw or typed
+//! shape their view is made in; a texture null keeps the title's dimension
+//! as well as the class. A title slot remembers the kind of null resident
+//! in it, so rewriting it with a view of the same class makes no descriptor;
+//! a real view written into the slot clears that memory, so the next unmake
+//! makes its null again rather than leaving the descriptor of a retired
+//! resource behind.
+//! (Ported from LarpCity `crates/larp-gpu/src/descriptor/host.rs`
+//! `null_uav_format`, `null_uav_buffer_desc`, `null_uav_desc` and
+//! `null_kind`, 2026-12-11; `target/forks-audit/larpcity/report.md`.)
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -286,6 +299,144 @@ fn still_stale(made_now: Option<u64>, key: u64, state_now: u32, state: u32) -> b
 
 static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// The kind of null descriptor a title slot holds ([`NullKinds`]): `Other`
+/// for a slot that shows no null of a kind kept, or a texture null, which
+/// is made again at every bind because its shape is the title's view
+/// dimension (the fork keeps none of those: `null_kind_for` there).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum NullKind {
+    /// A non-null descriptor, a texture null, or no kind kept.
+    Other = 0,
+    /// A null constant buffer view.
+    Cbv = 1,
+    /// A null raw buffer shader view.
+    BufferSrv = 2,
+    /// A null typed buffer UAV of unsigned channels.
+    BufferUavUnsigned = 3,
+    /// The default null 2D shader view ([`null_view`]).
+    DefaultSrv = 4,
+    /// A null raw buffer UAV (`R32_TYPELESS`, raw, one element).
+    BufferUavRaw = 5,
+    /// A null typed buffer UAV of float channels.
+    BufferUavFloat = 6,
+}
+
+impl NullKind {
+    /// [`NullKind`] for the code [`NullKinds`] stores.
+    fn from_code(code: u8) -> Self {
+        match code {
+            1 => Self::Cbv,
+            2 => Self::BufferSrv,
+            3 => Self::BufferUavUnsigned,
+            4 => Self::DefaultSrv,
+            5 => Self::BufferUavRaw,
+            6 => Self::BufferUavFloat,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// The null kind resident in each title slot, so a bind that finds the slot
+/// already showing the null its view calls for writes no descriptor: the
+/// title rewrites its heap's slots with views of the same shapes over and
+/// over, and every rewrite of a buffer slot not made for a draw used to
+/// make its null again.
+///
+/// A kind is what the descriptor's words are determined by: the channel
+/// class of a typed buffer UAV ([`null_uav_format`]), the raw/typed shape
+/// of a buffer one ([`null_uav_buffer_desc`]), the constant of a null CBV,
+/// the default null view. Texture nulls are [`NullKind::Other`]: their
+/// shape is the title's view dimension, which the fork's one-byte kind does
+/// not carry, and they are made at every bind as before. Written under the
+/// slot's lock of [`Made`], so a plain store is enough. (Ported from
+/// LarpCity `crates/larp-gpu/src/descriptor/host.rs` `null_kind`,
+/// 2026-12-11; issue #819.)
+struct NullKinds {
+    kinds: Box<[std::sync::atomic::AtomicU8]>,
+}
+
+impl NullKinds {
+    /// The kinds a heap starts with: [`HostHeap::fill_null`] makes every
+    /// slot [`null_view`] (a default null shader view), but for the raw
+    /// twins' range from `twins_from` up, which are null buffer views. A
+    /// sampler heap keeps none.
+    fn new(count: u32, twins_from: Option<u32>, sampler: bool) -> Self {
+        if sampler {
+            return Self { kinds: Box::new([]) };
+        }
+        let twin = twins_from.unwrap_or(count);
+        Self {
+            kinds: (0..count)
+                .map(|slot| {
+                    let kind = if slot < twin { NullKind::DefaultSrv } else { NullKind::BufferSrv };
+                    std::sync::atomic::AtomicU8::new(kind as u8)
+                })
+                .collect(),
+        }
+    }
+
+    /// The kind slot `index` holds; `None` past the title's slots.
+    fn kind(&self, index: u32) -> Option<NullKind> {
+        let kind = self.kinds.get(index as usize)?;
+        Some(NullKind::from_code(kind.load(std::sync::atomic::Ordering::Relaxed)))
+    }
+
+    /// Notes what slot `index` now holds; past the title's slots, nothing.
+    fn set(&self, index: u32, kind: NullKind) {
+        if let Some(slot) = self.kinds.get(index as usize) {
+            slot.store(kind as u8, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Whether slot `index` already holds the null of `wanted`: then the
+    /// bind need not make it again. [`NullKind::Other`] is never reused.
+    fn holds(&self, index: u32, wanted: NullKind) -> bool {
+        wanted != NullKind::Other && self.kind(index) == Some(wanted)
+    }
+
+    /// A real descriptor has been written into slot `index` (the real paths
+    /// that make one: the texture and buffer remakes, the upload flip,
+    /// [`HostHeap::mirror_inner`] and [`HostHeap::refresh_tlas`]): whatever
+    /// null the slot held is gone. The kind must be cleared with it, or the
+    /// next unmake of a view of that class sees [`NullKinds::holds`] and
+    /// skips both the null and the `put`, leaving the slot pointing at the
+    /// retired host resource the real descriptor named (the stale-read and
+    /// `0x887A0005` fault issue #819 targets). Written under the slot's
+    /// lock, as [`NullKinds::set`] is.
+    fn wrote(&self, index: u32) {
+        self.set(index, NullKind::Other);
+    }
+}
+
+/// The null kind of a null unordered buffer view: a raw one, a typed one of
+/// float channels and a typed one of unsigned channels are different nulls
+/// ([`null_uav_buffer_desc`]).
+fn null_kind_buf_uav(view: &View) -> NullKind {
+    if null_uav_buffer_raw(view) {
+        NullKind::BufferUavRaw
+    } else if null_uav_format(unordered_format(view)) == DXGI_FORMAT_R32_FLOAT {
+        NullKind::BufferUavFloat
+    } else {
+        NullKind::BufferUavUnsigned
+    }
+}
+
+/// The null kind of the null standing for `view`, for the nulls
+/// [`NullKinds`] keeps: the branches of [`null_for`], with the kinds that
+/// depend on the view's channel class (issue #819).
+fn null_kind_for(view: &View) -> NullKind {
+    let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
+    match view {
+        View::Constant(..) => NullKind::Cbv,
+        View::Placed(false, resource, _) if resource[0] == 1 => NullKind::BufferSrv,
+        View::Shader(r, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => NullKind::BufferSrv,
+        View::Placed(true, resource, _) if resource[0] == 1 => null_kind_buf_uav(view),
+        View::Unordered(r, _, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => null_kind_buf_uav(view),
+        _ => NullKind::Other,
+    }
+}
+
 pub(crate) struct HostHeap {
     /// Identity of this host heap instance, checked by [`release`] so a stale
     /// list resetting after a title heap was replaced at the same address does
@@ -320,6 +471,9 @@ pub(crate) struct HostHeap {
     written: Vec<std::sync::atomic::AtomicU32>,
     /// The record (view index and generation) each slot was last made from.
     made: Made,
+    /// What null each title slot holds, so a bind of a view whose null is
+    /// already there makes none (issue #819; [`NullKinds`]).
+    null_kind: NullKinds,
     /// The same for a slot whose descriptor is made and stays (else 0): what
     /// [`HostHeap::mirror`] asks first, without the lock. Changed under it.
     quick: Vec<std::sync::atomic::AtomicU64>,
@@ -3796,6 +3950,9 @@ impl HostHeap {
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
             made: Made::new(count as usize),
+            // (`fill_null` below makes every slot a default null view, and
+            // the raw twins' range null buffer views.)
+            null_kind: NullKinds::new(count, (!sampler && raw != 0).then_some(raw), sampler),
             quick: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
             copied: Mutex::new(Vec::new()),
             waiting: Mutex::default(),
@@ -4590,6 +4747,7 @@ impl HostHeap {
             };
             if let Some(kept) = make(&view, self.at(slot)) {
                 self.put(slot);
+                self.null_kind.wrote(slot);
                 self.keep(slot, kept);
                 remade += 1;
             }
@@ -4701,6 +4859,8 @@ impl HostHeap {
                 self.quick_is(index, 0);
                 self.made.set(index, 0);
                 let kept = neutral_for(&view, self.at(index));
+                self.null_kind
+                    .set(index, if kept.is_some() { NullKind::Other } else { null_kind_for(&view) });
                 self.put(index);
                 self.clear_twin(index);
                 LATE[3].fetch_add(u64::from(kept.is_some()), Relaxed);
@@ -4868,6 +5028,7 @@ impl HostHeap {
             let stale = self.note_buffer(index, Some(&view), true);
             if let Some(kept) = make(&view, self.at(index)) {
                 self.put(index);
+                self.null_kind.wrote(index);
                 self.quick_is(index, 0);
                 self.clear_twin(index);
                 self.made.set(index, key);
@@ -4940,6 +5101,7 @@ impl HostHeap {
                 #[cfg(feature = "diagnostics")]
                 note_before(f.index, shown, if f.late.is_some() { "shown after its upload" } else { "flip" });
                 self.put(f.index);
+                self.null_kind.wrote(f.index);
                 #[cfg(feature = "diagnostics")]
                 let was = shown;
                 self.quick_is(f.index, 0);
@@ -5238,18 +5400,36 @@ impl HostHeap {
         if key == 0 {
             return;
         }
+        let mut reused = false;
         let kept = match view_at(key as u32, (key >> 32) as u32) {
-            Some(view) if neutral => neutral_for(&view, self.at(index)),
+            Some(view) if neutral => {
+                let kept = neutral_for(&view, self.at(index));
+                self.null_kind
+                    .set(index, if kept.is_some() { NullKind::Other } else { null_kind_for(&view) });
+                kept
+            }
             Some(view) => {
-                null_for(&view, self.at(index));
+                let wanted = null_kind_for(&view);
+                if self.null_kind.holds(index, wanted) {
+                    // The slot already holds this null (it never left it, or
+                    // was made from a view of the same class): neither the
+                    // descriptor nor the slot is written again.
+                    reused = true;
+                } else {
+                    null_for(&view, self.at(index));
+                    self.null_kind.set(index, wanted);
+                }
                 None
             }
             None => {
                 null_view(self.at(index));
+                self.null_kind.set(index, NullKind::DefaultSrv);
                 None
             }
         };
-        self.put(index);
+        if !reused {
+            self.put(index);
+        }
         self.clear_twin(index);
         self.write_stride(index, 0);
         self.keep(index, kept);
@@ -6001,8 +6181,13 @@ impl HostHeap {
         if self.sampler {
             self.null_sampler(index);
         } else {
-            null_view(self.at(index));
-            self.put(index);
+            // A slot that already holds the default null view keeps it: the
+            // title clears and rewrites the same slots over and over.
+            if !self.null_kind.holds(index, NullKind::DefaultSrv) {
+                null_view(self.at(index));
+                self.null_kind.set(index, NullKind::DefaultSrv);
+                self.put(index);
+            }
             self.write_stride(index, 0);
         }
         self.clear_twin(index);
@@ -6637,6 +6822,8 @@ impl HostHeap {
                     self.quick_is(index, 0);
                     self.made.set(index, 0);
                     let kept = neutral_for(&view, self.at(index));
+                    self.null_kind
+                        .set(index, if kept.is_some() { NullKind::Other } else { null_kind_for(&view) });
                     self.put(index);
                     self.clear_twin(index);
                     self.keep(index, kept);
@@ -6662,12 +6849,28 @@ impl HostHeap {
             } else {
                 make_twinned(&view, self.at(index), self.twin(index))
             };
+            let mut reused = false;
             let stand_in = if kept.is_none() && !self.sampler {
-                neutral_for(&view, self.at(index))
+                let wanted = null_kind_for(&view);
+                if self.null_kind.holds(index, wanted) {
+                    // The slot already holds this view's null kind (a bind
+                    // of a view of the same class left it there): neither
+                    // the null is made nor the slot copied again.
+                    reused = true;
+                    None
+                } else {
+                    let stand_in = neutral_for(&view, self.at(index));
+                    self.null_kind
+                        .set(index, if stand_in.is_some() { NullKind::Other } else { wanted });
+                    stand_in
+                }
             } else {
                 None
             };
-            if kept.is_some() || !self.sampler {
+            if kept.is_some() {
+                self.null_kind.wrote(index);
+            }
+            if !reused && (kept.is_some() || !self.sampler) {
                 self.put(index);
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
@@ -6722,6 +6925,7 @@ impl HostHeap {
             // SAFETY: a slot of this heap and a live host structure.
             unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), self.at(index)) };
             self.put(index);
+            self.null_kind.wrote(index);
             self.keep(index, Some(kept.clone()));
         }
     }
@@ -8481,6 +8685,103 @@ fn null_buffer_uav_desc() -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     }
 }
 
+/// How a shader takes the channels of a view's format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Channels {
+    /// Float and normalized formats (`FLOAT`, `UNORM`, `SNORM`, sRGB).
+    Float,
+    /// `UINT`.
+    Unsigned,
+    /// `SINT`.
+    Signed,
+}
+
+/// The channel class of a view in the title's `format`. Depth formats are
+/// read as their colour formats and a typeless format as floats (as
+/// [`twin_uav`] and the depth twins show them); a stencil plane is
+/// unsigned. `None` for no format, and for block-compressed, video and
+/// other formats no unordered or buffer view has. (Ported from LarpCity
+/// `crates/larp-gpu/src/descriptor/host.rs` `channels`, 2026-12-11.)
+fn channels(format: u32) -> Option<Channels> {
+    Some(match crate::resource::pc_format(format) {
+        // UINT, then SINT (as `view_kind`), with the stencil planes.
+        3 | 7 | 12 | 17 | 22 | 25 | 30 | 36 | 42 | 47 | 50 | 57 | 62 => Channels::Unsigned,
+        4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64 => Channels::Signed,
+        // The rest of R32G32B32A32 to A8, R9G9B9E5, B5G6R5 to B8G8R8X8,
+        // B4G4R4A4 and the console's 10-bit float colours.
+        1..=65 | 67 | 85..=93 | 115..=117 => Channels::Float,
+        _ => return None,
+    })
+}
+
+/// The format the title names for unordered view `view`: its description's,
+/// or the resource description's for a placed view that names none. `None`
+/// where it names none.
+fn unordered_format(view: &View) -> Option<u32> {
+    let format = match view {
+        View::Unordered(_, _, Some(desc)) => desc[0],
+        View::Placed(true, resource, desc) if desc[0] == 0 => resource[8],
+        View::Placed(true, _, desc) => desc[0],
+        _ => 0,
+    };
+    (format != 0).then_some(format)
+}
+
+/// The format of the null typed unordered view (of a buffer or a texture)
+/// standing for a view in the title's `format`: of float channels where
+/// that format's are float or normalized, R32_UINT for every other and for
+/// none. A shader's handle names its channels' class and the view under it
+/// must be of that class, a null one too: GPU-based validation reports an
+/// R32_UINT null under a float handle ("UAV resource format channel class
+/// differs ... Component Type Expected: FLOAT/UNORM/SNORM, Component Type
+/// In Descriptor: UINT"). Translated shaders read and write float and
+/// normalized views through float handles; their integer handles (atomics,
+/// halves) are unsigned, so a signed view's null stays unsigned. Never the
+/// title's own format: the host refuses a null view in most of them
+/// (typeless, depth, sRGB, formats it cannot store) and removes the device.
+/// (Ported from LarpCity `crates/larp-gpu/src/descriptor/host.rs`
+/// `null_uav_format`, 2026-12-11; issue #819.)
+fn null_uav_format(format: Option<u32>) -> DXGI_FORMAT {
+    match format.and_then(channels) {
+        Some(Channels::Float) => DXGI_FORMAT_R32_FLOAT,
+        _ => DXGI_FORMAT_R32_UINT,
+    }
+}
+
+/// Whether the null unordered buffer view standing for `view` is raw: it is
+/// unless `view` is typed (a format, no stride, not raw). Raw and
+/// structured views are made raw on the host (`buffer_uav`) and translated
+/// shaders read untyped buffers through raw handles. A view with no
+/// description is taken as raw, as most buffer reads are.
+fn null_uav_buffer_raw(view: &View) -> bool {
+    !matches!(view_elements(view), Some((0, false, format)) if format != 0)
+}
+
+/// The null unordered buffer view standing for `view`, of the kind its own
+/// view would be ([`null_uav_buffer_raw`]): GPU-based validation reports a
+/// typed null under a raw handle ("UAV Dimension Expected: RawBuffer, UAV
+/// Dimension In Descriptor: TypedBuffer"). A typed one has the channel
+/// class of the view's format ([`null_uav_format`]) and one element, as the
+/// raw one does ([`null_buffer_uav_desc`]). (Ported from LarpCity
+/// `crates/larp-gpu/src/descriptor/host.rs` `null_uav_buffer_desc`,
+/// 2026-12-11; issue #819.)
+fn null_uav_buffer_desc(view: &View) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    if null_uav_buffer_raw(view) {
+        null_buffer_uav_desc()
+    } else {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: null_uav_format(unordered_format(view)),
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV {
+                    NumElements: 1,
+                    ..Default::default()
+                },
+            },
+        }
+    }
+}
+
 /// A null view of the kind `view` is, for a slot whose view the host
 /// cannot make: unordered access (to a buffer or a 2D texture) or a shader
 /// view. Writes to it are dropped, reads give zeros.
@@ -8515,7 +8816,11 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         }
         _ => return null_view(at),
     };
-    let desc = if buffer { null_buffer_uav_desc() } else { null_uav_desc(dimension) };
+    let desc = if buffer {
+        null_uav_buffer_desc(view)
+    } else {
+        null_uav_desc(dimension, unordered_format(view))
+    };
     // SAFETY: a slot of our heap; a null resource is allowed with a desc.
     unsafe {
         host.device.CreateUnorderedAccessView(
@@ -8528,12 +8833,15 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 }
 
 /// A null texture UAV of the title's view dimension (1D, 1D or 2D arrays,
-/// 3D), 2D if it names none: a 2D null view where the shader writes a 3D
-/// texture is a mismatch GPU-based validation reports (the world's wind
-/// field, CS_CopyWindFieldBeforeUpdateWithSmooth, 2026-11-24).
-fn null_uav_desc(dimension: Option<u32>) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+/// 3D), 2D if it names none, and of the channel class of the title's view
+/// `format` ([`null_uav_format`]), unsigned if it names none: a 2D null
+/// view where the shader writes a 3D texture is a mismatch GPU-based
+/// validation reports (the world's wind field,
+/// CS_CopyWindFieldBeforeUpdateWithSmooth, 2026-11-24), and an R32_UINT
+/// null under a float handle another (issue #819).
+fn null_uav_desc(dimension: Option<u32>, format: Option<u32>) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     let mut desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-        Format: DXGI_FORMAT_R32_UINT,
+        Format: null_uav_format(format),
         ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
         ..Default::default()
     };
@@ -8567,11 +8875,11 @@ fn null_uav_desc(dimension: Option<u32>) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     desc
 }
 
-/// A buffer view that reads zeros (raw, as translated shaders mostly read
-/// buffers).
-fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
-    let Some(host) = host() else { return };
-    let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+/// The descriptor [`null_buffer_view`] makes: raw and one element, as
+/// translated shaders mostly read buffers, and R32_TYPELESS, which a null
+/// view in a typed format may not be.
+fn null_buffer_view_desc() -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R32_TYPELESS,
         ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
         Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
@@ -8582,7 +8890,14 @@ fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
                 ..Default::default()
             },
         },
-    };
+    }
+}
+
+/// A buffer view that reads zeros (raw, as translated shaders mostly read
+/// buffers).
+fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let Some(host) = host() else { return };
+    let desc = null_buffer_view_desc();
     // SAFETY: a slot of our heap; a null resource is allowed with a desc.
     unsafe {
         host.device
@@ -8980,24 +9295,345 @@ mod tests {
         super::read_all(start);
     }
 
+    /// An unordered view of the title's: format, dimension, then zeros (a
+    /// typed buffer view, or a texture view of mip 0).
+    fn unordered(format: u32, dimension: u32) -> View {
+        View::Unordered(0, 0, Some([format, dimension, 0, 0, 0, 0, 0, 0, 0, 0]))
+    }
+
+    /// The null unordered view standing for `view`, as `null_for` makes it.
+    fn null_unordered(view: &View) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        let (buffer, dimension) = match view {
+            View::Unordered(_, _, desc) => (desc.is_some_and(|d| d[1] == 1), desc.map(|d| d[1])),
+            View::Placed(true, resource, desc) => (resource[0] == 1, Some(desc[1])),
+            _ => panic!("not an unordered view"),
+        };
+        if buffer {
+            null_uav_buffer_desc(view)
+        } else {
+            null_uav_desc(dimension, unordered_format(view))
+        }
+    }
+
     /// A null texture UAV keeps the title's dimension (3D for the world's
-    /// wind field), and is 2D when the title names none.
+    /// wind field), and is 2D when the title names none, and the channel
+    /// class of its format (issue #819).
     #[test]
     fn null_uavs_keep_the_titles_dimension() {
-        let d = null_uav_desc(Some(8));
+        let d = null_uav_desc(Some(8), Some(10));
         assert_eq!(d.ViewDimension, D3D12_UAV_DIMENSION_TEXTURE3D);
+        assert_eq!(d.Format, DXGI_FORMAT_R32_FLOAT, "R16G16B16A16_FLOAT");
         // SAFETY: the member the dimension names.
         assert_eq!(unsafe { d.Anonymous.Texture3D.WSize }, u32::MAX);
-        let d = null_uav_desc(Some(5));
+        let d = null_uav_desc(Some(5), Some(42));
         assert_eq!(d.ViewDimension, D3D12_UAV_DIMENSION_TEXTURE2DARRAY);
+        assert_eq!(d.Format, DXGI_FORMAT_R32_UINT, "R32_UINT");
         // SAFETY: the member the dimension names.
         assert_eq!(unsafe { d.Anonymous.Texture2DArray.ArraySize }, 1);
-        let dimension = |d| null_uav_desc(d).ViewDimension;
+        let dimension = |d| null_uav_desc(d, Some(10)).ViewDimension;
         assert_eq!(dimension(Some(2)), D3D12_UAV_DIMENSION_TEXTURE1D);
+        assert_eq!(dimension(Some(3)), D3D12_UAV_DIMENSION_TEXTURE1DARRAY);
         assert_eq!(dimension(Some(4)), D3D12_UAV_DIMENSION_TEXTURE2D);
         assert_eq!(dimension(None), D3D12_UAV_DIMENSION_TEXTURE2D);
         // Multisampled UAVs need a cap; they stay 2D.
         assert_eq!(dimension(Some(6)), D3D12_UAV_DIMENSION_TEXTURE2D);
+        // No format, or one of no class: unsigned, as before.
+        assert_eq!(null_uav_desc(Some(8), None).Format, DXGI_FORMAT_R32_UINT);
+        assert_eq!(null_uav_desc(Some(8), Some(0)).Format, DXGI_FORMAT_R32_UINT);
+        assert_eq!(null_uav_desc(Some(8), Some(u32::MAX)).Format, DXGI_FORMAT_R32_UINT);
+    }
+
+    /// The channel class of a view format: float for the float, normalized,
+    /// depth and typeless ones, unsigned and signed for the integer ones,
+    /// none for no format and the formats no unordered or buffer view has.
+    /// (The table of LarpCity's
+    /// `a_view_format_has_the_channel_class_shaders_take_it_in`, with our
+    /// `pc_format` mapping; issue #819.)
+    #[test]
+    fn a_view_format_has_the_channel_class_shaders_take_it_in() {
+        use Channels::{Float, Signed, Unsigned};
+        use lvinux_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
+        let all = |formats: &[u32], class| {
+            for &f in formats {
+                assert_eq!(channels(f), class, "format {f}");
+            }
+        };
+        // FLOAT: R32G32B32A32, R32G32B32, R16G16B16A16, R32G32, R11G11B10,
+        // R16G16, R32, R16, R9G9B9E5, the console's 10-bit float colours.
+        all(&[2, 6, 10, 16, 26, 34, 41, 54, 67, 116, 117], Some(Float));
+        // UNORM: R16G16B16A16, R10G10B10A2, R8G8B8A8, R16G16, R8G8, R16, R8,
+        // A8, B5G6R5, B5G5R5A1, B8G8R8A8, B8G8R8X8, B4G4R4A4.
+        all(&[11, 24, 28, 35, 49, 56, 61, 65, 85, 86, 87, 88, 115], Some(Float));
+        // SNORM, then sRGB.
+        all(&[13, 31, 37, 51, 58, 63], Some(Float));
+        all(&[29, 91, 93], Some(Float));
+        // UINT, then SINT.
+        all(&[3, 7, 12, 17, 25, 30, 36, 42, 50, 57, 62], Some(Unsigned));
+        all(&[4, 8, 14, 18, 32, 38, 43, 52, 59, 64], Some(Signed));
+        // Depth, as the colour a shader reads it as (D32_FLOAT_S8X24_UINT,
+        // R32_FLOAT_X8X24, D32_FLOAT, D24_UNORM_S8_UINT, R24_UNORM_X8,
+        // D16_UNORM, the console's D16_UNORM_S8_UINT and R16_UNORM_X8);
+        // the stencil planes (X32_G8X24_UINT, X24_G8_UINT, the console's
+        // X16_G8_UINT).
+        all(&[20, 21, 40, 45, 46, 55, 118, 119], Some(Float));
+        all(&[22, 47, 120], Some(Unsigned));
+        // Typeless: read as floats.
+        all(&[1, 5, 9, 15, 19, 23, 27, 33, 39, 44, 48, 53, 60, 90, 92], Some(Float));
+        // None, R1, the packed 4:2:2 pair, block-compressed (BC1 to BC5,
+        // BC6H, BC7), video, and numbers past the formats.
+        all(&[0, 66, 68, 69], None);
+        let none: Vec<u32> = (70..=84).chain(94..=114).chain(121..=300).collect();
+        all(&none, None);
+        // The integer formats are those the table of strides marks, but for
+        // the stencil planes, which no buffer view has.
+        for f in (0..=255).filter(|f| ![22, 47, 120].contains(f)) {
+            let marks = match channels(f) {
+                Some(Unsigned) => VIEW_INTEGER,
+                Some(Signed) => VIEW_INTEGER | VIEW_SIGNED,
+                _ => 0,
+            };
+            assert_eq!(view_kind(&unordered(f, 1)), marks, "format {f}");
+        }
+    }
+
+    /// A null unordered buffer view is of the kind the view it stands for
+    /// would have been made: raw for a raw or structured view (made raw on
+    /// the host, and read through raw handles), typed for a typed one. A
+    /// typed null under a raw handle is what GPU-based validation reports
+    /// as "UAV Dimension Expected: RawBuffer, UAV Dimension In Descriptor:
+    /// TypedBuffer". (Ported from LarpCity, 2026-12-11; issue #819.)
+    #[test]
+    fn a_null_unordered_buffer_view_is_raw_where_its_view_is() {
+        // Format, dimension (buffer), first element, count, stride, counter, flags.
+        let uav = |format, stride, flags| View::Unordered(0, 0, Some([format, 1, 0, 0, 64, stride, 0, 0, flags, 0]));
+        let placed = |format, stride, flags| {
+            let mut d = [0u32; 16];
+            d[..10].copy_from_slice(&[format, 1, 0, 0, 64, stride, 0, 0, flags, 0]);
+            let mut resource = [0u32; 14];
+            resource[0] = 1;
+            View::Placed(true, resource, d)
+        };
+        let is_raw = |d: D3D12_UNORDERED_ACCESS_VIEW_DESC| {
+            assert_eq!(d.ViewDimension, D3D12_UAV_DIMENSION_BUFFER);
+            // SAFETY: a buffer view's union member.
+            let b = unsafe { d.Anonymous.Buffer };
+            let raw = b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
+            if raw {
+                assert_eq!(d.Format, DXGI_FORMAT_R32_TYPELESS, "a raw view is R32_TYPELESS");
+            } else {
+                assert_ne!(d.Format, DXGI_FORMAT_UNKNOWN, "a typed view has a format");
+            }
+            assert!(b.NumElements > 0, "one element, as the raw null");
+            raw
+        };
+        assert!(is_raw(null_uav_buffer_desc(&uav(39, 0, 1))), "raw (R32_TYPELESS, RAW)");
+        assert!(is_raw(null_uav_buffer_desc(&uav(0, 16, 0))), "structured");
+        assert!(is_raw(null_uav_buffer_desc(&placed(39, 0, 1))), "placed raw");
+        assert!(is_raw(null_uav_buffer_desc(&placed(0, 8, 0))), "placed structured");
+        assert!(!is_raw(null_uav_buffer_desc(&uav(42, 0, 0))), "typed R32_UINT");
+        assert!(!is_raw(null_uav_buffer_desc(&uav(2, 0, 0))), "typed R32G32B32A32_FLOAT");
+        // The slot's null kind tells raw, typed unsigned and typed float
+        // apart, so a slot holding one is made again when the title writes
+        // another there.
+        assert_ne!(null_kind_for(&uav(39, 0, 1)), null_kind_for(&uav(42, 0, 0)));
+        assert_eq!(null_kind_for(&uav(0, 16, 0)), null_kind_for(&uav(39, 0, 1)));
+        assert_eq!(null_kind_for(&uav(12, 0, 0)), null_kind_for(&uav(42, 0, 0)));
+        assert_ne!(null_kind_for(&uav(2, 0, 0)), null_kind_for(&uav(42, 0, 0)));
+        // A view with no description (`View::Unordered(.., None)` over a
+        // buffer) is taken as raw, its null and its slot's null kind both.
+        let bare = View::Unordered(0, 0, None);
+        assert!(is_raw(null_uav_buffer_desc(&bare)), "no description");
+        assert_eq!(null_kind_buf_uav(&bare), NullKind::BufferUavRaw);
+        assert_eq!(null_kind_buf_uav(&uav(39, 0, 1)), NullKind::BufferUavRaw);
+        assert_eq!(null_kind_buf_uav(&uav(42, 0, 0)), NullKind::BufferUavUnsigned);
+        assert_eq!(null_kind_buf_uav(&uav(2, 0, 0)), NullKind::BufferUavFloat);
+    }
+
+    /// The null standing for an unordered view has the dimension of the
+    /// view and channels of its format's class, for a typed buffer view and
+    /// for a texture view of every dimension (1D, 1D array, 2D, 2D array,
+    /// 3D): float where the view's are float or normalized, unsigned where
+    /// they are integers. Nothing else of the description moves with the
+    /// format. (GPU-based validation, #819; ported from LarpCity.)
+    #[test]
+    fn a_null_unordered_view_has_the_dimension_and_channel_class_of_its_view() {
+        let rest = |desc: &D3D12_UNORDERED_ACCESS_VIEW_DESC, dimension: u32| match dimension {
+            2 => assert_eq!(desc.ViewDimension, D3D12_UAV_DIMENSION_TEXTURE1D),
+            3 => {
+                assert_eq!(desc.ViewDimension, D3D12_UAV_DIMENSION_TEXTURE1DARRAY);
+                // SAFETY: the member the dimension names.
+                assert_eq!(unsafe { desc.Anonymous.Texture1DArray.ArraySize }, 1);
+            }
+            4 => assert_eq!(desc.ViewDimension, D3D12_UAV_DIMENSION_TEXTURE2D),
+            5 => {
+                assert_eq!(desc.ViewDimension, D3D12_UAV_DIMENSION_TEXTURE2DARRAY);
+                // SAFETY: the member the dimension names.
+                assert_eq!(unsafe { desc.Anonymous.Texture2DArray.ArraySize }, 1);
+            }
+            8 => {
+                assert_eq!(desc.ViewDimension, D3D12_UAV_DIMENSION_TEXTURE3D);
+                // SAFETY: the member the dimension names.
+                assert_eq!(unsafe { desc.Anonymous.Texture3D.WSize }, u32::MAX);
+            }
+            1 => assert_eq!(desc.ViewDimension, D3D12_UAV_DIMENSION_BUFFER),
+            _ => unreachable!("dimension {dimension}"),
+        };
+        for dimension in [1, 2, 3, 4, 5, 8] {
+            // R16G16B16A16_FLOAT, R11G11B10_FLOAT, R8G8B8A8_UNORM, sRGB,
+            // R16_SNORM, B5G5R5A1_UNORM, D32_FLOAT, R32_TYPELESS (not raw),
+            // R8G8B8A8_TYPELESS: R32_FLOAT. R32_UINT, R16G16B16A16_UINT,
+            // R8_UINT, a stencil plane, and the signed R32_SINT and
+            // R16G16B16A16_SINT (no handle is signed): R32_UINT.
+            let float = [10, 26, 28, 29, 58, 86, 40, 39, 27].map(|f| (f, DXGI_FORMAT_R32_FLOAT));
+            let unsigned = [42, 12, 62, 47, 43, 14].map(|f| (f, DXGI_FORMAT_R32_UINT));
+            for (format, null) in float.into_iter().chain(unsigned) {
+                let desc = null_unordered(&unordered(format, dimension));
+                assert_eq!(desc.Format, null, "format {format}, dimension {dimension}");
+                rest(&desc, dimension);
+            }
+        }
+        // A view the title placed: its description's format, or the
+        // resource description's where it names none.
+        let placed = |resource_dimension: u32, resource_format: u32, format: u32, dimension: u32| {
+            let mut resource = [0u32; 14];
+            (resource[0], resource[8]) = (resource_dimension, resource_format);
+            let mut desc = [0u32; 16];
+            (desc[0], desc[1]) = (format, dimension);
+            View::Placed(true, resource, desc)
+        };
+        // (Resource dimensions: 1 a buffer, 3 a 2D texture, 4 a 3D one.)
+        let (float, unsigned) = (DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT);
+        assert_eq!(null_unordered(&placed(3, 10, 0, 4)).Format, float, "the resource's R16G16B16A16_FLOAT");
+        assert_eq!(null_unordered(&placed(3, 10, 42, 4)).Format, unsigned, "the view's R32_UINT");
+        assert_eq!(null_unordered(&placed(4, 42, 10, 8)).Format, float, "the view's R16G16B16A16_FLOAT");
+        assert_eq!(null_unordered(&placed(4, 42, 10, 8)).ViewDimension, D3D12_UAV_DIMENSION_TEXTURE3D);
+        assert_eq!(null_unordered(&placed(1, 0, 2, 1)).Format, float, "a typed buffer view, R32G32B32A32_FLOAT");
+        assert_eq!(null_unordered(&placed(1, 0, 2, 1)).ViewDimension, D3D12_UAV_DIMENSION_BUFFER);
+    }
+
+    /// Where the title's view names no format, or one of no known class,
+    /// the null is the one made before the class was looked at: R32_UINT in
+    /// the view's dimension, 2D if it names none, and a raw buffer view for
+    /// a buffer view with no description.
+    #[test]
+    fn a_null_unordered_view_of_no_known_channel_class_is_unsigned_as_before() {
+        // No description: of a texture, of a buffer.
+        assert_eq!(unordered_format(&View::Unordered(0, 0, None)), None);
+        assert_eq!(null_uav_desc(None, None).Format, DXGI_FORMAT_R32_UINT);
+        // A description that names no format, in every dimension.
+        for dimension in [2, 3, 4, 5, 8, 0] {
+            assert_eq!(
+                null_unordered(&unordered(0, dimension)).Format,
+                DXGI_FORMAT_R32_UINT,
+                "dimension {dimension}"
+            );
+        }
+        // Block-compressed (BC1, BC3, BC6H, BC7), video (NV12) and numbers
+        // that are no format: no class, the unsigned null.
+        for format in [71, 77, 95, 98, 103, 200, u32::MAX] {
+            for dimension in [1, 2, 3, 4, 5, 8] {
+                let desc = null_unordered(&unordered(format, dimension));
+                assert_eq!(desc.Format, DXGI_FORMAT_R32_UINT, "format {format}, dimension {dimension}");
+            }
+            assert_eq!(null_kind_buf_uav(&unordered(format, 1)), NullKind::BufferUavUnsigned, "format {format}");
+        }
+        // Raw and structured buffer views: raw, whatever is looked at.
+        let raw = View::Unordered(0, 0, Some([39, 1, 0, 0, 64, 0, 0, 0, 1, 0]));
+        let structured = View::Unordered(0, 0, Some([0, 1, 0, 0, 64, 16, 0, 0, 0, 0]));
+        assert_eq!(null_kind_for(&raw), NullKind::BufferUavRaw);
+        assert_eq!(null_kind_for(&structured), NullKind::BufferUavRaw);
+    }
+
+    /// Two binds of views of one channel class and shape find the same null
+    /// key, and a slot holding it is not made again; another class or shape
+    /// is another key and another null. A texture null carries its shape,
+    /// which the kind does not, and is made at every bind.
+    #[test]
+    fn a_null_slot_reuses_the_null_of_the_class_it_already_holds() {
+        let kinds = NullKinds::new(4, None, false);
+        let float = unordered(10, 1); // R16G16B16A16_FLOAT, a typed buffer view
+        let float_too = unordered(41, 1); // R32_FLOAT: the same class and shape
+        let unsigned = unordered(42, 1);
+        let raw = View::Unordered(0, 0, Some([39, 1, 0, 0, 64, 0, 0, 0, 1, 0]));
+        let wanted = null_kind_for(&float);
+        assert_eq!(wanted, null_kind_for(&float_too), "one class and shape, one key");
+        assert_eq!(wanted, NullKind::BufferUavFloat);
+        // A fresh title slot holds the default null view, not this one.
+        assert!(!kinds.holds(0, wanted));
+        kinds.set(0, wanted);
+        assert!(kinds.holds(0, wanted), "the slot already holds this null");
+        assert!(!kinds.holds(0, null_kind_for(&unsigned)), "another class, another null");
+        assert!(!kinds.holds(0, null_kind_for(&raw)), "another shape, another null");
+        assert!(!kinds.holds(0, NullKind::Other), "a texture null is made at every bind");
+        // A second slot is its own key, and the default null a fresh slot
+        // holds is reusable too.
+        assert!(!kinds.holds(1, wanted));
+        assert!(kinds.holds(2, NullKind::DefaultSrv));
+        // The raw twins' range starts on null buffer views.
+        let twins = NullKinds::new(4, Some(2), false);
+        assert!(twins.holds(1, NullKind::DefaultSrv));
+        assert!(twins.holds(2, NullKind::BufferSrv), "the twins' range starts null buffer views");
+        // A sampler heap keeps none, and neither does anything past the
+        // title's slots.
+        let samplers = NullKinds::new(4, None, true);
+        assert!(!samplers.holds(0, NullKind::DefaultSrv));
+        assert!(!kinds.holds(4, NullKind::DefaultSrv));
+        kinds.set(4, NullKind::BufferUavRaw);
+        assert_eq!(kinds.kind(4), None);
+    }
+
+    /// A slot unmade from a buffer SRV holds the raw null buffer view, and
+    /// its kind says so. The title then binds a real twinned buffer SRV:
+    /// `mirror_inner` writes the descriptor and must clear the kind
+    /// (`NullKinds::wrote`). Without that, the next unmake of a view of the
+    /// same class sees `NullKinds::holds` and skips both the null and the
+    /// `put`, keeping the descriptor of the real view while `mirror_inner`
+    /// records the slot null: a descriptor naming the retired host buffer,
+    /// read as stale, and a `0x887A0005` fault when it is released (the
+    /// fault issue #819 targets).
+    #[test]
+    fn a_real_write_clears_the_null_kind_so_the_next_unmake_makes_the_null_again() {
+        // A shader view of a buffer: word 1 names the buffer dimension.
+        let srv = View::Shader(0, Some([0, 1, 0, 0, 16, 0, 0, 0, 0, 0]));
+        let wanted = null_kind_for(&srv);
+        assert_eq!(wanted, NullKind::BufferSrv, "a buffer SRV's null is the null buffer view");
+        // Unmade: the raw null buffer view is written and the kind noted.
+        let kinds = NullKinds::new(2, None, false);
+        kinds.set(0, wanted);
+        assert!(kinds.holds(0, wanted), "the null it made is reusable");
+        let null = null_buffer_view_desc();
+        assert_eq!(null.Format, DXGI_FORMAT_R32_TYPELESS, "raw");
+        assert_eq!(null.ViewDimension, D3D12_SRV_DIMENSION_BUFFER);
+        // SAFETY: a buffer view's union member.
+        let buffer = unsafe { null.Anonymous.Buffer };
+        assert_eq!(buffer.NumElements, 1, "one element");
+        assert_ne!(buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0, 0, "raw");
+        // The title binds a real twinned buffer SRV: the descriptor is
+        // written into the slot and the kind cleared with it.
+        kinds.wrote(0);
+        assert_eq!(kinds.kind(0), Some(NullKind::Other), "a real write leaves no null kind");
+        assert!(!kinds.holds(0, wanted), "the null that was here is not reused");
+        assert!(!kinds.holds(0, NullKind::Other), "a texture-style slot is made at every bind");
+        // Unmade again: `holds` is false, so the raw null is made and put
+        // again rather than skipped.
+        assert!(!kinds.holds(0, null_kind_for(&srv)), "the unmake makes the null again");
+        kinds.set(0, wanted);
+        assert!(kinds.holds(0, wanted), "and the slot is reusable again");
+        // Every kind the nulls are reused by is cleared the same way.
+        for view in [
+            View::Constant(0, 0),
+            srv.clone(),
+            View::Unordered(0, 0, Some([39, 1, 0, 0, 64, 0, 0, 0, 1, 0])),
+            View::Unordered(0, 0, Some([2, 1, 0, 0, 64, 0, 0, 0, 0, 0])),
+            View::Unordered(0, 0, Some([42, 1, 0, 0, 64, 0, 0, 0, 0, 0])),
+        ] {
+            let wanted = null_kind_for(&view);
+            assert_ne!(wanted, NullKind::Other, "a reusable null kind");
+            kinds.set(1, wanted);
+            assert!(kinds.holds(1, wanted));
+            kinds.wrote(1);
+            assert!(!kinds.holds(1, wanted), "a real write clears {wanted:?}");
+        }
     }
 
     /// What the texture code asks of the spans (levels on demand): where

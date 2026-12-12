@@ -200,6 +200,9 @@ mod compilemem;
 pub mod resource;
 pub mod save_share;
 pub mod root;
+/// DLSS Ray Reconstruction's guides and their decode (`LVINUX_RR=1`).
+#[cfg(windows)]
+pub mod rr;
 #[cfg(windows)]
 mod safecopy;
 #[cfg(windows)]

@@ -1692,19 +1692,20 @@ pub(crate) fn base_level(desc: &ResourceDesc, first: u32) -> u32 {
 /// [`placed_bytes`]. Remembered: asked for every slot that is looked at.
 #[cfg(windows)]
 pub(crate) fn placed_bytes_from(desc: &[u32; 14], first: u32) -> Option<u64> {
-    // The player's texture detail cuts the bytes a copy reads (`cardmem`):
-    // asked for before the cache, whose key it is (the menu changes it
-    // while the title runs).
+    // The player's texture detail and the mip dimension ceiling cut the
+    // bytes a copy reads (`cardmem`): asked for before the cache, whose key
+    // they are (the menu and the governor change them while the title runs).
     let drop = crate::cardmem::texture_drop();
-    if !held_only() || (first == 0 && drop == 0) {
+    let max_dim = crate::cardmem::max_tex_dim();
+    if !held_only() || (first == 0 && drop == 0 && max_dim == 0) {
         return placed_bytes(desc);
     }
-    type Known = std::collections::HashMap<([u32; 14], u32, u32), Option<u64>>;
+    type Known = std::collections::HashMap<([u32; 14], u32, u32, u32), Option<u64>>;
     thread_local! {
         static KNOWN: std::cell::RefCell<Known> = std::cell::RefCell::default();
     }
     KNOWN.with(|known| {
-        *known.borrow_mut().entry((*desc, first, drop)).or_insert_with(|| {
+        *known.borrow_mut().entry((*desc, first, drop, max_dim)).or_insert_with(|| {
             let whole = placed_bytes(desc)?;
             // SAFETY: 56 bytes in the description's layout.
             let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
@@ -1712,7 +1713,7 @@ pub(crate) fn placed_bytes_from(desc: &[u32; 14], first: u32) -> Option<u64> {
                 return Some(whole);
             };
             let layout = &t.planes[0].layout;
-            let first = crate::cardmem::dropped_first(&d, first);
+            let first = crate::cardmem::streamed_first(&d, first);
             Some(layout.bytes_from(read_from(layout, first)).min(whole))
         })
     })
@@ -1762,9 +1763,10 @@ pub(crate) fn want_level(this: This, first: u32) {
         r.host.wanted.fetch_min(first, Relaxed);
         return;
     }
-    // A finer view does not undo the player's texture detail: the copy it
-    // asks for begins at the dropped level (`cardmem`).
-    if host.base == 0 || host.base <= base_level(&r.desc, crate::cardmem::dropped_first(&r.desc, first)) {
+    // A finer view does not undo the player's texture detail or the mip
+    // dimension ceiling: the copy it asks for begins at the streamed first
+    // level (`cardmem`).
+    if host.base == 0 || host.base <= base_level(&r.desc, crate::cardmem::streamed_first(&r.desc, first)) {
         return;
     }
     // One the host GPU wrote holds what title memory does not: made again
@@ -1982,13 +1984,13 @@ pub(crate) fn grow_small(most: u64) -> usize {
             // (A copy that holds the levels its views asked for, as one made
             // small for having a copy already may: kept, not made again.)
             let asked = r.host.wanted.load(Relaxed);
-            // Grown to the dropped level too (`cardmem`): a copy already
-            // there is kept, not made and uploaded again for a level the
-            // player asked away.
+            // Grown to the streamed first level too (`cardmem`): a copy
+            // already there is kept, not made and uploaded again for a level
+            // the player asked away or the mip cap cut.
             if made.as_ref().is_some_and(|(host, _)| {
                 host.base > 0
                     && (asked == u32::MAX
-                        || host.base > base_level(&r.desc, crate::cardmem::dropped_first(&r.desc, asked)))
+                        || host.base > base_level(&r.desc, crate::cardmem::streamed_first(&r.desc, asked)))
             }) {
                 crate::texture::unstage(at as This);
                 r.host.grown.store(true, Relaxed);
@@ -2407,6 +2409,22 @@ fn hosted(this: This, make: bool) -> Option<Made> {
 #[derive(Debug)]
 pub(crate) struct TextureDeferred;
 
+/// The title memory a copy beginning at `base` does not read, compared with
+/// one that would have begun at `unclamped` (the level its views asked for,
+/// before the player's texture detail and the mip cap): 0 when the copy was
+/// not coarsened. A larger base holds fewer levels, so `base > unclamped` is
+/// the direction that counts; `base_level` is monotone in the level, so the
+/// reverse could never hold (the old direction counted nothing and the
+/// not-copied line always said 0 MB while the drop was on).
+#[cfg(any(windows, test))]
+fn skipped_bytes(desc: &ResourceDesc, unclamped: u32, base: u32) -> u64 {
+    if base <= unclamped {
+        return 0;
+    }
+    let bytes = |base: u32| footprint(&desc.levels_from(base)).map_or(0, |f| f.size);
+    bytes(unclamped).saturating_sub(bytes(base))
+}
+
 #[cfg(windows)]
 fn hosted_with(
     this: This,
@@ -2474,7 +2492,8 @@ fn hosted_with(
         // pick by index among them.
         let mut base = 0;
         // Title memory this copy does not read for the player's texture
-        // detail: `cardmem`'s line alone, counted where the copy is made.
+        // detail or the mip dimension ceiling: `cardmem`'s lines alone,
+        // counted where the copy is made.
         let mut skipped = 0;
         if shape_fits && r.host.placed.load(Relaxed) && held_only() && !is_aliased(this) {
             let wanted = r.host.wanted.load(Relaxed);
@@ -2482,24 +2501,27 @@ fn hosted_with(
             let first = wanted.min(viewed);
             // The player's texture detail (`cardmem`): the copy begins that
             // many levels below the view, and `base_level` only coarsens it
-            // further (a level the host cannot have as level 0).
+            // further (a level the host cannot have as level 0). The
+            // dimension ceiling raises it again until both sides fit.
             let dropped = crate::cardmem::dropped_first(&r.desc, first);
+            let capped = crate::cardmem::capped_first(&r.desc, dropped);
             // Made small for want of room ([`make_small`]): from that level
             // on (a level the host can have as level 0, as `base` is). It
             // applies to the copy the drop did not make too.
             let small = r.host.small.load(Relaxed);
-            if dropped == u32::MAX {
+            if capped == u32::MAX {
                 base = small;
             } else {
-                base = base_level(&r.desc, dropped).max(small);
-                if dropped != first {
-                    let undropped = base_level(&r.desc, first).max(small);
-                    if undropped > base {
-                        let title_bytes = |base: u32| {
-                            footprint(&r.desc.levels_from(base)).map_or(0, |f| f.size)
-                        };
-                        skipped = title_bytes(undropped).saturating_sub(title_bytes(base));
-                    }
+                base = base_level(&r.desc, capped).max(small);
+                if capped != first {
+                    let unclamped = base_level(&r.desc, first).max(small);
+                    skipped = skipped_bytes(&r.desc, unclamped, base);
+                }
+                // What the ceiling kept out of this copy alone: one line per
+                // run, with this copy's bytes as the sample (`cardmem`).
+                if capped > dropped {
+                    let without_cap = base_level(&r.desc, dropped).max(small);
+                    crate::cardmem::note_capped(skipped_bytes(&r.desc, without_cap, base));
                 }
             }
         }
@@ -7057,6 +7079,21 @@ mod tests {
         );
         // Two mips require 576 bytes, then 448 bytes of padding, then 288 bytes.
         assert_eq!(total, 1312);
+    }
+
+    /// The not-copied bytes are counted only when the copy really begins
+    /// coarser. The level arithmetic makes `base >= unclamped`, so the old
+    /// `unclamped > base` guard counted nothing while the player's texture
+    /// detail was on: the line always said 0 MB.
+    #[test]
+    fn skipped_bytes_counts_only_a_coarser_copy() {
+        let desc = texture(256, 256, 71, 12);
+        let whole = footprint(&desc).expect("BC1 256x256 has a console footprint").size;
+        let dropped = footprint(&desc.levels_from(2)).expect("levels from 2 have one").size;
+        assert_eq!(skipped_bytes(&desc, 0, 2), whole - dropped);
+        assert!(skipped_bytes(&desc, 0, 2) > 0);
+        assert_eq!(skipped_bytes(&desc, 2, 0), 0, "the old direction");
+        assert_eq!(skipped_bytes(&desc, 2, 2), 0);
     }
 
     /// A base near the end of the address space takes no footprint: the

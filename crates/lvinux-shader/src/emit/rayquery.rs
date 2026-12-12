@@ -41,6 +41,69 @@ pub(super) mod ray_flag {
     pub const CULL_FRONT_FACING_TRIANGLES: u32 = 0x20;
     pub const CULL_OPAQUE: u32 = 0x40;
     pub const CULL_NON_OPAQUE: u32 = 0x80;
+    /// Culls all procedural (AABB) primitives. HLSL's `RAY_FLAG` enum and the
+    /// DXR functional spec's ray flags give it `0x200` (bit 9); a `RayQuery`'s
+    /// static template flags are `RAY_FLAG`s, the same word
+    /// `dx.op.allocateRayQuery` takes, OR'd with `TraceRayInline`'s dynamic
+    /// ones.
+    pub const SKIP_PROCEDURAL_PRIMITIVES: u32 = 0x200;
+}
+
+const _: () = assert!(ray_flag::SKIP_PROCEDURAL_PRIMITIVES == 1 << 9);
+
+/// `LVINUX_RAY_SKIP_PROCEDURAL=1`: a lifted `RayQuery` allocates with
+/// [`ray_flag::SKIP_PROCEDURAL_PRIMITIVES`] (`0x200`), so the host may take
+/// its triangle-only traversal path. Off by default.
+///
+/// Soundness: the flag culls procedural (AABB) primitives, so it is sound
+/// only while every acceleration structure the title can trace holds
+/// triangle geometry alone — a procedural geometry would silently lose its
+/// hits. This tree's own builder (`lvinux-gpu`'s `hwrt`) carries both kinds
+/// (`D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS` included),
+/// so the condition is not structural; it is per-capture. Off until a
+/// capture shows the title builds no procedural geometry. Part of the
+/// translation: the shader cache keys on it (`lvinux-gpu`'s `shader_cache`
+/// `KEYED`).
+fn skip_procedural() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_RAY_SKIP.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        skip_procedural_for(std::env::var_os("LVINUX_RAY_SKIP_PROCEDURAL").as_deref())
+    })
+}
+
+/// [`skip_procedural`]'s decision for one variable value: only exactly `1`.
+pub(in crate::emit) fn skip_procedural_for(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "1")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`skip_procedural`] for the tests of one thread.
+    pub(crate) static TEST_RAY_SKIP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The constant ray flags a lifted query allocates with: the site's, plus
+/// [`ray_flag::SKIP_PROCEDURAL_PRIMITIVES`] while [`skip_procedural`] is on.
+pub(in crate::emit) fn allocated_flags_for(const_ray_flags: u32, skip: bool) -> u32 {
+    if skip {
+        const_ray_flags | ray_flag::SKIP_PROCEDURAL_PRIMITIVES
+    } else {
+        const_ray_flags
+    }
+}
+
+fn allocated_flags(const_ray_flags: u32) -> u32 {
+    allocated_flags_for(const_ray_flags, skip_procedural())
+}
+
+/// Allocates the lifted `RayQuery` in `s`'s entry block (which dominates
+/// every post-loop use) with [`allocated_flags`].
+pub(in crate::emit) fn allocate_lifted(s: &mut Shader, const_ray_flags: u32) -> V {
+    s.allocate_ray_query(s.entry, allocated_flags(const_ray_flags))
 }
 
 /// Whether diagnostic lifting logs are enabled (`LVINUX_HW_RT_WHY=1`).
@@ -7886,7 +7949,7 @@ impl<'a> Lower<'a> {
 
         // 2. Allocate `RayQuery` handle in entry block (dominates all post-loop uses!)
         //    and obtain the TLAS SRV handle (either root TLAS SRV or `ResourceDescriptorHeap`).
-        let rq = self.s.allocate_ray_query(self.s.entry, q.const_ray_flags);
+        let rq = allocate_lifted(&mut self.s, q.const_ray_flags);
         self.rq_handles.insert(qidx, rq);
         let tlas_handle = match q.tlas {
             TlasSource::RootTable { tlas_slot, .. } => self.s.root_tlas_handle(tlas_slot),

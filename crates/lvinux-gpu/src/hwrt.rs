@@ -152,6 +152,38 @@
 //!   once the list that built it has been submitted. The periodic
 //!   `hardware RT rehydrate cache` line counts what was keyed, served and
 //!   why not.
+//! - `LVINUX_AS_DEMOTE` (on unless `0`): an updatable bottom level the title
+//!   has stopped using — no build or refit request and no TLAS naming it for
+//!   `LVINUX_AS_DEMOTE_FRAMES` frames (300: five seconds at 60 fps, ten at
+//!   30) — is built again in full without `ALLOW_UPDATE`, so the buffer's
+//!   update reservation is not carried. The rewrite is exact by
+//!   construction: it is issued only when the reuse key of the structure's
+//!   last submitted build still describes every input range at the same
+//!   shadow revision ([`BlasKey`], [`stamps_of`], [`unchanged_stamps`]), so
+//!   the bytes the rebuild reads are the bytes that build read. A refit
+//!   request afterwards finds a source without `ALLOW_UPDATE` and is built in
+//!   full (`hwrt.rs:7101-7177`), as DXR requires: only a structure built
+//!   with `ALLOW_UPDATE` may be updated. VIctory-xmem's `HWRT DEMOTE`
+//!   (`crates/victory-gpu/src/hwrt.rs:1617-1637`, `docs/HWRT.md:30`)
+//!   measured 1,695 MB -> 455 MB on an RX 9070 XT; its kept sanitised
+//!   `Inputs` are the fork's answer to the same exactness question, which
+//!   this tree answers with the shadow stamps because the tap here does not
+//!   keep those copies.
+//! - spare build memory ([`LeasePool`]) nobody takes for
+//!   `LVINUX_AS_IDLE_SECS` seconds (10; `0` disables) is let go as the next
+//!   piece is given back, in addition to the cap and the card-budget trim
+//!   ([`LeasePool::trim_aged`]). Fork
+//!   `crates/victory-gpu/src/hwrt.rs:1273,1348-1379` (VIctory-xmem, Tim van
+//!   Oudheusden `0540cc2`).
+//! - `LVINUX_AS_SIZE_BATCH` (on unless `0`): adjacent postbuild-info queries
+//!   of one type whose output fills one staging slot are emitted in a single
+//!   `EmitRaytracingAccelerationStructurePostbuildInfo` call, up to 32, then
+//!   copied to their own structures under one barrier pair. D3D12 defines the
+//!   batched output as a contiguous array, one output structure per source in
+//!   order, so a result never takes another structure's place
+//!   ([`size_query_runs`]). Fork
+//!   `crates/victory-gpu/src/hwrt.rs:4062-4098` (`VICTORY_HW_RT_WAVE_SIZES`,
+//!   Tommie Hansen PR #913).
 
 // The `XboxBvhBuilder` entry points take the title's pointers as the DLL's do
 // (`lvinux-hle`'s `xboxbvh` calls them from its exports), as `descriptor.rs`.
@@ -2652,6 +2684,33 @@ const LEASE_SPARE: u64 = 256 << 20;
 /// holds change hands: the take path and every piece a list holds are
 /// untouched.
 const LEASE_TRIM: u64 = 32 << 20;
+/// How long a spare piece nobody takes is kept: `LVINUX_AS_IDLE_SECS`
+/// seconds, ten by default, `0` for never. Fork
+/// `crates/victory-gpu/src/hwrt.rs:1273` (`LEASE_IDLE_MS`), whose
+/// `docs/HWRT.md:30` says "spare build memory nobody takes for 10 s is also
+/// let go".
+const LEASE_IDLE_MS: u64 = 10_000;
+
+/// [`LEASE_IDLE_MS`] as the environment says it, read once.
+fn lease_idle_ms() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| match std::env::var_os("LVINUX_AS_IDLE_SECS") {
+        None => LEASE_IDLE_MS,
+        Some(value) => value
+            .to_str()
+            .and_then(|text| text.trim().parse::<u64>().ok())
+            .map_or(LEASE_IDLE_MS, |secs| secs.saturating_mul(1000)),
+    })
+}
+
+/// Milliseconds since the first spare was given back: the monotonic clock
+/// the spare aging weighs, one `Instant` for the process so stamps from
+/// different pools are comparable.
+fn lease_now_ms() -> u64 {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    let elapsed = START.get_or_init(std::time::Instant::now).elapsed().as_millis();
+    u64::try_from(elapsed).unwrap_or(u64::MAX)
+}
 
 /// The cap on the pieces a reset list gives back ([`LeasePool::give`]):
 /// [`LEASE_SPARE`] while the card is within its budget, [`LEASE_TRIM`] once
@@ -2681,7 +2740,8 @@ fn lease_video_memory() -> Option<[u64; 4]> {
 /// scratch buffer and one instance buffer served every list. (Idea from
 /// akimfomin/VIctory-NVIDIA-Lab issue #8 (TuxBox #455).)
 struct LeasePool<T> {
-    free: Vec<(u64, T)>,
+    /// Size, piece, when it was given back (ms, [`lease_now_ms`]).
+    free: Vec<(u64, T, u64)>,
     free_bytes: u64,
     /// Pieces given back while the trimmed cap was in force ([`LEASE_TRIM`]),
     /// and what it let go then — spares it evicted and pieces it turned
@@ -2689,11 +2749,15 @@ struct LeasePool<T> {
     /// cap's refusals are the old path and are not counted.
     trimmed: u64,
     trimmed_away: u64,
+    /// Spare pieces let go for lying idle ([`LeasePool::trim_aged`]), and
+    /// their bytes (info only).
+    aged: u64,
+    aged_away: u64,
 }
 
 impl<T> LeasePool<T> {
     const fn new() -> Self {
-        Self { free: Vec::new(), free_bytes: 0, trimmed: 0, trimmed_away: 0 }
+        Self { free: Vec::new(), free_bytes: 0, trimmed: 0, trimmed_away: 0, aged: 0, aged_away: 0 }
     }
 
     /// The size of the piece that holds `bytes`.
@@ -2703,8 +2767,8 @@ impl<T> LeasePool<T> {
 
     /// A free piece of size `bucket`, if one was given back.
     fn take(&mut self, bucket: u64) -> Option<T> {
-        let i = self.free.iter().rposition(|(b, _)| *b == bucket)?;
-        let (b, piece) = self.free.swap_remove(i);
+        let i = self.free.iter().rposition(|(b, ..)| *b == bucket)?;
+        let (b, piece, _) = self.free.swap_remove(i);
         self.free_bytes -= b;
         Some(piece)
     }
@@ -2714,7 +2778,7 @@ impl<T> LeasePool<T> {
     /// something the pool does not hold.
     fn buckets(&self) -> Vec<(u64, u64)> {
         let mut out: Vec<(u64, u64)> = Vec::new();
-        for &(bucket, _) in &self.free {
+        for &(bucket, ..) in &self.free {
             let mut found = false;
             for entry in &mut out {
                 if entry.0 == bucket {
@@ -2731,23 +2795,25 @@ impl<T> LeasePool<T> {
         out
     }
 
-    /// `piece` (of size `bucket`) given back, and whatever the pool lets go
-    /// for the caller to free. Within the budget (`cap` is the full
+    /// `piece` (of size `bucket`) given back at `now`, and whatever the pool
+    /// lets go for the caller to free: the spares that have lain `idle`
+    /// milliseconds ([`LEASE_IDLE_MS`]; 0 is off) via [`Self::trim_aged`],
+    /// then the old cap rules. Within the budget (`cap` is the full
     /// [`LEASE_SPARE`]) a piece is kept unless the spares are at their most
     /// — the old path, byte for byte. Over the budget the cap is
     /// [`LEASE_TRIM`] and it holds at once: the oldest spares go first (the
     /// least likely to be asked for next), so the pool is at or under the
     /// cap after this, not only once its pieces are next taken. Nothing a
     /// list holds is touched: only what a reset list already gave back.
-    fn give(&mut self, bucket: u64, piece: T, cap: u64) -> Vec<T> {
+    fn give(&mut self, bucket: u64, piece: T, cap: u64, now: u64, idle: u64) -> Vec<T> {
+        let mut let_go = self.trim_aged(now, idle);
         let trimmed = cap < LEASE_SPARE;
-        let mut let_go = Vec::new();
         if trimmed {
             self.trimmed += 1;
             while self.free_bytes + bucket > cap {
                 let Some(entry) = self.free.first() else { break };
                 let size = entry.0;
-                let (_, spare) = self.free.remove(0);
+                let (_, spare, _) = self.free.remove(0);
                 self.free_bytes -= size;
                 self.trimmed_away += 1;
                 let_go.push(spare);
@@ -2761,8 +2827,33 @@ impl<T> LeasePool<T> {
             return let_go;
         }
         self.free_bytes += bucket;
-        self.free.push((bucket, piece));
+        self.free.push((bucket, piece, now));
         let_go
+    }
+
+    /// Takes out the spares that have lain `idle` milliseconds at `now`
+    /// (none while `idle` is 0). Fork
+    /// `crates/victory-gpu/src/hwrt.rs:1348-1379`: a piece nobody has taken
+    /// for ten seconds is not going to be, and it holds the spare bound while
+    /// smaller pieces are made anew.
+    fn trim_aged(&mut self, now: u64, idle: u64) -> Vec<T> {
+        if idle == 0 {
+            return Vec::new();
+        }
+        let mut gone = Vec::new();
+        let mut i = 0;
+        while i < self.free.len() {
+            if now.saturating_sub(self.free[i].2) >= idle {
+                let (bucket, piece, _) = self.free.swap_remove(i);
+                self.free_bytes -= bucket;
+                self.aged += 1;
+                self.aged_away += bucket;
+                gone.push(piece);
+            } else {
+                i += 1;
+            }
+        }
+        gone
     }
 }
 
@@ -2780,7 +2871,10 @@ fn bucket_text(bytes: u64) -> String {
 /// the trim's counters ([`LeasePool::give`]) and the spares by bucket
 /// ([`LeasePool::buckets`]). Reads the pool only: the caller holds its lock.
 fn spare_text<T>(pool: &LeasePool<T>) -> String {
-    let mut text = format!(", trimmed {} ({} let go), spare buckets", pool.trimmed, pool.trimmed_away);
+    let mut text = format!(
+        ", trimmed {} ({} let go), aged {} ({} let go), spare buckets",
+        pool.trimmed, pool.trimmed_away, pool.aged, pool.aged_away
+    );
     let buckets = pool.buckets();
     if buckets.is_empty() {
         text.push_str(" none");
@@ -2810,7 +2904,11 @@ impl Drop for Lease {
                 // pool's own lock is held only for `give`), so a slow query
                 // can never serialise the give path or deadlock with it.
                 let cap = lease_cap(lease_video_memory());
-                mgr.leases.lock().unwrap_or_else(|e| e.into_inner()).give(self.bucket, buffer, cap)
+                let (now, idle) = (lease_now_ms(), lease_idle_ms());
+                mgr.leases
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .give(self.bucket, buffer, cap, now, idle)
             }
             None => vec![buffer],
         };
@@ -2891,6 +2989,107 @@ const BLAS_EVICT_DOWN_TO: u64 = 90;
 /// A BLAS named by an instance (or asked for by the title) in the last this
 /// many frames whose TLASes all came back stays.
 const BLAS_KEEP_FRAMES: u64 = 120;
+/// `LVINUX_AS_DEMOTE` (on unless `0`): an updatable bottom level the title
+/// has stopped using is built again in full without `ALLOW_UPDATE`, so the
+/// buffer's update reservation is not held. Fork
+/// `crates/victory-gpu/src/hwrt.rs:1617-1637` (`VICTORY_HW_RT_DEMOTE`),
+/// measured 1,695 MB -> 455 MB on an RX 9070 XT (`docs/HWRT.md:30`).
+fn demote_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::toggled!("LVINUX_AS_DEMOTE"))
+}
+
+/// How many frames an updatable structure goes without a request or a TLAS
+/// naming it before it is demoted: 300 (five seconds at 60 fps, ten at 30,
+/// the fork's `DEMOTE_MS` at the frame rates this title runs).
+/// `LVINUX_AS_DEMOTE_FRAMES` overrides it.
+const DEMOTE_FRAMES: u64 = 300;
+
+/// [`DEMOTE_FRAMES`] as the environment says it, read once.
+fn demote_frames() -> u64 {
+    static FRAMES: OnceLock<u64> = OnceLock::new();
+    *FRAMES.get_or_init(|| {
+        std::env::var_os("LVINUX_AS_DEMOTE_FRAMES")
+            .and_then(|value| value.to_str().and_then(|text| text.trim().parse::<u64>().ok()))
+            .unwrap_or(DEMOTE_FRAMES)
+    })
+}
+
+/// The bytes of demote rebuilds admitted at one frame roll (16 MiB, one
+/// always): they run on the card with the frame's lists, as the fork's
+/// `DEMOTE_BYTES` do.
+const DEMOTE_BYTES: u64 = 16 << 20;
+
+/// Whether `flags` are of an updatable structure's build or refit and its
+/// last use was `frames` frames ago.
+fn demote_due(flags: u32, last: u64, frame: u64, frames: u64) -> bool {
+    flags & (ALLOW_UPDATE_BIT | PERFORM_UPDATE_BIT) != 0 && frame.saturating_sub(last) >= frames
+}
+
+/// The keys to demote at one frame roll: `idle`, each one's key, input bytes
+/// and last use; the ones used longest ago whose bytes come to `budget` at
+/// most, one at least. Fork `demote_pick`
+/// (`crates/victory-gpu/src/hwrt.rs:1747-1758`).
+fn demote_pick(mut idle: Vec<(u64, u64, u64)>, budget: u64) -> Vec<u64> {
+    idle.sort_unstable_by_key(|&(key, _, last)| (last, key));
+    let mut sum = 0u64;
+    idle.into_iter()
+        .take_while(|&(_, bytes, _)| {
+            let take = sum == 0 || sum.saturating_add(bytes) <= budget;
+            sum = sum.saturating_add(bytes);
+            take
+        })
+        .map(|(key, ..)| key)
+        .collect()
+}
+
+/// The full build a demote issues for `recipe`: the request as recorded,
+/// without `ALLOW_UPDATE` and without an update's `PERFORM_UPDATE`, at its
+/// own destination. DXR lets a structure be updated only while it was built
+/// with `ALLOW_UPDATE`, so the title's next refit request finds a source it
+/// cannot update and is built in full instead (`hwrt.rs:7314-7389`).
+fn demoted_recipe(recipe: &OwnedBuild) -> OwnedBuild {
+    let mut recipe = recipe.clone();
+    recipe.flags &= !(ALLOW_UPDATE_BIT | PERFORM_UPDATE_BIT);
+    recipe.source_va = 0;
+    recipe.is_rehydrate = false;
+    recipe.postbuild.clear();
+    recipe
+}
+
+/// A demote selected at a frame's roll, carried to its execution
+/// ([`BlasQueue::demotes`]): the address's last request or naming when it was
+/// selected, and the reuse key its last submitted build recorded. The
+/// selection's proof is a frame old by the time the rebuild is given, so the
+/// execution proves both still describe the address
+/// ([`demote_unchanged`], [`HwRtManager::demote_still_exact`]).
+struct DemoteCheck {
+    last: u64,
+    key: BlasKey,
+}
+
+/// Whether two reuse keys describe the same build: the same request over the
+/// same input ranges, read at the same revisions.
+fn same_key(a: &BlasKey, b: &BlasKey) -> bool {
+    a.ranges == b.ranges && a.stamps == b.stamps && same_request(&a.request, &b.request)
+}
+
+/// Whether a demote selected at `last` still describes the address: `current`
+/// is the key its structure was last built from now, and its last request or
+/// naming. A newer `last` means the title asked for the address — or a TLAS
+/// named it — since the selection, and a different key means a build or copy
+/// has replaced the structure there: either way a rebuild of the selected
+/// request would overwrite a structure the title asked for after it.
+fn demote_unchanged(selected: &BlasKey, last: u64, current: Option<(&BlasKey, u64)>) -> bool {
+    current.is_some_and(|(key, now)| now == last && same_key(key, selected))
+}
+
+/// The demote, since the start: 0 rebuilds given, 1 their input bytes, 2
+/// idle structures not demoted because the address no longer holds a built
+/// updatable BLAS, 3 because an input copy moved since its key was taken, 4
+/// abandoned at execution because the address was asked for, copied or built
+/// again since its selection ([`HwRtManager::execute_demotes`]).
+static DEMOTE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// BLASes evicted per frame, at most.
 const BLAS_EVICT_PER_FRAME: usize = 512;
 /// A TLAS whose marks have not come back after this many frames (a list
@@ -3038,6 +3237,7 @@ struct LiveBlas {
 /// What a BLAS at one destination was built from, for
 /// [`skip_unchanged_blas`]: the request, and the revision of every shadow
 /// copy each of its input ranges was read from ([`stamps_of`]).
+#[derive(Clone)]
 struct BlasKey {
     request: OwnedBuild,
     /// `(address, len)` of every title-buffer range the build consumed.
@@ -3054,7 +3254,7 @@ struct BlasKey {
 /// would let another list's identical request skip a structure the build has
 /// not produced — and may never, if the recording is reset unsubmitted.
 enum LruKey {
-    /// `LVINUX_SKIP_UNCHANGED_BLAS` off: no key is kept at all.
+    /// Both switches off: no key is kept at all.
     Off,
     /// The structure this build leaves at the destination is the key's.
     Set(BlasKey),
@@ -3080,6 +3280,24 @@ fn apply_key(lru: &mut BlasLru, dest_va: u64, ours: bool, action: LruKey) {
             lru.built.remove(&dest_va);
         }
     }
+}
+
+/// The reuse key a build leaves at its destination, when it can be keyed and
+/// accounts for every input. A geometry the build gave inactive was not read
+/// from the key's bytes — `ranges` omit it — so the build is not the key's
+/// and keeps none (`all_given` false), exactly as its rehydrate is dropped.
+/// Without that, a build that refused a geometry under a transient failure
+/// would carry a key over the ranges it did read: a later demote re-runs
+/// preparation, the failure is gone, the geometry is given, and
+/// `unchanged_stamps` passes because the bytes it now reads were never in
+/// `ranges` — the rebuild would replace the live structure with content the
+/// title's last build did not produce, and clear the key so nothing repairs
+/// it.
+fn build_key(keyed: bool, all_given: bool, request: &OwnedBuild, ranges: &[(u64, u64)]) -> Option<BlasKey> {
+    if !keyed || !all_given {
+        return None;
+    }
+    stamps_of(ranges).map(|stamps| BlasKey { request: request.clone(), ranges: ranges.to_vec(), stamps })
 }
 
 /// When each BLAS was last named or asked for, the title's last request for
@@ -3231,6 +3449,41 @@ impl BlasLru {
         out
     }
 
+    /// The demote candidates at `frame`: the reuse keys of structures whose
+    /// last submitted build was updatable and whose last request or naming is
+    /// at least `frames` frames old, longest idle first, `budget` input bytes
+    /// at most and one at least. `skip` names destinations already waiting.
+    /// Each carries its destination, the `last` use the due test saw, and the
+    /// key its build recorded (the request that build used and the stamps of
+    /// its input copies), so the execution can prove the address has not
+    /// been asked for, named, copied or built again since the selection
+    /// before issuing the rebuild ([`demote_unchanged`]).
+    fn demote_candidates(
+        &self,
+        frame: u64,
+        frames: u64,
+        budget: u64,
+        skip: &std::collections::HashSet<u64>,
+    ) -> Vec<(u64, u64, BlasKey)> {
+        let idle: Vec<(u64, u64, u64)> = self
+            .built
+            .iter()
+            .filter(|(key, _)| !skip.contains(key))
+            .filter_map(|(&key, built)| {
+                let last = self.last.get(&key).copied().unwrap_or(0);
+                demote_due(built.request.flags, last, frame, frames)
+                    .then_some((key, input_bytes(&built.request), last))
+            })
+            .collect();
+        demote_pick(idle, budget)
+            .into_iter()
+            .filter_map(|key| {
+                let last = self.last.get(&key).copied().unwrap_or(0);
+                self.built.get(&key).map(|built| (key, last, built.clone()))
+            })
+            .collect()
+    }
+
     /// `key` was evicted: kept to be built again when named.
     fn evict(&mut self, key: u64) {
         self.built.remove(&key);
@@ -3327,8 +3580,12 @@ impl Drop for Feedback {
         if let Some(rb) = self.readback.take() {
             // Readback spares keep the full cap: the over-budget trim follows
             // the card's local budget and the lease pool's spares (plan §4.2(a)).
-            let let_go =
-                mgr.readbacks.lock().unwrap_or_else(|e| e.into_inner()).give(self.bucket, rb, LEASE_SPARE);
+            let (now, idle) = (lease_now_ms(), lease_idle_ms());
+            let let_go = mgr
+                .readbacks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .give(self.bucket, rb, LEASE_SPARE, now, idle);
             for over in let_go {
                 retire_resource(over);
             }
@@ -3808,6 +4065,25 @@ fn input_bytes(b: &OwnedBuild) -> u64 {
 struct BlasQueue {
     budget: Budget,
     waiting: Backlog<OwnedBuild>,
+    /// The demote each waiting rebuild is ([`DemoteCheck`]), by destination:
+    /// revalidated when it is executed ([`HwRtManager::execute_demotes`]), as
+    /// the proof it was selected on is a frame old by then. An entry is
+    /// dropped wherever its waiting item is replaced or removed
+    /// ([`Self::forget`] for the title freeing the address).
+    demotes: HashMap<u64, DemoteCheck>,
+}
+
+impl BlasQueue {
+    /// The waiting requests and the demote checks at the destinations `gone`
+    /// names go together, as the title frees them: a check left behind would
+    /// attach to a later request that waits at the same address and have that
+    /// request abandoned as a stale demote when it is taken
+    /// ([`HwRtManager::blas_work`], [`HwRtManager::execute_demotes`]). The
+    /// waiting entries removed.
+    fn forget(&mut self, gone: impl Fn(u64) -> bool) -> usize {
+        self.demotes.retain(|&va, _| !gone(va));
+        self.waiting.retain(|va| !gone(va))
+    }
 }
 
 /// The budget, since the start: 0 builds deferred, 1 rehydrates deferred,
@@ -5288,6 +5564,18 @@ pub(crate) fn report_line(frames: f64) {
         SOFT_READ_STATS[1].load(Ordering::Relaxed),
         pool,
     );
+    if demote_on() {
+        let d = |i: usize| DEMOTE[i].load(Ordering::Relaxed);
+        tracing::info!(
+            demoted = d(0),
+            input_mb = d(1) >> 20,
+            not_live = d(2),
+            inputs_moved = d(3),
+            abandoned = d(4),
+            "hardware RT demote: idle updatable structures built again without ALLOW_UPDATE \
+             (LVINUX_AS_DEMOTE)"
+        );
+    }
     // The decoded-geometry extrema ([`Extrema`]): reset every line, printed
     // when `LVINUX_HW_RT_EDGE` allows it.
     let (since, top) = {
@@ -5921,7 +6209,11 @@ impl HwRtManager {
                 stats,
                 stats_rb,
             }),
-            queue: Mutex::new(BlasQueue { budget: Budget::new(frame_caps()), waiting: Backlog::new() }),
+            queue: Mutex::new(BlasQueue {
+                budget: Budget::new(frame_caps()),
+                waiting: Backlog::new(),
+                demotes: HashMap::new(),
+            }),
             lru: Mutex::new(BlasLru::new(BLAS_KEEP_FRAMES)),
             readbacks: Mutex::new(LeasePool::new()),
             blas_budget: Mutex::new((BLAS_BUDGET_LEAST, u64::MAX)),
@@ -7241,7 +7533,15 @@ impl HwRtManager {
             // sent. A key installed here would let another list's identical
             // request skip a build that may submit after that list — or
             // never, when the title resets the recording.
-            let lru_key = if skip_unchanged_blas() {
+            // (`LVINUX_AS_DEMOTE` keys every BLAS build, not only the
+            // updatable ones: the stamps are the proof a demote rebuild reads
+            // what the build read, and a build that leaves no updatable
+            // structure must clear the key of the one it replaced — the
+            // demote's own rebuild included, or the stale key would name an
+            // address that no longer holds an updatable BLAS and spend the
+            // frame's demote budget on it every frame.)
+            let key_wanted = skip_unchanged_blas() || demote_on();
+            let lru_key = if key_wanted {
                 match key {
                     Some(key) => LruKey::Set(key),
                     None => LruKey::Clear,
@@ -7300,17 +7600,43 @@ impl HwRtManager {
         BlasJob::Build
     }
 
+    /// Whether the demote `check` may still run: the lookup table still holds
+    /// the key its build recorded and no request or naming has moved its
+    /// last use (the caller holds `self.queue`, so no request can be recorded
+    /// between this and the rebuild), the map still holds a built updatable
+    /// BLAS at the address, and every input copy is at the stamp the key was
+    /// taken at. Anything else means the address has been asked for, copied
+    /// or built again since the selection, or a title write has landed.
+    fn demote_still_exact(&self, check: &DemoteCheck) -> bool {
+        let dest = check.key.request.dest_va;
+        let selected = {
+            let lru = self.lru.lock().unwrap_or_else(|e| e.into_inner());
+            let current = lru.built.get(&dest).map(|key| (key, lru.last.get(&dest).copied().unwrap_or(0)));
+            demote_unchanged(&check.key, check.last, current)
+        };
+        if !selected {
+            return false;
+        }
+        let live = {
+            let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
+            map.get(&dest).is_some_and(|entry| {
+                entry.kind == AsKind::Blas && entry.allow_update && entry.built.load(Ordering::Acquire)
+            })
+        };
+        live && unchanged_stamps(&check.key.stamps, stamps_of(&check.key.ranges))
+    }
+
     /// The BLAS requests `new` (in the title's order) within the frame's
     /// budget, after those waiting from earlier frames (oldest first); the
     /// rest waits ([`Backlog`]), its instances masked in the TLAS meanwhile.
     /// A request with postbuild info is never deferred (the title reads it).
     /// Given in chunks, each behind a DRED marker naming its counts.
     fn blas_work(&self, list: &HostList, bound: &mut bool, new: Vec<OwnedBuild>) {
-        let mut go: Vec<(OwnedBuild, BlasJob, u64)> = Vec::new();
+        let mut go: Vec<(OwnedBuild, BlasJob, u64, Option<DemoteCheck>)> = Vec::new();
         let frame = crate::frame::current();
         let moved = {
             let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-            let BlasQueue { budget, waiting } = &mut *q;
+            let BlasQueue { budget, waiting, demotes } = &mut *q;
             let mut moved = false;
             if let Some((given, deferred)) = budget.roll(frame) {
                 BUDGET[6].fetch_max(u64::from(given), Ordering::Relaxed);
@@ -7325,7 +7651,67 @@ impl HwRtManager {
                 for (key, recipe) in wanted {
                     LRU[3].fetch_add(1, Ordering::Relaxed);
                     let (job, bytes) = (self.job_of(&recipe), input_bytes(&recipe));
-                    moved |= waiting.push(key, recipe, job, bytes);
+                    let new = waiting.push(key, recipe, job, bytes);
+                    if !new {
+                        // A newer request in the demote's place, not it.
+                        demotes.remove(&key);
+                    }
+                    moved |= new;
+                }
+                // Idle updatable structures are built again in full without
+                // `ALLOW_UPDATE` ([`demote_on`]): the update reservation is
+                // what holds the oversized buffer. A rebuild is issued only
+                // where the address still holds a built updatable BLAS and
+                // the last build's input stamps are unchanged now, so the
+                // rebuild reads exactly the bytes that build read
+                // ([`BlasKey`], [`stamps_of`]). The same proof is repeated
+                // under the queue lock at execution, because the title can
+                // record a newer request for the address before this
+                // selection is given ([`DemoteCheck`],
+                // [`HwRtManager::execute_demotes`]).
+                if demote_on() {
+                    let mut skip: std::collections::HashSet<u64> = waiting.keys().collect();
+                    skip.extend(new.iter().filter(|b| b.dest_va != 0 && !b.is_tlas).map(|b| b.dest_va));
+                    let candidates = self
+                        .lru
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .demote_candidates(frame, demote_frames(), DEMOTE_BYTES, &skip);
+                    let mut demoted = Vec::new();
+                    for (key, last, built) in candidates {
+                        let live = {
+                            let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
+                            map.get(&key).is_some_and(|entry| {
+                                entry.kind == AsKind::Blas
+                                    && entry.allow_update
+                                    && entry.built.load(Ordering::Acquire)
+                            })
+                        };
+                        if !live {
+                            DEMOTE[2].fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        if !unchanged_stamps(&built.stamps, stamps_of(&built.ranges)) {
+                            DEMOTE[3].fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        demoted.push((key, DemoteCheck { last, key: built.clone() }, demoted_recipe(&built.request)));
+                    }
+                    if !demoted.is_empty() {
+                        let mut lru = self.lru.lock().unwrap_or_else(|e| e.into_inner());
+                        for (key, _, recipe) in &demoted {
+                            // A later eviction rebuilds it non-updatable too,
+                            // until the title asks for it again.
+                            lru.recipes.insert(*key, recipe.clone());
+                        }
+                    }
+                    for (key, check, recipe) in demoted {
+                        let bytes = input_bytes(&recipe);
+                        DEMOTE[0].fetch_add(1, Ordering::Relaxed);
+                        DEMOTE[1].fetch_add(bytes, Ordering::Relaxed);
+                        demotes.insert(key, check);
+                        moved |= waiting.push(key, recipe, BlasJob::Build, bytes);
+                    }
                 }
                 let held: std::collections::HashSet<u64> = waiting.keys().collect();
                 self.evict_over_budget(frame, &held);
@@ -7335,7 +7721,10 @@ impl HwRtManager {
                 moved = true;
                 taken.insert(key, go.len());
                 let bytes = input_bytes(&b);
-                go.push((b, job, bytes));
+                // A demote's check travels with it: revalidated under this
+                // lock when its chunk is executed ([`Self::execute_demotes`]).
+                let check = demotes.remove(&key);
+                go.push((b, job, bytes, check));
             }
             {
                 let mut lru = self.lru.lock().unwrap_or_else(|e| e.into_inner());
@@ -7351,11 +7740,12 @@ impl HwRtManager {
                 let key = b.dest_va;
                 if let Some(&at) = taken.get(&key) {
                     // Taken from the backlog just now: the newer request
-                    // in its place.
-                    go[at] = (b, job, bytes);
+                    // in its place, and a demote's check with the old one.
+                    go[at] = (b, job, bytes, None);
                     continue;
                 }
                 if waiting.contains(key) {
+                    demotes.remove(&key);
                     if b.postbuild.is_empty() {
                         waiting.push(key, b, job, bytes);
                         continue;
@@ -7366,9 +7756,9 @@ impl HwRtManager {
                 if !b.postbuild.is_empty() {
                     budget.force(job, bytes);
                     BUDGET[5].fetch_add(1, Ordering::Relaxed);
-                    go.push((b, job, bytes));
+                    go.push((b, job, bytes, None));
                 } else if budget.admit(job, bytes) {
-                    go.push((b, job, bytes));
+                    go.push((b, job, bytes, None));
                 } else {
                     let i = match job {
                         BlasJob::Build => 0,
@@ -7410,7 +7800,7 @@ impl HwRtManager {
         let count = parts.len();
         let mut go = go.into_iter();
         for (k, r) in parts.into_iter().enumerate() {
-            let chunk: Vec<(OwnedBuild, BlasJob, u64)> = go.by_ref().take(r.len()).collect();
+            let chunk: Vec<(OwnedBuild, BlasJob, u64, Option<DemoteCheck>)> = go.by_ref().take(r.len()).collect();
             BUDGET[4].fetch_add(1, Ordering::Relaxed);
             // A marker before each chunk (diagnostics, `LVINUX_D3D12_DRED=1`):
             // a device removal among the structure builds names it (#3706).
@@ -7430,8 +7820,48 @@ impl HwRtManager {
             }
             #[cfg(not(feature = "diagnostics"))]
             let _ = (k, count);
-            let builds: Vec<OwnedBuild> = chunk.into_iter().map(|c| c.0).collect();
-            self.execute_blas_batch(list, bound, &builds);
+            // A demote is executed on its own: its proof is revalidated under
+            // the queue lock, which the batch holds across the recording
+            // ([`Self::execute_demotes`]).
+            let mut plain: Vec<OwnedBuild> = Vec::with_capacity(chunk.len());
+            let mut demotes: Vec<(OwnedBuild, DemoteCheck)> = Vec::new();
+            for (b, _, _, check) in chunk {
+                match check {
+                    Some(check) => demotes.push((b, check)),
+                    None => plain.push(b),
+                }
+            }
+            if !demotes.is_empty() {
+                self.execute_demotes(list, bound, &demotes);
+            }
+            if !plain.is_empty() {
+                self.execute_blas_batch(list, bound, &plain);
+            }
+        }
+    }
+
+    /// The demote rebuilds of one chunk, each revalidated just before it is
+    /// given ([`Self::demote_still_exact`]): the selection's proof is a frame
+    /// old, and a title request for the address — recorded under this same
+    /// queue lock — allocates and shows a structure the rebuild would
+    /// replace, orphaning the newer build and leaving the address's key
+    /// naming a structure it does not hold. `self.queue` is held across the
+    /// batch so nothing can be recorded at an address between its recheck and
+    /// its allocation; one that no longer holds is abandoned, leaving the
+    /// newer structure, its key and its waiting request alone ([`DEMOTE`]
+    /// slot 4).
+    fn execute_demotes(&self, list: &HostList, bound: &mut bool, demotes: &[(OwnedBuild, DemoteCheck)]) {
+        let _queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let mut exact = Vec::with_capacity(demotes.len());
+        for (b, check) in demotes {
+            if self.demote_still_exact(check) {
+                exact.push(b.clone());
+            } else {
+                DEMOTE[4].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if !exact.is_empty() {
+            self.execute_blas_batch(list, bound, &exact);
         }
     }
 
@@ -7439,14 +7869,17 @@ impl HwRtManager {
     /// waits is given now, before it; one of `dest` is dropped (the copy
     /// replaces it).
     fn copy_waiting(&self, list: &HostList, bound: &mut bool, dest: u64, src: u64) {
-        let (from, dropped) = {
+        let (from, check, dropped) = {
             let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             let from = q.waiting.remove(src);
+            let check = q.demotes.remove(&src);
             if let Some((_, job, bytes)) = &from {
                 q.budget.force(*job, *bytes);
                 BUDGET[5].fetch_add(1, Ordering::Relaxed);
             }
-            (from, q.waiting.remove(dest).is_some())
+            let dropped = q.waiting.remove(dest).is_some();
+            q.demotes.remove(&dest);
+            (from, check, dropped)
         };
         if from.is_some() || dropped {
             self.as_map_version.fetch_add(1, Ordering::Release);
@@ -7455,7 +7888,13 @@ impl HwRtManager {
             BUDGET[4].fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("hardware RT: BLAS chunk for a copy: 1 waiting build {src:#x} (to {dest:#x})"));
-            self.execute_blas_batch(list, bound, std::slice::from_ref(&b));
+            match check {
+                // A demote caught by a copy is revalidated like any other
+                // ([`Self::execute_demotes`]): a newer request at the source
+                // has moved its last use, and a newer build there its key.
+                Some(check) => self.execute_demotes(list, bound, &[(b, check)]),
+                None => self.execute_blas_batch(list, bound, std::slice::from_ref(&b)),
+            }
         }
     }
 
@@ -7617,11 +8056,17 @@ impl HwRtManager {
                 }
             }
             // A geometry the build gives inactive is not the build the key
-            // was taken of: such a structure is not kept.
+            // was taken of: such a structure is kept neither as a reuse key
+            // nor as a rehydrate ([`build_key`]).
             let mut all_given = true;
             // Collect what this build reads only when it can be keyed
             // (`LVINUX_SKIP_UNCHANGED_BLAS=1`); the old path pushes nothing.
-            let mut keyed = skip_unchanged_blas() && request_keyable(b);
+            // `LVINUX_AS_DEMOTE` needs the reuse key of every updatable
+            // build even with `LVINUX_SKIP_UNCHANGED_BLAS` off: the stamps
+            // are how a later demote proves its rebuild reads the bytes this
+            // build read.
+            let demote_key = demote_on() && b.flags & (ALLOW_UPDATE_BIT | PERFORM_UPDATE_BIT) != 0;
+            let mut keyed = (skip_unchanged_blas() || demote_key) && request_keyable(b);
             let mut ranges: Vec<(u64, u64)> = Vec::new();
             let want_compaction = b.postbuild.iter().any(|&(_, kind)| kind == 0);
             let mut flags = pc_build_flags_at(false, b.flags, want_compaction);
@@ -7747,11 +8192,7 @@ impl HwRtManager {
                     refit_safe,
                     patches,
                     postbuild: &b.postbuild,
-                    key: if keyed {
-                        stamps_of(&ranges).map(|stamps| BlasKey { request: (*b).clone(), ranges, stamps })
-                    } else {
-                        None
-                    },
+                    key: build_key(keyed, all_given, b, &ranges),
                     rehydrate: if all_given { rehydrate } else { None },
                 });
                 // Cap per-chunk staging buffer at 16 MiB so large initial rehydrate
@@ -8437,7 +8878,7 @@ impl HwRtManager {
                             .readbacks
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .give(rb_bucket, readback, LEASE_SPARE);
+                            .give(rb_bucket, readback, LEASE_SPARE, lease_now_ms(), lease_idle_ms());
                         for over in let_go {
                             retire_resource(over);
                         }
@@ -8825,15 +9266,18 @@ impl HwRtManager {
         for chunk in entries.chunks(SLOTS) {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("hardware RT: postbuild info, {} entries", chunk.len()));
+            let keys: Vec<(i32, u64)> = chunk.iter().map(|e| (e.pc_type.0, e.bytes)).collect();
             // SAFETY: open list, live buffers kept on list; disjoint 16-byte
             // slots inside `pb_buf`.
             unsafe {
-                for (slot, e) in chunk.iter().enumerate() {
+                for run in size_query_runs(&keys, batch_size_queries()) {
+                    let sources: Vec<u64> =
+                        chunk[run.first..run.first + run.len].iter().map(|e| e.as_gpu_va).collect();
                     let pb_desc = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
-                        DestBuffer: pb_base + (slot as u64) * 16,
-                        InfoType: e.pc_type,
+                        DestBuffer: pb_base + run.offset(0),
+                        InfoType: chunk[run.first].pc_type,
                     };
-                    list4.EmitRaytracingAccelerationStructurePostbuildInfo(&pb_desc, &[e.as_gpu_va]);
+                    list4.EmitRaytracingAccelerationStructurePostbuildInfo(&pb_desc, &sources);
                 }
                 list4.ResourceBarrier(std::slice::from_ref(&to_src));
                 for (slot, e) in chunk.iter().enumerate() {
@@ -9269,6 +9713,67 @@ fn told_size(host: u64) -> u64 {
     host.max(256).next_multiple_of(256)
 }
 
+/// The most structures one `EmitRaytracingAccelerationStructurePostbuildInfo`
+/// call covers (`LVINUX_AS_SIZE_BATCH`; fork `hwrt.rs:4062-4098`).
+const SIZE_BATCH: usize = 32;
+/// The staging slot one postbuild result occupies in `ScratchPool::postbuild`:
+/// 16 bytes, the size of the serialization answer this tree asks the card
+/// for and the alignment of its two `UINT64`s.
+const SIZE_SLOT: u64 = 16;
+
+/// Whether postbuild queries are batched (`LVINUX_AS_SIZE_BATCH`, on unless
+/// `0`).
+fn batch_size_queries() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::toggled!("LVINUX_AS_SIZE_BATCH"))
+}
+
+/// One `EmitRaytracingAccelerationStructurePostbuildInfo` call: entries
+/// `first..first+len` of a chunk, all one info type and output size, whose
+/// results fill the staging slots of those entries in order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SizeRun {
+    first: usize,
+    len: usize,
+}
+
+impl SizeRun {
+    /// The chunk entry its `i`-th result belongs to.
+    fn entry(&self, i: usize) -> usize {
+        self.first + i
+    }
+
+    /// The byte offset of its `i`-th result in the staging buffer.
+    fn offset(&self, i: usize) -> u64 {
+        self.entry(i) as u64 * SIZE_SLOT
+    }
+}
+
+/// The runs `entries` are queried in: consecutive entries of one info type
+/// whose output fills one staging slot ([`SIZE_SLOT`]), at most
+/// [`SIZE_BATCH`] each; with `batch` off, one run an entry (the old path).
+/// D3D12 writes a batched call's results as a contiguous array, one output
+/// structure per source in order (Microsoft, *EmitRaytracingAccelerationStructurePostbuildInfo*:
+/// "a contiguous array of NumSourceAccelerationStructures output structures"),
+/// and a run's sources are in entry order, so a result never lands in another
+/// structure's slot.
+fn size_query_runs(entries: &[(i32, u64)], batch: bool) -> Vec<SizeRun> {
+    let mut runs = Vec::new();
+    let mut start = 0;
+    while start < entries.len() {
+        let (info_type, bytes) = entries[start];
+        let mut end = start + 1;
+        if batch && bytes == SIZE_SLOT {
+            while end < entries.len() && end - start < SIZE_BATCH && entries[end] == (info_type, bytes) {
+                end += 1;
+            }
+        }
+        runs.push(SizeRun { first: start, len: end - start });
+        start = end;
+    }
+    runs
+}
+
 /// How a postbuild-info request of the title is answered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PostbuildAnswer {
@@ -9594,8 +10099,10 @@ pub(crate) fn title_memory_freed_many(ranges: &[(u64, u64)]) {
         retire_resource(slot.buffer);
     }
     mgr.hide(gone);
-    // Requests waiting for a structure there go with it.
-    removed += mgr.queue.lock().unwrap_or_else(|e| e.into_inner()).waiting.retain(|va| !gone(va));
+    // Requests waiting for a structure there go with it, and the demote
+    // checks that named them ([`BlasQueue::forget`]): a freed address
+    // re-requested and deferred must not inherit a stale check.
+    removed += mgr.queue.lock().unwrap_or_else(|e| e.into_inner()).forget(gone);
     // Nor are those evicted built again.
     mgr.lru.lock().unwrap_or_else(|e| e.into_inner()).forget(gone);
     {
@@ -10357,15 +10864,15 @@ mod tests {
         assert_eq!(pool.take(b), None);
         assert_eq!(pool.take(b), None);
         // The first list is reset: its piece is the next build's.
-        assert!(pool.give(b, 1, LEASE_SPARE).is_empty());
+        assert!(pool.give(b, 1, LEASE_SPARE, 0, 0).is_empty());
         assert_eq!(pool.take(LeasePool::<u32>::bucket(2 << 20)), None, "another size: not that piece");
         assert_eq!(pool.take(b), Some(1));
         assert_eq!(pool.take(b), None, "taken: not handed out again");
         // Past the spare bound a piece given back is let go.
         let big = LEASE_SPARE / 2;
-        assert!(pool.give(big, 2, LEASE_SPARE).is_empty());
-        assert!(pool.give(big, 3, LEASE_SPARE).is_empty());
-        assert_eq!(pool.give(b, 4, LEASE_SPARE), vec![4], "over the spare bound: let go");
+        assert!(pool.give(big, 2, LEASE_SPARE, 0, 0).is_empty());
+        assert!(pool.give(big, 3, LEASE_SPARE, 0, 0).is_empty());
+        assert_eq!(pool.give(b, 4, LEASE_SPARE, 0, 0), vec![4], "over the spare bound: let go");
         assert_eq!(pool.free_bytes, LEASE_SPARE);
         assert!(pool.take(big).is_some());
         assert_eq!(pool.free_bytes, big);
@@ -10397,9 +10904,9 @@ mod tests {
         let mut pool: LeasePool<u32> = LeasePool::new();
         let piece = 16 << 20;
         // 32 MiB fits exactly; the third 16 MiB piece brings the oldest.
-        assert!(pool.give(piece, 1, LEASE_TRIM).is_empty());
-        assert!(pool.give(piece, 2, LEASE_TRIM).is_empty());
-        assert_eq!(pool.give(piece, 3, LEASE_TRIM), vec![1], "over the trimmed cap: the oldest goes");
+        assert!(pool.give(piece, 1, LEASE_TRIM, 0, 0).is_empty());
+        assert!(pool.give(piece, 2, LEASE_TRIM, 0, 0).is_empty());
+        assert_eq!(pool.give(piece, 3, LEASE_TRIM, 0, 0), vec![1], "over the trimmed cap: the oldest goes");
         assert_eq!(pool.trimmed, 3, "each give under the trim is counted");
         assert_eq!(pool.trimmed_away, 1, "the one it let go");
         assert_eq!(pool.free_bytes, LEASE_TRIM);
@@ -10408,9 +10915,9 @@ mod tests {
         // itself is let go too.
         let big = 64 << 20;
         let mut over: LeasePool<u32> = LeasePool::new();
-        assert!(over.give(piece, 1, LEASE_TRIM).is_empty());
-        assert!(over.give(piece, 2, LEASE_TRIM).is_empty());
-        let mut gone = over.give(big, 3, LEASE_TRIM);
+        assert!(over.give(piece, 1, LEASE_TRIM, 0, 0).is_empty());
+        assert!(over.give(piece, 2, LEASE_TRIM, 0, 0).is_empty());
+        let mut gone = over.give(big, 3, LEASE_TRIM, 0, 0);
         gone.sort_unstable();
         assert_eq!(gone, vec![1, 2, 3], "the spares go first, then the piece itself");
         assert_eq!(over.free_bytes, 0, "the cap holds: nothing left");
@@ -10418,9 +10925,9 @@ mod tests {
         // Within the budget the same pieces fit: the 256 MiB cap is the old
         // path and nothing is counted.
         let mut full: LeasePool<u32> = LeasePool::new();
-        assert!(full.give(piece, 1, LEASE_SPARE).is_empty());
-        assert!(full.give(piece, 2, LEASE_SPARE).is_empty());
-        assert!(full.give(piece, 3, LEASE_SPARE).is_empty(), "the full cap keeps it");
+        assert!(full.give(piece, 1, LEASE_SPARE, 0, 0).is_empty());
+        assert!(full.give(piece, 2, LEASE_SPARE, 0, 0).is_empty());
+        assert!(full.give(piece, 3, LEASE_SPARE, 0, 0).is_empty(), "the full cap keeps it");
         assert_eq!((full.trimmed, full.trimmed_away), (0, 0), "the full cap counts nothing");
     }
 
@@ -10431,7 +10938,7 @@ mod tests {
         use super::{LEASE_SPARE, LeasePool, spare_text};
         let mut pool: LeasePool<u32> = LeasePool::new();
         for (id, size) in [(64 << 10), (64 << 10), (1 << 20), (4 << 20), (4 << 20)].into_iter().enumerate() {
-            assert!(pool.give(size, id as u32, LEASE_SPARE).is_empty());
+            assert!(pool.give(size, id as u32, LEASE_SPARE, 0, 0).is_empty());
         }
         assert_eq!(
             pool.buckets(),
@@ -10446,9 +10953,45 @@ mod tests {
         );
         assert_eq!(
             spare_text(&pool),
-            ", trimmed 0 (0 let go), spare buckets 64Kx2 1Mx1 4Mx1",
+            ", trimmed 0 (0 let go), aged 0 (0 let go), spare buckets 64Kx2 1Mx1 4Mx1",
             "the line says what the pool holds"
         );
+    }
+
+    /// `LVINUX_AS_IDLE_SECS` (10 s by default): a spare nobody has taken for
+    /// ten seconds is let go at the next give and the newer ones stay; an age
+    /// of exactly ten seconds counts, and `0` turns the aging off. Fork
+    /// `crates/victory-gpu/src/hwrt.rs:1348-1379`.
+    ///
+    /// Sabotage: make [`LeasePool::trim_aged`]'s comparison `>` and both
+    /// exact-age cases fail — the piece given back at 0 ms is still held at
+    /// 10 s, and the one given back at 5 s at 15 s.
+    #[test]
+    fn a_spare_nobody_takes_for_ten_seconds_is_let_go() {
+        use super::{LEASE_SPARE, LeasePool};
+        const M: u64 = 1 << 20;
+        let mut pool: LeasePool<u32> = LeasePool::new();
+        assert!(pool.give(16 * M, 1, LEASE_SPARE, 0, 0).is_empty());
+        assert!(pool.give(16 * M, 2, LEASE_SPARE, 5_000, 0).is_empty());
+        assert!(pool.give(16 * M, 3, LEASE_SPARE, 9_500, 0).is_empty());
+        // At 10 s the first piece is exactly ten seconds old: let go. The
+        // ones given back at 5 s and 9.5 s stay, and so does the new piece.
+        assert_eq!(pool.give(16 * M, 4, LEASE_SPARE, 10_000, 10_000), vec![1], "the oldest goes");
+        assert_eq!((pool.aged, pool.aged_away), (1, 16 * M), "the aging says what it let go");
+        assert_eq!(pool.buckets(), vec![(16 * M, 3)], "the newer three stay");
+        // At 15 s the piece given back at 5 s is exactly ten seconds old too.
+        assert_eq!(
+            pool.give(16 * M, 5, LEASE_SPARE, 15_000, 10_000),
+            vec![2],
+            "the next oldest goes at its ten seconds"
+        );
+        assert_eq!((pool.aged, pool.aged_away), (2, 32 * M));
+        assert_eq!(pool.buckets(), vec![(16 * M, 3)]);
+        // 0 is off: however old, a spare stays.
+        let mut keep: LeasePool<u32> = LeasePool::new();
+        assert!(keep.give(16 * M, 1, LEASE_SPARE, 0, 0).is_empty());
+        assert!(keep.give(16 * M, 2, LEASE_SPARE, 1_000_000, 0).is_empty(), "idle 0 keeps it");
+        assert_eq!((keep.aged, keep.aged_away), (0, 0), "off: nothing counted");
     }
 
     #[test]
@@ -10577,6 +11120,300 @@ mod tests {
         assert!(!request_keyable(&refit), "a refit from another structure reads that structure too");
         refit.source_va = refit.dest_va;
         assert!(request_keyable(&refit), "in place: its own bytes are keyed");
+    }
+
+    // --- idle updatable structures built again without ALLOW_UPDATE ---
+
+    /// `LVINUX_AS_DEMOTE_FRAMES` (300): only a structure whose last build was
+    /// updatable or a refit, and whose last request or naming is at least that
+    /// old, is due. Sabotage: make the comparison `>` and the exactly-300
+    /// cases fail.
+    #[test]
+    fn an_idle_updatable_blas_is_due_after_its_frames() {
+        use super::{ALLOW_UPDATE_BIT, DEMOTE_FRAMES, PERFORM_UPDATE_BIT, PREFER_FAST_TRACE_BIT, demote_due};
+        assert_eq!(DEMOTE_FRAMES, 300);
+        assert!(demote_due(ALLOW_UPDATE_BIT, 100, 400, 300), "exactly at the threshold");
+        assert!(!demote_due(ALLOW_UPDATE_BIT, 101, 400, 300), "one frame short");
+        assert!(demote_due(PERFORM_UPDATE_BIT, 0, 300, 300), "a refit's last build");
+        assert!(demote_due(ALLOW_UPDATE_BIT | PERFORM_UPDATE_BIT, 0, 300, 300));
+        assert!(!demote_due(ALLOW_UPDATE_BIT, 0, 299, 300), "one frame short");
+        assert!(!demote_due(0, 0, 10_000, 300), "a static structure is not rebuilt");
+        assert!(!demote_due(PREFER_FAST_TRACE_BIT, 0, 10_000, 300), "other flags alone are not updatable");
+        assert!(demote_due(ALLOW_UPDATE_BIT, 0, u64::MAX, 300), "a frame counter far ahead");
+        assert!(!demote_due(ALLOW_UPDATE_BIT, 400, 100, 300), "a last use ahead of the frame is not 300 old");
+    }
+
+    /// [`demote_pick`]: the longest idle first, up to the byte budget, and one
+    /// even when it alone is over it. Fork `demote_pick`
+    /// (`crates/victory-gpu/src/hwrt.rs:1747-1758`). Sabotage: rank by key
+    /// (`sort_unstable_by_key(|&(key, ..)| key)`) and the order becomes
+    /// `[1, 3, 7]`; drop the `sum == 0` term and `budget = 0` picks nothing.
+    #[test]
+    fn the_demote_pick_takes_the_longest_idle_within_its_budget() {
+        use super::demote_pick;
+        const M: u64 = 1 << 20;
+        let idle = vec![(7, 4 * M, 100), (3, 8 * M, 50), (9, 16 * M, 200), (1, M, 100)];
+        assert_eq!(demote_pick(idle.clone(), 16 * M), vec![3, 1, 7], "oldest first, 13 MiB; the fourth goes past the budget");
+        assert_eq!(demote_pick(idle.clone(), 0), vec![3], "one at least");
+        assert_eq!(demote_pick(vec![(5, 1, 50), (2, 1, 50)], 10), vec![2, 5], "same age: by key");
+        assert_eq!(demote_pick(Vec::new(), 16 * M), Vec::<u64>::new(), "nothing idle");
+    }
+
+    /// The demote's build is the recorded request without the update flags,
+    /// from no source, not a rehydrate, with no postbuild answers owed: a
+    /// full build into the same destination. Sabotage: leave `ALLOW_UPDATE`
+    /// set and the rebuilt buffer keeps the reservation the demote exists to
+    /// drop.
+    #[test]
+    fn a_demoted_recipe_is_the_recorded_request_without_its_update() {
+        use super::{ALLOW_UPDATE_BIT, PERFORM_UPDATE_BIT, demoted_recipe};
+        let flags = ALLOW_UPDATE_BIT | PERFORM_UPDATE_BIT | 0x40;
+        let mut recipe = blas(0xA000, flags);
+        recipe.postbuild = vec![(0x2000, 0), (0x3000, 2)];
+        recipe.is_rehydrate = true;
+        recipe.source_va = 0xA000;
+        recipe.instance_descs_va = 0xB000;
+        let demoted = demoted_recipe(&recipe);
+        assert_eq!(demoted.flags, 0x40, "ALLOW_UPDATE and PERFORM_UPDATE are gone, the rest kept");
+        assert_eq!(demoted.source_va, 0, "a full build, not a refit");
+        assert!(!demoted.is_rehydrate);
+        assert!(demoted.postbuild.is_empty(), "the title's answers are owed to it afresh");
+        assert_eq!(demoted.dest_va, 0xA000, "the same destination");
+        assert_eq!(demoted.instance_descs_va, 0xB000);
+        assert_eq!(demoted.geometries.len(), 1);
+        assert_eq!(recipe.flags, flags, "the recorded request is left as it was");
+        assert_eq!(recipe.postbuild.len(), 2);
+    }
+
+    /// The candidates are the built, keyed, updatable structures idle for
+    /// `frames`, longest first, bounded by the input bytes, without the
+    /// destinations already queued (`skip`), and each carries its last use
+    /// and the key its build recorded (the request and stamps the execution
+    /// re-checks under the queue lock before issuing the rebuild). Sabotage:
+    /// drop the `skip` filter and `0x1000` comes back; drop the `demote_due`
+    /// filter and the static `0x2000` is picked.
+    #[test]
+    fn the_demote_candidates_are_the_idle_updatable_built_ones() {
+        use super::{ALLOW_UPDATE_BIT, DEMOTE_FRAMES, PERFORM_UPDATE_BIT};
+        let key = |dest: u64, flags: u32| BlasKey {
+            request: blas(dest, flags),
+            ranges: vec![(0x1000, 24)],
+            stamps: vec![7],
+        };
+        let mut lru = BlasLru::new(120);
+        lru.built.insert(0x1000, key(0x1000, ALLOW_UPDATE_BIT));
+        lru.last.insert(0x1000, 0);
+        lru.built.insert(0x2000, key(0x2000, 0));
+        lru.last.insert(0x2000, 0);
+        lru.built.insert(0x3000, key(0x3000, ALLOW_UPDATE_BIT));
+        lru.last.insert(0x3000, 250);
+        // Built, never asked or named (no `last`: frame 0), a refit's flags.
+        lru.built.insert(0x4000, key(0x4000, PERFORM_UPDATE_BIT));
+        let skip: HashSet<u64> = [0x1000].into_iter().collect();
+        let picked = lru.demote_candidates(300, DEMOTE_FRAMES, 1 << 20, &skip);
+        assert_eq!(
+            picked.iter().map(|(key, ..)| *key).collect::<Vec<_>>(),
+            vec![0x4000],
+            "the skipped one, the static one and the one used 50 frames ago are not candidates"
+        );
+        assert_eq!(picked[0].2.stamps, vec![7], "the key's stamps come with it");
+        assert_eq!(picked[0].2.request.dest_va, 0x4000, "and the request its build used");
+        assert_eq!(picked[0].1, 0, "and the last use the due test saw");
+        // Nothing skipped: the other idle updatable one comes too, and a
+        // budget of one structure's bytes admits only the first.
+        let picked = lru.demote_candidates(300, DEMOTE_FRAMES, 1 << 20, &HashSet::new());
+        assert_eq!(picked.iter().map(|(key, ..)| *key).collect::<Vec<_>>(), vec![0x1000, 0x4000]);
+        let picked = lru.demote_candidates(300, DEMOTE_FRAMES, 24, &HashSet::new());
+        assert_eq!(picked.iter().map(|(key, ..)| *key).collect::<Vec<_>>(), vec![0x1000], "24 bytes: one");
+        // 0x3000 is due once the frame has moved 300 past its last use.
+        let picked = lru.demote_candidates(550, DEMOTE_FRAMES, 1 << 20, &HashSet::new());
+        assert_eq!(picked.iter().map(|(key, ..)| *key).collect::<Vec<_>>(), vec![0x1000, 0x4000, 0x3000]);
+        assert_eq!(picked.iter().map(|(_, last, _)| *last).collect::<Vec<_>>(), vec![0, 0, 250]);
+    }
+
+    /// A build that gave a geometry inactive is not kept as a reuse key, even
+    /// when everything it did read was keyed: `ranges` omit the refused
+    /// geometry's bytes, so a later demote rebuild — preparation run again,
+    /// the transient failure gone, the geometry now given — would pass
+    /// `unchanged_stamps` over ranges that never held them and replace the
+    /// live structure with content the title's last build did not produce,
+    /// then clear the key so nothing repairs it. `stamps_of(&[])` is the
+    /// vacuous `Some([])` such a key would carry. Sabotage: drop the
+    /// `!all_given` guard in [`build_key`] (restore the unconditional store)
+    /// and the refused build keeps its vacuous key.
+    #[test]
+    fn a_build_that_refuses_a_geometry_keeps_no_key() {
+        use super::build_key;
+        let b = blas(0xA000, 0);
+        assert_eq!(
+            build_key(true, true, &b, &[]).map(|key| key.stamps),
+            Some(Vec::new()),
+            "every input accounted for: a key, vacuous over no ranges"
+        );
+        assert!(build_key(true, false, &b, &[]).is_none(), "a geometry the build gave inactive: no key");
+        assert!(build_key(false, true, &b, &[]).is_none(), "a build that cannot be keyed: no key");
+        assert!(build_key(false, false, &b, &[]).is_none());
+    }
+
+    /// A demote is exact only while the address still holds the build that
+    /// was selected and has not been asked for, named, copied or built again
+    /// since: the recheck at execution ([`demote_still_exact`]'s decision,
+    /// [`demote_unchanged`]) runs after the queue lock that selected it is
+    /// released, and the title can record a newer request — or a build can
+    /// submit a new key there — in between. Sabotage: make
+    /// [`demote_unchanged`] answer `current.is_some()` (drop the `last` and
+    /// key comparison) and every refusal below passes.
+    #[test]
+    fn a_demote_selected_before_a_new_request_or_build_is_not_exact() {
+        use super::{ALLOW_UPDATE_BIT, DEMOTE_FRAMES, demote_unchanged, same_key};
+        let key = |dest: u64, flags: u32| BlasKey {
+            request: blas(dest, flags),
+            ranges: vec![(0x1000, 24)],
+            stamps: vec![7],
+        };
+        let mut lru = BlasLru::new(120);
+        lru.built.insert(0x9000, key(0x9000, ALLOW_UPDATE_BIT));
+        lru.last.insert(0x9000, 0);
+        let picked = lru.demote_candidates(300, DEMOTE_FRAMES, 1 << 20, &HashSet::new());
+        let (dest, last, selected) = picked[0].clone();
+        assert_eq!(dest, 0x9000);
+        fn current(lru: &BlasLru, dest: u64) -> Option<(&BlasKey, u64)> {
+            lru.built.get(&dest).map(|k| (k, lru.last.get(&dest).copied().unwrap_or(0)))
+        }
+        assert!(demote_unchanged(&selected, last, current(&lru, dest)), "the selection's own state is exact");
+        // Thread B's `asked` at the address: its last use moves, so the
+        // rebuild of the selected request must not run.
+        lru.asked(&blas(0x9000, ALLOW_UPDATE_BIT), 301);
+        assert!(!demote_unchanged(&selected, last, current(&lru, dest)), "asked for since the selection");
+        // A newer build submitted there leaves another key, even with the
+        // frame unchanged: not the build the demote selected.
+        lru.last.insert(0x9000, last);
+        lru.built.insert(0x9000, key(0x9000, 0));
+        assert!(!demote_unchanged(&selected, last, current(&lru, dest)), "built again since the selection");
+        assert!(!same_key(lru.built.get(&0x9000).unwrap(), &selected));
+        // Gone (freed, or a build that kept no key): no proof at all.
+        lru.built.remove(&0x9000);
+        assert!(!demote_unchanged(&selected, last, current(&lru, dest)));
+    }
+
+    /// A freed address takes its waiting request and its demote check
+    /// together ([`BlasQueue::forget`]): the check must not attach to a later
+    /// request that waits at the same address, or taking it hands the stale
+    /// check to [`HwRtManager::execute_demotes`], which abandons the title's
+    /// own build — one masked frame, or a permanently missing BLAS for a
+    /// one-shot streamed request. Sabotage: drop the `self.demotes.retain`
+    /// line from [`BlasQueue::forget`] and the freed address's check
+    /// survives its request.
+    #[test]
+    fn a_freed_address_takes_its_waiting_request_and_demote_check() {
+        use super::{BlasQueue, CAPS, DemoteCheck};
+        use std::collections::HashMap;
+        let b = |dest: u64| blas(dest, 0);
+        let check = |dest: u64| DemoteCheck {
+            last: 7,
+            key: BlasKey { request: b(dest), ranges: Vec::new(), stamps: Vec::new() },
+        };
+        let mut q = BlasQueue { budget: Budget::new(CAPS), waiting: Backlog::new(), demotes: HashMap::new() };
+        q.waiting.push(0x1000, b(0x1000), BlasJob::Build, 100);
+        q.demotes.insert(0x1000, check(0x1000));
+        q.waiting.push(0x2000, b(0x2000), BlasJob::Build, 100);
+        q.demotes.insert(0x2000, check(0x2000));
+        // The title frees the first address.
+        assert_eq!(q.forget(|va| va == 0x1000), 1, "one waiting request removed");
+        assert!(!q.waiting.contains(0x1000));
+        assert!(!q.demotes.contains_key(&0x1000), "the freed address's demote check went with its request");
+        assert!(q.waiting.contains(0x2000), "another address's request stays");
+        assert!(q.demotes.contains_key(&0x2000), "and its check");
+    }
+
+    // --- batched postbuild size queries ---
+
+    /// [`size_query_runs`]: consecutive entries of one info type whose output
+    /// fills one 16-byte staging slot are one call, at most [`SIZE_BATCH`];
+    /// anything else starts a new run; with batching off every entry is its
+    /// own call. The contract (Microsoft,
+    /// *EmitRaytracingAccelerationStructurePostbuildInfo*): a batched call
+    /// writes "a contiguous array of NumSourceAccelerationStructures output
+    /// structures", one per source in order. Sabotage: drop the
+    /// `bytes == SIZE_SLOT` guard and the 8-byte outputs are batched with the
+    /// 16-byte ones, so their results would not fill whole slots; change
+    /// `end - start < SIZE_BATCH` to `<=` and the 70-entry case yields 33 +
+    /// 33 + 4 at the wrong boundaries (32 + 32 + 6).
+    #[test]
+    fn size_queries_batch_only_consecutive_equal_slots() {
+        use super::{SIZE_BATCH, SIZE_SLOT, SizeRun, size_query_runs};
+        assert_eq!(SIZE_BATCH, 32);
+        assert_eq!(SIZE_SLOT, 16);
+        let entry = |info_type: i32, bytes: u64| (info_type, bytes);
+        // 70 serialization queries: 32 + 32 + 6.
+        let many = vec![entry(2, 16); 70];
+        assert_eq!(
+            size_query_runs(&many, true),
+            vec![SizeRun { first: 0, len: 32 }, SizeRun { first: 32, len: 32 }, SizeRun { first: 64, len: 6 }]
+        );
+        // A run's destinations are its own consecutive 16-byte slots.
+        let runs = size_query_runs(&many, true);
+        assert_eq!(runs[1].offset(0), 32 * 16, "the second call starts at the 33rd slot");
+        assert_eq!(runs[0].offset(31), 31 * 16);
+        assert_eq!(runs[2].entry(5), 69);
+        // A type change splits; an 8-byte output is never batched.
+        let mixed = vec![entry(2, 16), entry(2, 16), entry(0, 16), entry(2, 8), entry(2, 8), entry(2, 16)];
+        assert_eq!(
+            size_query_runs(&mixed, true),
+            vec![
+                SizeRun { first: 0, len: 2 },
+                SizeRun { first: 2, len: 1 },
+                SizeRun { first: 3, len: 1 },
+                SizeRun { first: 4, len: 1 },
+                SizeRun { first: 5, len: 1 },
+            ]
+        );
+        // The old path: one run an entry.
+        let all = vec![entry(2, 16); 3];
+        assert_eq!(
+            size_query_runs(&all, false),
+            (0..3).map(|first| SizeRun { first, len: 1 }).collect::<Vec<_>>()
+        );
+        assert!(size_query_runs(&[], true).is_empty());
+    }
+
+    /// A batched query's results land in the entries that asked for them,
+    /// including a partial last batch and calls that complete in another
+    /// order: each call's `DestBuffer` is the run's own first slot and its
+    /// sources are its own entries, so the copy back by slot gives every
+    /// entry its own answer. Sabotage: make [`SizeRun::offset`] answer
+    /// `i * SIZE_SLOT` (drop `first`) and the second call's result lands in
+    /// entry 0's slot — which the first call then rewrites — while entry 32's
+    /// slot is never written: entry 32 copies the zero it started with.
+    #[test]
+    fn a_batched_size_query_answers_each_entry_its_own_value() {
+        use super::{SIZE_SLOT, size_query_runs};
+        let entries: Vec<(i32, u64)> = vec![(2, 16); 33];
+        let runs = size_query_runs(&entries, true);
+        assert_eq!(runs.len(), 2, "32 + 1: a partial last batch");
+        assert_eq!((runs[0].first, runs[0].len), (0, 32));
+        assert_eq!((runs[1].first, runs[1].len), (32, 1));
+        // What the card writes for a source: its entry number, so a result
+        // that lands in another entry's slot is visible as that number.
+        let answer = |entry: usize| 0xA000 + entry as u64;
+        let mut staging = vec![0u64; entries.len()];
+        // The two calls complete in reverse order; each fills its own slots.
+        for run in runs.iter().rev() {
+            let at = (run.offset(0) / SIZE_SLOT) as usize;
+            let sources: Vec<usize> = (run.first..run.first + run.len).collect();
+            for (k, &source) in sources.iter().enumerate() {
+                staging[at + k] = answer(source);
+            }
+        }
+        // The copy back copies each entry's own slot to its own destination,
+        // here in yet another order.
+        let mut dest = vec![0u64; entries.len()];
+        for slot in (0..entries.len()).rev() {
+            dest[slot] = staging[slot];
+        }
+        for (i, got) in dest.iter().enumerate() {
+            assert_eq!(*got, answer(i), "entry {i} copied another entry's result");
+        }
     }
 
     #[test]

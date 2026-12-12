@@ -11,6 +11,7 @@ mod census;
 mod inspect;
 #[cfg(any(windows, test))]
 mod logs;
+mod nvprofile;
 #[cfg(windows)]
 mod play;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -538,6 +539,24 @@ enum Command {
     /// shaders are made again as the game goes, or with `preload`.
     #[cfg(windows)]
     ClearShaders,
+    /// Give NVIDIA's driver a bigger shader heap for this program through a
+    /// profile of its own (`LVInux (shader heap)`): the driver keeps every
+    /// pipeline's compiled code in 512 MiB by default, and a ray-traced
+    /// session creates more than that (the device is lost, `0x887A0005`).
+    /// Without a flag, write `--heap`'s size; the driver refuses the change
+    /// outside an administrator prompt. `--check` only reads, `--remove`
+    /// deletes the profile, and `LVINUX_NV_PROFILE_CHECK=1` checks at startup.
+    NvProfile {
+        /// The shader heap to set, MiB (1024 unless given).
+        #[arg(long, value_enum, default_value_t = nvprofile::HeapSize::Mib1024, conflicts_with_all = ["check", "remove"])]
+        heap: nvprofile::HeapSize,
+        /// Report the profile and the shader heap in effect; write nothing.
+        #[arg(long, conflicts_with = "remove")]
+        check: bool,
+        /// Delete the profile "LVInux (shader heap)"; the driver's default applies again.
+        #[arg(long)]
+        remove: bool,
+    },
     /// Play: the title with this fork's settings, as a start with no
     /// command at all does (a double click on the program beside the
     /// title's `game_scarlett_master.exe`). F1 in the game is the settings
@@ -681,6 +700,14 @@ fn main() -> Result<()> {
     // Started with nothing after its name (a double click): play.
     let bare = std::env::args_os().len() == 1;
     let cli = if bare && cfg!(windows) { Cli::parse_from(["lvinux", "play"]) } else { Cli::parse() };
+    // `LVINUX_NV_PROFILE_CHECK=1`: the opt-in check of NVIDIA's shader heap
+    // at startup (off by default; `nv-profile --check` is the explicit form).
+    // Read-only, and `advise` never fails a start when NVAPI is absent.
+    if !matches!(cli.command, Command::NvProfile { .. })
+        && std::env::var_os("LVINUX_NV_PROFILE_CHECK").is_some_and(|v| v == "1")
+    {
+        nvprofile::advise();
+    }
     // Play puts its settings into the environment and names its log file
     // before anything else is set up.
     #[cfg(windows)]
@@ -812,6 +839,15 @@ fn main() -> Result<()> {
         }
         #[cfg(windows)]
         Command::ClearShaders => play::clear_shaders(),
+        Command::NvProfile { heap, check, remove } => {
+            if check {
+                nvprofile::check()
+            } else if remove {
+                nvprofile::remove()
+            } else {
+                nvprofile::install(heap)
+            }
+        }
         #[cfg(windows)]
         Command::Play(_) => unreachable!("handled above"),
         #[cfg(windows)]
@@ -1391,5 +1427,43 @@ mod tests {
 
         assert!(super::Cli::try_parse_from(["lvinux", "preload", "--jobs", "0"]).is_err());
         assert!(super::Cli::try_parse_from(["lvinux", "preload", "--jobs", "3"]).is_ok());
+    }
+
+    /// `lvinux nv-profile`: a bare call writes the default 1024 MiB profile,
+    /// `--heap 2048` the larger one, `--check`/`--remove` select the read and
+    /// delete forms, and the three forms cannot be mixed. Parsing only; no
+    /// test loads NVAPI.
+    #[test]
+    fn nv_profile_parses_the_heap_the_check_and_the_remove() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(std::iter::once("lvinux").chain(args.iter().copied()))
+        };
+        match parse(&["nv-profile"]).unwrap().command {
+            Command::NvProfile {
+                heap,
+                check,
+                remove,
+            } => {
+                assert_eq!(heap.mib(), 1024, "the default heap");
+                assert!(!check && !remove);
+            }
+            _ => panic!("expected nv-profile"),
+        }
+        match parse(&["nv-profile", "--heap", "2048"]).unwrap().command {
+            Command::NvProfile { heap, .. } => assert_eq!(heap.mib(), 2048),
+            _ => panic!("expected nv-profile"),
+        }
+        for args in [&["nv-profile", "--check"][..], &["nv-profile", "--remove"][..]] {
+            assert!(matches!(
+                parse(args).unwrap().command,
+                Command::NvProfile { .. }
+            ));
+        }
+        assert!(
+            parse(&["nv-profile", "--heap", "512"]).is_err(),
+            "only the driver sizes 1024 and 2048 are offered"
+        );
+        assert!(parse(&["nv-profile", "--check", "--remove"]).is_err());
+        assert!(parse(&["nv-profile", "--heap", "2048", "--check"]).is_err());
     }
 }

@@ -272,6 +272,11 @@ const ITEMS: &[Item] = &[
     // is actually upscaled at (M for performance, L for ultra performance,
     // K for the rest); DEFAULT is the model the game ships with.
     Item { var: "LVINUX_DLSS_PRESET", label: "DLSS MODEL", values: &[("", "DEFAULT"), ("auto", "AUTO (BY MODE)"), ("k", "K"), ("j", "J"), ("m", "M"), ("l", "L")], live: false },
+    // DLSS Ray Reconstruction (streamline.rs, rr/): replaces the upscaler where the
+    // title's G-buffer has the guides, so it needs HDR and NVIDIA's sl.dlss_d.dll.
+    Item { var: "LVINUX_RR", label: "DLSS RAY RECONSTRUCTION", values: UNSET_ON, live: false },
+    Item { var: "LVINUX_RR_PRESET", label: "RR MODEL", values: &[("", "DEFAULT"), ("d", "D"), ("e", "E"), ("f", "F")], live: false },
+    Item { var: "LVINUX_MIP_BIAS", label: "TEXTURE LOD BIAS", values: &[("", "OFF"), ("auto", "AUTO (DLSS SCALE)"), ("-1.585", "-1.585 (2/3)"), ("-2", "-2 (1/2)")], live: false },
     Item { var: "LVINUX_AMBIENT", label: "LIGHT ESTIMATE", values: &[("0.8", "0.8"), ("1", "1"), ("0.5", "0.5"), ("", "OFF")], live: false },
     Item { var: "LVINUX_SHADOW_LIFT", label: "GRAY SHADOW LIFT", values: &[("0", "0% (OFF)"), ("0.03", "10%"), ("0.06", "20%"), ("0.09", "30%"), ("0.12", "40%"), ("0.15", "50%"), ("0.18", "60%"), ("0.21", "70%"), ("0.24", "80%"), ("0.27", "90%"), ("0.3", "100% (MAX)")], live: true },
     // Live EV over the upscaled scene, not the interface (compose.rs, fidelity plan F3).
@@ -283,6 +288,15 @@ const ITEMS: &[Item] = &[
     Item { var: "LVINUX_BVH_BUILDER", label: "RAY TRACING", values: UNSET_ON, live: false },
     // Being measured: off by default (crate::hwrt).
     Item { var: "LVINUX_HW_RT", label: "HARDWARE RAY TRACING", values: UNSET_ON, live: false },
+    // The title's own ray-tracing settings seed (taa_bypass.rs), and what the hardware
+    // RT path does with the structures it builds (hwrt.rs).
+    Item { var: "LVINUX_RAY_TRACING", label: "RT SETTINGS SEED", values: &[("", "FULL (DEFAULT)"), ("reduced", "REDUCED"), ("off", "OFF")], live: false },
+    Item { var: "LVINUX_RT_SHADOWS", label: "RT SUN SHADOW FLOOR", values: UNSET_ON, live: false },
+    Item { var: "LVINUX_AS_DEMOTE", label: "FREE IDLE RT STRUCTURES", values: &[("", "ON (DEFAULT)"), ("1", "ON"), ("0", "OFF")], live: false },
+    Item { var: "LVINUX_AS_DEMOTE_FRAMES", label: "FREE IDLE AFTER FRAMES", values: &[("", "300 (DEFAULT)"), ("120", "120"), ("600", "600"), ("0", "0 (AT ONCE)")], live: false },
+    Item { var: "LVINUX_AS_IDLE_SECS", label: "SPARE BUILD RAM (SEC)", values: &[("", "10 (DEFAULT)"), ("0", "0 (NEVER)"), ("30", "30"), ("60", "60")], live: false },
+    Item { var: "LVINUX_AS_SIZE_BATCH", label: "BATCH SIZE QUERIES", values: &[("", "ON (DEFAULT)"), ("1", "ON"), ("0", "OFF")], live: false },
+    Item { var: "LVINUX_SKIP_UNCHANGED_BLAS", label: "REUSE UNCHANGED BUILDS", values: UNSET_ON, live: false },
     // Left out by default on 32-lane hosts to avoid dark blocks underwater (#739);
     // "1" (ON) runs them for testing.
     Item { var: "LVINUX_WATER_LIGHT", label: "WATER LIGHT", values: UNSET_ON, live: false },
@@ -291,8 +305,14 @@ const ITEMS: &[Item] = &[
     Item { var: "LVINUX_WC_NO_BACK", label: "SKIP BIG COPY-BACKS", values: ON_UNSET, live: false },
     Item { var: "LVINUX_SOFT_VIEWS", label: "SOFT VIEWS (NO CUT FREEZES)", values: &[("copies", "ON"), ("", "OFF")], live: false },
     Item { var: "LVINUX_TEXTURE_NO_WAIT", label: "TEXTURE NO WAIT", values: ON_UNSET, live: false },
-    Item { var: "LVINUX_TEXTURE_DETAIL", label: "TEXTURE DETAIL", values: &[("0", "FULL"), ("1", "1 LEVEL DOWN"), ("2", "2 LEVELS DOWN")], live: true },
+    Item { var: "LVINUX_TEXTURE_DETAIL", label: "TEXTURE DETAIL", values: &[("0", "FULL"), ("1", "1 LEVEL DOWN"), ("2", "2 LEVELS DOWN"), ("auto", "AUTO (BY CARD)")], live: true },
     Item { var: "LVINUX_PAINTED_EVERY", label: "REPAINTED TEXTURES", values: &[("", "OFF"), ("1", "EVERY FRAME"), ("4", "EVERY 4 FRAMES")], live: false },
+    // What streamed textures take of the card, and the card's budget (cardmem.rs).
+    Item { var: "LVINUX_LEVELS_ON_DEMAND", label: "TILED TEXTURES", values: &[("0", "OFF (DEFAULT)"), ("1", "ON"), ("", "AUTO")], live: false },
+    Item { var: "LVINUX_MAX_TEX_DIM", label: "MIP SIZE CAP", values: &[("", "OFF"), ("2048", "2048"), ("1024", "1024"), ("512", "512")], live: false },
+    Item { var: "LVINUX_CARD_GOVERNOR", label: "MEMORY GOVERNOR", values: UNSET_ON, live: false },
+    Item { var: "LVINUX_VRAM_BUDGET_MB", label: "CARD BUDGET (MB)", values: &[("", "SYSTEM (DEFAULT)"), ("8192", "8192"), ("6144", "6144"), ("4096", "4096")], live: false },
+    Item { var: "LVINUX_VRAM_HEADROOM_MB", label: "CARD HEADROOM (MB)", values: &[("", "2048 (DEFAULT)"), ("1024", "1024"), ("0", "0 (WHOLE BUDGET)")], live: false },
     Item { var: "LVINUX_RELAY", label: "RELAY (SPEED, TRIANGLES)", values: STAGES, live: false },
     Item { var: "LVINUX_CARD_STEPS", label: "CARD STEPS", values: STAGES, live: false },
     Item { var: "LVINUX_PLACED_FILLS", label: "CONSTANTS AFTER PLACED COPIES", values: UNSET_ON, live: false },
@@ -308,6 +328,22 @@ const ITEMS: &[Item] = &[
     Item { var: "LVINUX_THIN", label: "THIN LISTS", values: ON_UNSET, live: false },
     Item { var: "LVINUX_JOIN_PARTS", label: "JOIN PARTS", values: &[("8", "8"), ("", "1 (OFF)")], live: false },
     Item { var: "LVINUX_ASYNC_SUBMIT", label: "ASYNC SUBMIT (FRAME GEN WITHOUT THIN)", values: UNSET_ON, live: false },
+    // Pipelines, queues and the caches: the rest of the wave's switches.
+    Item { var: "LVINUX_COMPILE_DEDUP", label: "ONE BUILD PER PIPELINE", values: &[("", "ON (DEFAULT)"), ("1", "ON"), ("0", "OFF")], live: false },
+    Item { var: "LVINUX_KEEP_WORLD_PSOS", label: "KEEP LOAD PIPELINES", values: UNSET_ON, live: false },
+    Item { var: "LVINUX_QUAD_PREWARM", label: "PREWARM QUAD VARIANTS", values: UNSET_ON, live: false },
+    Item { var: "LVINUX_ASYNC_QUEUE", label: "SECOND COMPUTE QUEUE", values: &[("", "OFF"), ("plan", "PLAN ONLY"), ("compute", "COMPUTE QUEUE")], live: false },
+    Item { var: "LVINUX_DRIVER_CACHE_TRIM", label: "FREE SHADER CACHE RAM", values: UNSET_ON, live: false },
+    Item { var: "LVINUX_DRIVER_CACHE_PRESSURE_MB", label: "CACHE TRIM BELOW (MB)", values: &[("", "3072 (DEFAULT)"), ("2048", "2048"), ("4096", "4096"), ("0", "0 (NEVER)")], live: false },
+    Item { var: "LVINUX_DSTORAGE_PREFETCH_MB", label: "PREFETCH FILES (MB)", values: &[("", "OFF"), ("4096", "4096"), ("6144", "6144 (32 GB)"), ("8192", "8192")], live: false },
+    Item { var: "LVINUX_DSTORAGE_PREFETCH_MIN_FREE_MB", label: "PREFETCH STOPS BELOW (MB)", values: &[("", "4096 (DEFAULT)"), ("8192", "8192"), ("2048", "2048")], live: false },
+    Item { var: "LVINUX_DSTORAGE_PREFETCH_RECORD", label: "RECORD PREFETCH LIST", values: &[("", "AUTO"), ("1", "RECORD NEW LIST"), ("0", "NEVER RECORD")], live: false },
+    Item { var: "LVINUX_APU_POOL", label: "AUDIO DECODE POOL", values: &[("", "ON (DEFAULT)"), ("1", "ON"), ("0", "OFF")], live: false },
+    Item { var: "LVINUX_APU_THREADS", label: "AUDIO DECODE THREADS", values: &[("", "4 (DEFAULT)"), ("2", "2"), ("8", "8"), ("16", "16")], live: false },
+    Item { var: "LVINUX_NV_PROFILE_CHECK", label: "NVIDIA HEAP CHECK", values: UNSET_ON, live: false },
+    Item { var: "LVINUX_FIRST_PERSON", label: "FIRST PERSON VIEW", values: UNSET_ON, live: false },
+    Item { var: "LVINUX_NO_AIM_VIGNETTE", label: "NO AIM VIGNETTE", values: UNSET_ON, live: false },
+    Item { var: "LVINUX_NO_LENS_FLARE", label: "NO LENS FLARE", values: UNSET_ON, live: false },
 ];
 /// What the highlighted line does, in the three lines under the list (the more particular
 /// notes, such as [`ABOUT_NO_DLSS`], go first). Every setting has one
@@ -471,9 +507,9 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "MOMENT.",
         ],
         "LVINUX_TEXTURE_DETAIL" => [
-            "HOST COPIES OF STREAMED TEXTURES BEGIN THIS MANY LEVELS",
-            "BELOW THE LEVEL THE GAME CHOSE: LESS CARD MEMORY, BLURRIER",
-            "DISTANT TEXTURES. APPLIES TO THE COPIES MADE FROM NOW ON.",
+            "FULL, 1 AND 2 SET THE PLAYERS OWN NUMBER OF LEVELS THE",
+            "HOST COPIES DROP BELOW THE GAME CHOICE. AUTO (BY CARD)",
+            "FOLLOWS THE MEMORY GOVERNOR STAGE FOR THIS CARD.",
         ],
         "LVINUX_PAINTED_EVERY" => [
             "TEXTURES THE GAME PAINTS AGAIN WITHOUT SAYING SO ARE",
@@ -528,6 +564,156 @@ fn about_item(var: &str) -> [&'static str; 3] {
         "LVINUX_ASYNC_SUBMIT" => [
             "ON: WORK FOR THE CARD IS SENT FROM A THREAD OF OURS, IN",
             "ORDER. LETS FRAME GENERATION RUN WITH THIN LISTS OFF.",
+            "",
+        ],
+        "LVINUX_RR" => [
+            "DENOISES THE RAY-TRACED PICTURE FROM THE G-BUFFER AND",
+            "UPSCALES IT: A QUALITY OPTION, NOT A FASTER ONE. NEEDS",
+            "HDR AND NVIDIA SL.DLSS_D.DLL. OFF: THE USUAL DLSS UPSCALING.",
+        ],
+        "LVINUX_RR_PRESET" => [
+            "RAY RECONSTRUCTION MODEL. DEFAULT LETS THE DRIVER",
+            "PICK. D, E AND F ARE THE PRESETS NVIDIA SHIPS.",
+            "",
+        ],
+        "LVINUX_MIP_BIAS" => [
+            "A TEXTURE DETAIL OFFSET FOR SAMPLERS THE GAME MAKES.",
+            "AUTO FOLLOWS NVIDIA DLSS ADVICE. A NEGATIVE VALUE",
+            "SHARPENS. OFF LEAVES EVERY SAMPLER AS THE GAME MADE IT.",
+        ],
+        "LVINUX_RAY_TRACING" => [
+            "WRITES THE RAY-TRACING QUALITY FIELDS OF THE GAME:",
+            "OFF AND REDUCED ZERO THEM (SAME AS DOING IT HERE),",
+            "FULL WRITES NOTHING. APPLIES AT THE NEXT START.",
+        ],
+        "LVINUX_RT_SHADOWS" => [
+            "RAISES THE RAY-TRACED SUN SHADOWS TO MEDIUM",
+            "SO SHADOWS DO NOT VANISH. NEEDS HARDWARE RAY TRACING.",
+            "",
+        ],
+        "LVINUX_AS_DEMOTE" => [
+            "AN UPDATABLE RAY-TRACING STRUCTURE THE GAME STOPS",
+            "USING IS BUILT AGAIN WITHOUT ITS UPDATE RESERVATION:",
+            "LESS CARD MEMORY. ON UNLESS 0.",
+        ],
+        "LVINUX_AS_DEMOTE_FRAMES" => [
+            "FRAMES A STRUCTURE GOES UNUSED BEFORE THAT",
+            "REBUILD. 300 BY DEFAULT. 0 REBUILDS AS SOON AS IT",
+            "IS IDLE.",
+        ],
+        "LVINUX_AS_IDLE_SECS" => [
+            "SECONDS SPARE BUILD MEMORY WAITS FOR REUSE BEFORE",
+            "IT IS LET GO. 10. 0 KEEPS IT FOR THE WHOLE RUN.",
+            "",
+        ],
+        "LVINUX_AS_SIZE_BATCH" => [
+            "SENDS ADJACENT STRUCTURE SIZE QUERIES IN ONE CALL,",
+            "UP TO 32. ON UNLESS 0. FEWER CALLS, SAME ANSWER.",
+            "",
+        ],
+        "LVINUX_SKIP_UNCHANGED_BLAS" => [
+            "LEAVES A BOTTOM LEVEL IN PLACE WHEN ITS REQUEST AND",
+            "EVERY INPUT ARE UNCHANGED (AS THE FORK DOES).",
+            "",
+        ],
+        "LVINUX_LEVELS_ON_DEMAND" => [
+            "GIVES TEXTURE LEVELS CARD MEMORY AS THEY ARE USED.",
+            "AUTO IS ON FOR 8 GB CARDS AND LESS, OFF ABOVE.",
+            "",
+        ],
+        "LVINUX_MAX_TEX_DIM" => [
+            "A TEXEL CEILING ON THE FIRST LEVEL A STREAMED COPY",
+            "KEEPS: FEWER MIPS READ AND HELD. OFF (4096 WITH 2048",
+            "STARTS AT LEVEL 1). THE MEMORY GOVERNOR CAN TIGHTEN IT.",
+        ],
+        "LVINUX_CARD_GOVERNOR" => [
+            "STEPS TEXTURE DETAIL AND THE MIP CAP DOWN AS THE",
+            "CARD NEARS ITS BUDGET AND BACK UP WHEN ROOM RETURNS.",
+            "OFF UNLESS 1.",
+        ],
+        "LVINUX_VRAM_BUDGET_MB" => [
+            "THE MOST CARD MEMORY THE GAME MAY BUDGET (2048 MIN).",
+            "UNSET USES THE SYSTEM BUDGET.",
+            "",
+        ],
+        "LVINUX_VRAM_HEADROOM_MB" => [
+            "CARD MEMORY LEFT BELOW THE SYSTEM BUDGET. 2048.",
+            "0 USES THE WHOLE BUDGET AND CAN CRASH THE DRIVER",
+            "WHEN THE GAME CLOSES.",
+        ],
+        "LVINUX_COMPILE_DEDUP" => [
+            "ONE HOST PIPELINE BUILD PER PIPELINE, SHARED BY",
+            "EVERY CREATION OF IT. ON UNLESS 0.",
+            "",
+        ],
+        "LVINUX_KEEP_WORLD_PSOS" => [
+            "KEEPS THE LOAD PIPELINES FOR THE RUN, SO THE",
+            "WORLD FRAMES DO NOT MAKE THEM AGAIN. OFF.",
+            "",
+        ],
+        "LVINUX_QUAD_PREWARM" => [
+            "MAKES THE QUAD-MASK VARIANT OF TRIANGLE PIPELINES",
+            "DURING THE LOAD, NOT AT THE FIRST MASKED DRAW. OFF.",
+            "",
+        ],
+        "LVINUX_ASYNC_QUEUE" => [
+            "PLAN: SAY HOW A SPLIT WOULD GO. COMPUTE: RUN",
+            "COMPUTE LISTS ON A SECOND QUEUE OF THE CARD. OFF.",
+            "",
+        ],
+        "LVINUX_DRIVER_CACHE_TRIM" => [
+            "TAKES THE DRIVER MAPPED SHADER-CACHE VIEWS OUT",
+            "OF THE WORKING SET, ONCE A MINUTE. OFF UNLESS 1.",
+            "",
+        ],
+        "LVINUX_DRIVER_CACHE_PRESSURE_MB" => [
+            "FREE RAM BELOW WHICH THE SHADER CACHE IS TRIMMED",
+            "AT EACH LOOK. 3072 MB. 0 NEVER TRIMMS ON PRESSURE.",
+            "",
+        ],
+        "LVINUX_DSTORAGE_PREFETCH_MB" => [
+            "MB OF THE GAME FILE READS TO WARM INTO THE FILE",
+            "CACHE AHEAD OF TIME. OFF UNLESS SET (6144 FITS 32 GB).",
+            "",
+        ],
+        "LVINUX_DSTORAGE_PREFETCH_MIN_FREE_MB" => [
+            "FREE RAM BELOW WHICH PREFETCHING STOPS. 4096 MB.",
+            "",
+            "",
+        ],
+        "LVINUX_DSTORAGE_PREFETCH_RECORD" => [
+            "WRITES THIS RUN READS TO THE PREFETCH LIST. AUTO",
+            "RECORDS WHEN A BUDGET IS SET AND NO LIST EXISTS.",
+            "",
+        ],
+        "LVINUX_APU_POOL" => [
+            "DECODES THE GAME OPUS AUDIO ON WORKER THREADS",
+            "OF OURS. ON UNLESS 0.",
+            "",
+        ],
+        "LVINUX_APU_THREADS" => [
+            "AUDIO DECODE THREADS, 1 TO 16. 4 BY DEFAULT.",
+            "",
+            "",
+        ],
+        "LVINUX_NV_PROFILE_CHECK" => [
+            "AT START, SAYS WHICH NVIDIA SHADER HEAP APPLIES AND",
+            "WARNS WHEN IT IS THE 512 MB DEFAULT (RAY-TRACED",
+            "SESSIONS CAN EXHAUST IT). OFF UNLESS 1.",
+        ],
+        "LVINUX_FIRST_PERSON" => [
+            "HOLDS THE CAMERA AT THE FIRST-PERSON VIEW. NEEDS",
+            "THE BYTES OF THE RETAIL BUILD. OFF.",
+            "",
+        ],
+        "LVINUX_NO_AIM_VIGNETTE" => [
+            "SKIPS THE BLACK VIGNETTE WHEN YOU AIM OR MOVE FAST.",
+            "NEEDS THE BYTES OF THE RETAIL BUILD. OFF.",
+            "",
+        ],
+        "LVINUX_NO_LENS_FLARE" => [
+            "REMOVES THE LENS FLARE. NEEDS THE BYTES OF THE",
+            "RETAIL BUILD. OFF.",
             "",
         ],
         MFG => ABOUT_MFG,
@@ -1391,8 +1577,12 @@ impl Menu {
             "LVINUX_PANEL" => super::panel::shown().store(value == "1", Ordering::Relaxed),
             "LVINUX_ADVISOR" => super::panel::advisor_shown().store(value == "1", Ordering::Relaxed),
             // The player's texture detail: the next host copies begin one or
-            // two levels down (`cardmem`), live as the menu saves it.
-            "LVINUX_TEXTURE_DETAIL" => crate::cardmem::ask_texture_drop(value.parse().unwrap_or(0)),
+            // two levels down (`cardmem`), live as the menu saves it. AUTO
+            // gives the choice back to the memory governor.
+            "LVINUX_TEXTURE_DETAIL" => match value.as_str() {
+                "auto" => crate::cardmem::ask_texture_detail_auto(),
+                other => crate::cardmem::ask_texture_drop(other.parse().unwrap_or(0)),
+            },
             _ => {}
         }
     }
@@ -2412,6 +2602,40 @@ mod tests {
         }
         for about in [ABOUT_SAVE_RESTART, ABOUT_SAVE_NEXT, ABOUT_RESET, ABOUT_CLOSE] {
             about.iter().for_each(|l| fits(l));
+        }
+    }
+
+    /// A `toggled!` switch is on unless its variable is exactly `0`, so its row starts
+    /// unset (shown as ON (DEFAULT)) and offers `0` = OFF. Every row claiming that
+    /// shape must say ON in its unset label, and the four toggled switches this wave
+    /// added must offer it. (Sabotage: the COMPILE_DEDUP row given `ON_UNSET` — this
+    /// goes red naming it.) A future `toggled!` row written in `ON_UNSET`'s
+    /// non-empty-first form skips the shape loop, so a new one must also be added
+    /// to the four-name list below.
+    #[test]
+    fn every_toggle_row_reads_on_unless_zero() {
+        // The shape itself: unset first, a `0` that says OFF. Such a row's unset
+        // state is ON, so an OFF (or any non-ON) first label would be the mislabel.
+        for item in ITEMS {
+            let (value, label) = item.values()[0];
+            let zero_is_off = item.values().iter().any(|(value, label)| *value == "0" && *label == "OFF");
+            if value.is_empty() && zero_is_off {
+                assert!(label.starts_with("ON"), "{} ({}): first label {label:?} does not say ON", item.label, item.var);
+            }
+        }
+        for var in [
+            "LVINUX_AS_DEMOTE",
+            "LVINUX_AS_SIZE_BATCH",
+            "LVINUX_COMPILE_DEDUP",
+            "LVINUX_APU_POOL",
+        ] {
+            let item = ITEMS.iter().find(|item| item.var == var).unwrap_or_else(|| panic!("{var}: no row"));
+            assert_eq!(item.values().first().map(|(value, _)| *value), Some(""), "{var}: not unset first");
+            assert!(
+                item.values().iter().any(|(value, label)| *value == "0" && *label == "OFF"),
+                "{var}: no 0 = OFF"
+            );
+            assert!(item.values()[0].1.starts_with("ON"), "{var}: first label does not say ON");
         }
     }
 

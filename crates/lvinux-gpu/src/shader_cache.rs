@@ -64,7 +64,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `LVINUX_HDR_CLAMP=0`, `LVINUX_SAMPLED_MARKS=1` or `LVINUX_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 66] = [
+const KEYED: [&str; 67] = [
     "LVINUX_WAVE_WIDE",
     "LVINUX_WATER_VOLUME_PORTALS",
     "LVINUX_WAVE_DEEP_SKIPS",
@@ -149,6 +149,9 @@ const KEYED: [&str; 66] = [
     // RayQuery's allocation and the module's stamp. Its host gate is keyed
     // beside the raw value ([`omm_sm69`], the "only when on" part of [`build`]).
     "LVINUX_HW_RT_OMM_SM69",
+    // A lifted RayQuery's allocation gains RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES
+    // (bit 9) in `dx.op.allocateRayQuery`; one made without it must not collide.
+    "LVINUX_RAY_SKIP_PROCEDURAL",
 ];
 
 /// `D3D12_RAYTRACING_TIER_1_2`: the `windows` crate's Direct3D12 bindings

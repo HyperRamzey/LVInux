@@ -443,13 +443,31 @@ fn lazy() -> bool {
     })
 }
 
+/// The host list type a title list of `kind` is paired with: a compute list
+/// only when its queue is the title's compute one and the host made a
+/// compute queue; otherwise a direct one, which is what
+/// [`crate::host::Host::new_list_for`] makes when there is none. The pool
+/// must match on this, not on the requested kind: with `LVINUX_ASYNC_QUEUE`
+/// off every list is direct, and a strict kind match would never reuse one
+/// for the title's compute queue — a new allocator and list every
+/// submission.
+fn list_is_compute(kind: u32, compute_queue: bool) -> bool {
+    kind == crate::host::two_queues::COMPUTE && compute_queue
+}
+
 /// A host list open for recording: one that has run, as a title's list is
 /// after its reset, or a new one.
 #[cfg(windows)]
-fn fresh_list() -> Option<crate::host::HostList> {
+fn fresh_list(kind: u32) -> Option<crate::host::HostList> {
+    // The pool holds both kinds: a list of the title's compute queue takes
+    // back the list the host makes for it, anything else a direct one.
+    // (D3D12 runs a list only on a queue of its own type, so the type may
+    // never be borrowed.)
+    let compute = list_is_compute(kind, crate::host::host().is_some_and(|h| h.compute_lists()));
     let idle = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        let taken = idle.0.pop();
+        let at = idle.0.iter().rposition(|entry| entry.0.compute == compute);
+        let taken = at.map(|at| idle.0.remove(at));
         if let Some(Idle(_, bytes, _)) = &taken {
             idle.1 -= bytes;
         }
@@ -458,7 +476,7 @@ fn fresh_list() -> Option<crate::host::HostList> {
     match idle {
         Some(Idle(list, _, _)) => Some(list),
         None => crate::host::host().and_then(|h| {
-            let mut list = h.new_list().ok()?;
+            let mut list = h.new_list_for(compute).ok()?;
             // Title-owned: an empty one may be left out of its submission
             // (`LVINUX_EMPTY_SUBMIT`; CNF `d964563` marked the same lists).
             list.mark_title();
@@ -589,7 +607,7 @@ fn cut(this: This, wait: ValueWait) {
         list.gate.push(wait);
         return;
     }
-    let Some(fresh) = fresh_list() else {
+    let Some(fresh) = fresh_list(list.kind) else {
         // shortcut: without a new host list the wait stands before the part
         // it was recorded in.
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -674,10 +692,13 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
+        // SAFETY: one of our lists, closed and submitted: nothing records
+        // into it until the title resets it.
+        let kind = unsafe { (*this.cast::<List>()).kind };
         let spare = if lazy() {
             None
         } else {
-            let Some(fresh) = fresh_list() else {
+            let Some(fresh) = fresh_list(kind) else {
                 continue;
             };
             // A new host list is open; the title's next call on its list is a
@@ -754,10 +775,13 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.push(i);
             continue;
         }
+        // SAFETY: one of our lists, closed and submitted: nothing records
+        // into it until the title resets it.
+        let kind = unsafe { (*this.cast::<List>()).kind };
         let spare = if lazy() {
             None
         } else {
-            let Some(fresh) = fresh_list() else {
+            let Some(fresh) = fresh_list(kind) else {
                 continue;
             };
             // A new host list is open; the title's next call on its list is a
@@ -895,7 +919,7 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         uploads: Default::default(),
         closed: AtomicBool::new(false),
         #[cfg(windows)]
-        host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
+        host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list_for(kind == crate::host::two_queues::COMPUTE) {
             Ok(mut list) => {
                 // Title-owned: an empty one may be left out of its
                 // submission (`LVINUX_EMPTY_SUBMIT`; CNF `d964563`).
@@ -1048,7 +1072,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         // Left without a host list at its submission (`lazy`): it takes one
         // now, as a submission would have left it.
         if list.host.is_none()
-            && let Some(fresh) = fresh_list()
+            && let Some(fresh) = fresh_list(list.kind)
         {
             fresh.leave_open();
             list.host = Some(fresh);
@@ -1118,12 +1142,16 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             // (`HostList::transition`); subresources are not told apart.
             let wanted = crate::host::texture_state(b.last as u32);
             let (texture, before) = list.transition(b.first, wanted)?;
+            let wanted = crate::host::legal_state(texture, wanted);
+            // A compute list names only what it may run; no compute-legal
+            // part marks it, and the state stays for the direct queue.
+            let wanted = list.legal_on_list(wanted).unwrap_or(wanted);
             Some(Barrier {
                 kind: 0,
                 flags: 0,
                 first: texture.as_raw().cast_const().cast(),
                 second: 0xffff_ffff | (u64::from(before) << 32),
-                last: u64::from(crate::host::legal_state(texture, wanted)),
+                last: u64::from(wanted),
             })
         }
         1 => Some(Barrier {
@@ -1465,6 +1493,9 @@ pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: 
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
     if let Some((texture, before)) = list.transition(resource, state) {
         let state = crate::host::legal_state(texture, state);
+        // On a compute list only the compute-legal part may be named; with
+        // no part the list is marked and goes direct, where `state` is legal.
+        let state = list.legal_on_list(state).unwrap_or(state);
         let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
         list.noted_barrier();
         // SAFETY: an open list and a live texture.
@@ -4223,7 +4254,7 @@ fn value_written(this: This, address: u64, value: u64) {
         let Some(current) = list.host.as_ref() else {
             return;
         };
-        let Some(fresh) = fresh_list() else {
+        let Some(fresh) = fresh_list(list.kind) else {
             return;
         };
         current.close();
@@ -4397,6 +4428,23 @@ const _: () = assert!(object::slots(&NEWER_THIN_FUNCTIONS) >= object::console_sl
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pool matches the list the host makes, not the kind the title
+    /// asked for: with `LVINUX_ASYNC_QUEUE` off (the default) and in plan
+    /// mode a compute-kind request is made a direct list, and its entry must
+    /// still be found for the next compute-queue submission, or every one
+    /// makes a new allocator and list.
+    #[test]
+    fn a_compute_kind_takes_back_the_list_the_host_makes() {
+        let compute = crate::host::two_queues::COMPUTE;
+        // Off or plan: the host makes a direct list, so the pool must too.
+        assert!(!list_is_compute(compute, false));
+        // Real queue made: a compute list, and a compute one for it.
+        assert!(list_is_compute(compute, true));
+        // Every other kind is a direct list either way.
+        assert!(!list_is_compute(0, true));
+        assert!(!list_is_compute(3, false));
+    }
 
     /// One call's unordered access barriers fold into one on every
     /// resource after a write, and go when nothing wrote; others stay in

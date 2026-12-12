@@ -71,6 +71,7 @@ type Out = *mut *mut c_void;
 static FACTORY_OBJECT: Object = Object::new("dstorage factory", &FACTORY_VTABLE);
 
 pub extern "system" fn DStorageGetFactory(iid: *const Guid, out: Out) -> HRESULT {
+    start_prefetch();
     // SAFETY: the title passes a GUID (null tolerated).
     match unsafe { iid.as_ref() } {
         Some(&iid) if [FACTORY, FACTORY_X, FACTORY_X1].contains(&iid) => {
@@ -81,6 +82,45 @@ pub extern "system" fn DStorageGetFactory(iid: *const Guid, out: Out) -> HRESULT
             no_interface(out)
         }
     }
+}
+
+/// Starts the read prefetch ([`prefetch`], `LVINUX_DSTORAGE_PREFETCH_MB`)
+/// once, at the first DirectStorage call, so it runs beside the title's
+/// first reads.
+///
+/// The fork this is ported from starts it from its launcher with the
+/// dstorage cache folder the launcher resolved
+/// (`larp_hle::modules::dstorage::use_cache(cfg.cache_subdir("dstorage")?)`).
+/// This layer's launcher has no such call, so the same folder is resolved
+/// here, once, by the same rule; a config that does not load leaves the
+/// prefetch off (it is opt-in anyway). With both switches unset nothing of
+/// the user's is touched, which keeps the unit tests side-effect free.
+fn start_prefetch() {
+    static START: OnceLock<()> = OnceLock::new();
+    START.get_or_init(|| {
+        if !prefetch::asked() {
+            return;
+        }
+        match lvinux_core::Config::load().and_then(|cfg| cfg.cache_subdir("dstorage")) {
+            Ok(dir) => use_cache(dir),
+            Err(error) => tracing::debug!(%error, "dstorage prefetch: no cache folder; off"),
+        }
+    });
+}
+
+/// The fork's wiring point: starts the read prefetch over `dir` (the
+/// dstorage cache folder, `Config::cache_subdir("dstorage")`). The launcher
+/// may call it once at start; [`start_prefetch`] does the same lazily at the
+/// first DirectStorage call, and only the first of the two starts anything.
+pub fn use_cache(dir: std::path::PathBuf) {
+    prefetch::start(dir);
+}
+
+/// The read prefetch's status line for a report (`prefetch::line`);
+/// `None` when it is off. Left callable for the F1 menu wiring, which is
+/// another lane's file.
+pub fn prefetch_line() -> Option<String> {
+    prefetch::line()
 }
 
 /// `IUnknown`.
@@ -460,6 +500,7 @@ fn source_path(request: &Request) -> &str {
 }
 
 mod native_dstorage;
+mod prefetch;
 
 /// How files are read (`LVINUX_DSTORAGE_IO`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1252,6 +1293,19 @@ impl Scheduler {
     fn lock(&self) -> MutexGuard<'_, Lanes> {
         self.lanes.lock().unwrap_or_else(|e| e.into_inner())
     }
+}
+
+/// Requests waiting for a worker and running, over every queue: the
+/// prefetch holds back while the title's own reads wait ([`prefetch`]).
+fn depth_now() -> (usize, usize) {
+    let Some(scheduler) = scheduler() else {
+        return (0, 0);
+    };
+    let lanes = scheduler.lock();
+    lanes
+        .lanes
+        .values()
+        .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
 /// The walls trace (`LVINUX_WALLS_TRACE`): 0 or unset: off; 1: a line for
@@ -3018,7 +3072,8 @@ fn read_into_buffer(request: &Request, mut out: ReadBuffer<'_>) -> Result<(), HR
         return Ok(());
     }
     // SAFETY: the queued request holds a reference to this file object.
-    let files = &unsafe { &*request.source.cast::<Instance<File>>() }.state.files;
+    let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    let files = &state.files;
     let started = std::time::Instant::now();
     let (mut done, mut tries) = (0, 0);
     let len = out.slice().len();
@@ -3044,6 +3099,9 @@ fn read_into_buffer(request: &Request, mut out: ReadBuffer<'_>) -> Result<(), HR
         lvinux_gpu::kernel_will_write(out.slice().as_ptr() as usize + done, len - done);
     };
     READING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    if result.is_ok() && prefetch::active() {
+        prefetch::on_read(&state.name, request.offset, len as u64);
+    }
     result
 }
 

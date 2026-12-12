@@ -42,6 +42,12 @@ pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
+    /// With `LVINUX_ASYNC_QUEUE=compute`: the compute queue beside the direct
+    /// one, and the fence its lists hand over on ([`crate::host::two_queues`]);
+    /// both made together, or `None` (every title list is then direct,
+    /// [`Host::new_list_for`]).
+    compute: Option<ID3D12CommandQueue>,
+    handoff: Option<(ID3D12Fence, AtomicU64)>,
     /// The last value signalled on `fence`, behind the submission lock.
     submitted: Mutex<u64>,
     event: HANDLE,
@@ -521,28 +527,22 @@ pub(crate) fn with_copy_queue_sync(
 ///
 /// What it does: `D3D12_RESIDENCY_PRIORITY_HIGH` on committed render targets,
 /// depth and unordered-access memory on the card, and on the heaps aliased
-/// render targets are placed in (`LVINUX_ALIAS_TARGETS=1`, which is the only
-/// way those heaps exist since upstream 4ffb47bb).
+/// render targets are placed in (`LVINUX_ALIAS_TARGETS=1`, the only way those
+/// heaps exist since upstream 4ffb47bb). Past its DXGI budget Windows moves
+/// some of the card's memory into the PC's, and with every priority normal it
+/// moved render targets too, which every frame reads and writes again; with
+/// this, textures the title fills go first and what shaders write stays.
 ///
-/// Why: past its DXGI budget Windows moves some of the card's memory into the
-/// PC's, and with every priority normal it moved render targets too, which
-/// every frame reads and writes again. With this, textures the title fills
-/// (normal: blocks and copies of their own) go first and what shaders write
-/// stays.
+/// Measured on an RTX 4060 Ti 8 GB / Ryzen 9 5900X / 64 GB, 7 to 9 minutes
+/// each: 3.4 fps and 181 ms of GPU a frame off, 14.9 fps and 2.3 ms on;
+/// against `LVINUX_RESIDENCY_HIGH` (#1733), clock held: 14.7 vs 13.0 fps, GPU
+/// 57 vs 70 ms; on an RTX 5060 Ti 8 GB / 32 GB (a tester): an even median and
+/// a lower P99 in three pairs.
 ///
-/// Measured on an RTX 4060 Ti 8 GB, Ryzen 9 5900X, 64 GB of
-/// RAM, the same places one after the other for 7 to 9 minutes each: 3.4 fps
-/// and 181 ms of GPU a frame off, 14.9 fps and 2.3 ms on. Against
-/// `LVINUX_RESIDENCY_HIGH` (#1733), with the clock held: 14.7 against 13.0
-/// fps, GPU 57 against 70 ms. On an RTX 5060 Ti 8 GB with 32 GB of RAM (a
-/// tester): an even median and a lower P99 in three pairs.
-///
-/// Why it is opt-in: on an RTX 4060 Laptop 8 GB with 16 GB of RAM a tester
-/// saw the device removed after a 9 s frame with it on, because what Windows
-/// pages then goes to the PC's memory, which a small PC cannot absorb.
-///
-/// A hint only: nothing reads or writes differently, and a card under its
-/// budget pages nothing.
+/// Opt-in because on an RTX 4060 Laptop 8 GB / 16 GB a tester saw the device
+/// removed after a 9 s frame with it on: what Windows pages goes to the PC's
+/// memory, which a small PC cannot absorb. A hint only: nothing reads or
+/// writes differently.
 fn residency_priority_on() -> bool {
     let on = crate::asked_for!("LVINUX_RESIDENCY_PRIORITY");
     static SAID: std::sync::Once = std::sync::Once::new();
@@ -1635,15 +1635,14 @@ pub fn on_failure(report: fn(&str) -> !) {
 ///
 /// Best effort, and bounded: the close path cannot hang, so nothing here
 /// waits on a flight, the relay or a present. The presenter's lock is asked
-/// for with a two-second deadline; the drops themselves are driver calls.
-/// (`present_aside::wait` is a `Condvar` wait with no deadline, so it is not
-/// called: a present in the air keeps its own clone of the swap chain until
-/// its thread takes it.) Call once, at process end, before
-/// `TerminateProcess`.
+/// for with a two-second deadline (`present_aside::wait` is a `Condvar` wait
+/// with no deadline, so it is not called: a present in the air keeps its own
+/// clone of the swap chain until its thread takes it). Call once, at process
+/// end, before `TerminateProcess`.
 ///
 /// The `ID3D12Device` is deliberately not released: every live vkd3d
-/// resource holds a reference to it, so one `Release` here cannot destroy
-/// the `VkDevice` — the driver still frees the resource tree at file close.
+/// resource holds a reference to it, so one `Release` here cannot destroy the
+/// `VkDevice`.
 pub fn shut_down() {
     // The driver-cache trimmer's next pause or piece is its last
     // (`LVINUX_DRIVER_CACHE_TRIM=1`); nothing waits for the thread.
@@ -2212,6 +2211,46 @@ fn create() -> anyhow::Result<Host> {
         let fence: ID3D12Fence = device
             .CreateFence(0, D3D12_FENCE_FLAG_NONE)
             .context("CreateFence")?;
+        // `LVINUX_ASYNC_QUEUE=compute`: a compute queue beside the direct
+        // one; the title's lists are made compute lists only when it is here
+        // ([`Host::new_list_for`]). A device that will not make it, or the
+        // hand-over fence, leaves every list direct, as before.
+        let compute = if two_queues::real() {
+            let made = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                    ..Default::default()
+                })
+                .and_then(|queue| {
+                    device
+                        .CreateFence(0, D3D12_FENCE_FLAG_NONE)
+                        .map(|fence| (queue, fence))
+                });
+            match made {
+                Ok((queue, handoff)) => {
+                    tracing::info!(
+                        "the title's compute lists run on a compute queue of the host's (LVINUX_ASYNC_QUEUE=compute); the direct \
+                         queue and it hand over on a fence of their own"
+                    );
+                    Some((queue, handoff))
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "no host compute queue: the title's compute lists stay direct lists on the direct queue \
+                         (LVINUX_ASYNC_QUEUE=compute)"
+                    );
+                    two_queues::lacking_queue();
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let (compute, handoff) = match compute {
+            Some((queue, handoff)) => (Some(queue), Some((handoff, AtomicU64::new(0)))),
+            None => (None, None),
+        };
         let event = CreateEventW(None, false, false, None).context("CreateEventW")?;
         let rtvs: ID3D12DescriptorHeap = device
             .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
@@ -2241,6 +2280,8 @@ fn create() -> anyhow::Result<Host> {
             device,
             queue,
             fence,
+            compute,
+            handoff,
             submitted: Mutex::new(0),
             event,
             rtvs,
@@ -2770,6 +2811,24 @@ mod tests {
         );
     }
 
+    /// A list resets only into an allocator of its own type: with
+    /// `LVINUX_ALLOCATOR_TRIM` an old allocator is replaced, and a compute
+    /// list given a direct one answers `Reset` with E_INVALIDARG
+    /// (`HostList::reset`). The replacement must be the list's type.
+    #[test]
+    fn an_allocator_takes_the_type_of_its_list() {
+        assert_eq!(
+            allocator_kind(true).0,
+            D3D12_COMMAND_LIST_TYPE_COMPUTE.0,
+            "a compute list resets into a compute allocator"
+        );
+        assert_eq!(
+            allocator_kind(false).0,
+            D3D12_COMMAND_LIST_TYPE_DIRECT.0,
+            "a direct list resets into a direct allocator"
+        );
+    }
+
     /// Write-combined callers never get write-back chunks, while write-back
     /// callers prefer write-back chunks and reuse write-combined fallback ones.
     #[test]
@@ -2806,6 +2865,20 @@ pub(crate) struct HostList {
     /// one, which keeps the most memory its list ever recorded into it, goes.
     allocator: Mutex<(ID3D12CommandAllocator, u64)>,
     pub(crate) list: ID3D12GraphicsCommandList,
+    /// A `D3D12_COMMAND_LIST_TYPE_COMPUTE` list, made so for a title list
+    /// whose queue is the title's compute one (`crate::list`), and sent only
+    /// on the host's compute queue ([`crate::host::two_queues`]). False for
+    /// every list of ours (preludes, the card's compare, barriers, the
+    /// diagnostics' stamps) and for every title list when no compute queue
+    /// was made.
+    pub(crate) compute: bool,
+    /// A graphics-only command (the depth twin's drawn pass, a twin's copy)
+    /// or a state no compute list may name went into this list since it was
+    /// made or reset: it is sent on the direct queue, never the compute one
+    /// ([`crate::host::two_queues`]). Set where the recording is made
+    /// ([`HostList::settle`], [`HostList::pass_plane`],
+    /// [`HostList::twin_copy`]), cleared by [`HostList::reset`].
+    graphics: std::sync::atomic::AtomicBool,
     /// The same list as `ID3D12GraphicsCommandList7`, asked once when it was
     /// made: the narrow barriers and the placed copies use it on every
     /// submission, and each `.cast::<>()` there is a `QueryInterface`.
@@ -2855,6 +2928,15 @@ pub(crate) struct HostList {
     /// back when the list is reset (every submission of it has run).
     /// With it, when its allocator was made ([`allocator_trim`]).
     prelude: Mutex<Option<(Prelude, u64)>>,
+    /// The direct list a compute-typed list's deferred depth-plane passes
+    /// are recorded into, sent just behind the list itself
+    /// ([`HostList::record_plane_passes`]); with its allocator, when that
+    /// was made, and kept as the prelude is.
+    pass: Mutex<Option<(Prelude, u64)>>,
+    /// That list holds this recording's passes (a kept list from an earlier
+    /// recording is not sent again): set where they are recorded, cleared by
+    /// [`HostList::reset`].
+    has_pass: std::sync::atomic::AtomicBool,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// What its indirect executions ran, for the report of a removed device.
@@ -2943,8 +3025,12 @@ static PRELUDES: Mutex<Vec<(Prelude, u64)>> = Mutex::new(Vec::new());
 impl Drop for HostList {
     fn drop(&mut self) {
         crate::streamline::discard_pending(*self.upscale.get_mut());
-        if self.prelude.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
-            PRELUDES_ALIVE.fetch_sub(1, Ordering::Relaxed);
+        // Both slots are `make_prelude` objects, each counted when made:
+        // release one for every slot still held.
+        for held in [&mut self.prelude, &mut self.pass] {
+            if held.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
+                PRELUDES_ALIVE.fetch_sub(1, Ordering::Relaxed);
+            }
         }
         let mut uavs = Vec::new();
         if let Some(card) = self.card_budget.take().flatten() {
@@ -3016,14 +3102,10 @@ fn lazy_prelude() -> bool {
 /// frame's commands keeps that for the run, and upstream 1,600 of them
 /// (host lists and their preludes) held about 2.3 GB of private memory
 /// beside the card's own. With the switch a list's reset (and a prelude's,
-/// before it records again: the only moments its allocator holds nothing
-/// that runs) takes a new allocator when the one it has is
+/// before it records again) takes a new allocator when the one it has is
 /// `LVINUX_ALLOCATOR_TRIM_S` seconds old (30, 5 to 3600), and the old one
-/// goes behind the submissions still running ([`retire`]). Idle pooled
-/// lists not taken for that long go too (`crate::list`), and every ten
-/// seconds the spare scratch chunks nobody took all that while
-/// ([`Spare::trim`]). A title list executed again without a reset keeps
-/// its allocator: only resets swap.
+/// goes behind the submissions still running ([`retire`]); idle pooled lists
+/// not taken for that long go too (`crate::list`). Only resets swap.
 pub(crate) fn allocator_trim() -> Option<u64> {
     static S: OnceLock<Option<u64>> = OnceLock::new();
     *S.get_or_init(|| {
@@ -3041,11 +3123,25 @@ pub(crate) fn allocator_trim() -> Option<u64> {
 /// ([`allocator_trim`]).
 pub(crate) static ALLOCATOR_TRIMS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// With [`allocator_trim`]: `allocator`, made at `made`, is replaced by a
-/// new one if it is old enough, and the old one is retired. Whether it was
-/// (the new one needs no reset). To be called only where the allocator's
-/// last commands have run. Without the switch: nothing, false.
-fn allocator_refresh(allocator: &mut ID3D12CommandAllocator, made: &mut u64, count: &std::sync::atomic::AtomicU64) -> bool {
+/// The allocator type a host list of type `compute` resets into: a list resets
+/// only into an allocator of its own type (`HostList::reset`; `E_INVALIDARG`).
+fn allocator_kind(compute: bool) -> D3D12_COMMAND_LIST_TYPE {
+    if compute {
+        D3D12_COMMAND_LIST_TYPE_COMPUTE
+    } else {
+        D3D12_COMMAND_LIST_TYPE_DIRECT
+    }
+}
+
+/// With [`allocator_trim`]: `allocator`, made at `made`, is replaced by a new
+/// one of `kind` if it is old enough. Whether it was (the new one needs no
+/// reset); only where the allocator's last commands have run.
+fn allocator_refresh(
+    allocator: &mut ID3D12CommandAllocator,
+    made: &mut u64,
+    count: &std::sync::atomic::AtomicU64,
+    kind: D3D12_COMMAND_LIST_TYPE,
+) -> bool {
     let Some(secs) = allocator_trim() else {
         return false;
     };
@@ -3058,7 +3154,7 @@ fn allocator_refresh(allocator: &mut ID3D12CommandAllocator, made: &mut u64, cou
     };
     // SAFETY: plain object creation.
     let fresh: windows::core::Result<ID3D12CommandAllocator> =
-        unsafe { host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) };
+        unsafe { host.device.CreateCommandAllocator(kind) };
     match fresh {
         Ok(fresh) => {
             retire(std::mem::replace(allocator, fresh));
@@ -3206,14 +3302,13 @@ mod prelude_tests {
 /// (the stencil plane is copied through a buffer and not touched here).
 ///
 /// A 16-bit twin holds whole steps of 1/65535, and the depth written is
-/// the step times the float nearest 1/65535 (0x37800080). That is how
-/// The title's tiled lighting computes the depth of the
-/// rectangles it then draws with the test "equal", one class of materials
-/// a draw (all six of its vertex shaders multiply the class number by that
-/// constant), so the pass and the draw give the host the same float, and
-/// the host turns the same float into the same 24 bits. The step divided
-/// by 65535 is another float for 512 of the 65,536 steps (none under 257),
-/// and lands in another 24-bit step for 127 of them (none under 385).
+/// the step times the float nearest 1/65535 (0x37800080), as the title's
+/// tiled lighting computes it for the rectangles it draws with the test
+/// "equal" (all six of its vertex shaders multiply the class number by that
+/// constant), so pass and draw give the host the same float and the same 24
+/// bits. The step divided by 65535 is another float for 512 of the 65,536
+/// steps (none under 257), and lands in another 24-bit step for 127 of them
+/// (none under 385).
 const PLANE_CORNERS: &str = r#"
 float4 corner(uint i : SV_VertexID) : SV_Position {
     return float4(float(i & 1) * 4.0 - 1.0, float(i >> 1) * 4.0 - 1.0, 0.0, 1.0);
@@ -3774,13 +3869,9 @@ fn card_budget() -> bool {
 /// of a 64 KiB buffer of [`BUDGET_SLABS`], zeroed when taken, given back
 /// behind the submissions running when its list goes ([`retire`]).
 ///
-/// Only the mapped words are packed. Shaders reach them through their
-/// address (a root view: no barrier names the buffer), and with the card's
-/// copy ([`card_budget`], on by default) the list only copies its notes
-/// into them at its end, with the buffer promoted from common as every
-/// buffer is, never moved between states by a barrier of ours. The card's
-/// copy is moved between states by the list's own barriers, so it stays a
-/// buffer of its own: other lists sharing it would see those barriers.
+/// Only the mapped words are packed: shaders reach them by address (a root
+/// view), and the list only copies its notes in at its end. The card's copy ([`card_budget`]) keeps a buffer of its own,
+/// moved between states by the list's own barriers.
 fn budget_pack() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LVINUX_BUDGET_PACK").is_some_and(|v| v == "1"))
@@ -4575,16 +4666,13 @@ struct CardWork {
 ///
 /// Why: the relay read the compare's results once the flight had run, and
 /// then fetched the pieces flagged with a list of its own: a second trip to
-/// the card. On the drawing queue that fetch ran behind everything sent
-/// meanwhile, most of a frame; the thread that lands stood 18 ms of a 57 ms
-/// frame waiting for fetches (run behind-1), and every wait for a landing
-/// with it. A capture is done when the flight's work is, in the flight's
-/// own place on the queue: it holds exactly what the flight left, behind
-/// exactly the sends of title bytes ahead of it (`CardPlan::sent_as`).
-///
-/// A plan gets slots for as many pieces as its flown ranges hold, up to an
-/// eighth of the buffer (`LVINUX_LAND_CAPTURE_MB`, 128); pieces past them,
-/// and pieces of plans that got none, are fetched as before.
+/// the card, which on the drawing queue ran behind most of a frame (the
+/// landing thread stood 18 ms of a 57 ms frame, run behind-1). A capture is
+/// done when the flight's work is, in the flight's own place on the queue,
+/// and holds exactly what the flight left, behind exactly the sends of title
+/// bytes ahead of it (`CardPlan::sent_as`). Plans get slots for the pieces
+/// their flown ranges hold, up to an eighth of the buffer
+/// (`LVINUX_LAND_CAPTURE_MB`, 128); the rest are fetched as before.
 fn land_capture() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LVINUX_LAND_CAPTURE").is_some_and(|v| v == "1") && relay())
@@ -5228,6 +5316,10 @@ struct Deferred {
     /// Title textures of the kinds copied back ([`crate::texback`]) that
     /// the list's shaders write, copied when the list closes.
     back_wanted: Vec<crate::texback::Target>,
+    /// Depth-plane passes a compute-typed list could not record (the depth
+    /// texture and its twin): recorded into a direct list of its own at
+    /// submission ([`HostList::record_plane_passes`]).
+    plane_passes: Vec<(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>)>,
     /// Those copies, whose texels go to title memory once the list has run.
     texture_backs: Vec<crate::texback::Back>,
     /// Whether the indirect-work budget is zeroed for this recording (a
@@ -5312,6 +5404,7 @@ impl Deferred {
         self.writes.clear();
         self.backs.clear();
         self.back_wanted.clear();
+        self.plane_passes.clear();
         self.texture_backs.clear();
         self.budget_zeroed = false;
         self.indirect_readable = 0;
@@ -5477,48 +5570,33 @@ pub(crate) fn snapshots_after_a_reset(snapshot: std::sync::Arc<crate::streamline
 /// waits for every list on its own).
 ///
 /// Every submission was prepared, sent, waited for and copied back before
-/// the next one was looked at, so the card stood idle while we prepared
-/// and we stood idle while it ran: in run 86 a frame of 446 ms is 134 ms of
-/// preparing, 194 ms of waiting and 78 ms of copying back, one after the
-/// other, on the one thread that submits.
+/// the next was looked at, so the card stood idle while we prepared and we
+/// stood idle while it ran: in run 86 a 446 ms frame is 134 ms of preparing,
+/// 194 ms of waiting and 78 ms of copying back, on the one thread that
+/// submits.
 ///
-/// With the switch a queue's submission is sent and joins a line of
-/// "flights" ([`Flight`]); the thread goes on to the next one while the
-/// card runs. The flights are settled together ([`Host::settle`]: one wait
-/// for the card, what their shaders wrote copied back once per byte, then
-/// their bottom-of-pipe writes and the fence signals behind them, in
-/// order) at the next point where the title, or our own preparing, can
-/// observe what they do. Those points, exactly:
+/// With the switch a submission is sent and joins a line of "flights"
+/// ([`Flight`]); the thread goes on to the next while the card runs. Flights
+/// are settled together ([`Host::settle`]: one wait for the card, what their
+/// shaders wrote copied back once per byte, then their bottom-of-pipe writes
+/// and fence signals behind them, in order) at the next point where the
+/// title, or our own preparing, can observe what they do: a synchronous
+/// submission of ours (a present, a read-back or map of a texture, a clear or
+/// upload run at once); a submission that reads title memory a flight's
+/// shaders may write (a buffer copy, an upload fill, a texture's memory, a
+/// step that runs code of ours, [`late_blocked`]); a host copy's range a
+/// flight may write whose page the title wrote since
+/// ([`stale_under_flights`]); a wait for a memory value no flight's write is
+/// known to satisfy, at an address a flight may write ([`late_met`]); a
+/// fence the title blocks on without an event; and every flight run by the
+/// card ([`late_helper`]) or [`late_most`] host lists held.
 ///
-/// 1. a synchronous submission of ours ([`Host::execute`]): a present, a
-///    read-back or map of a texture, a clear or upload run at once;
-/// 2. the next submission reads title memory that a flight's shaders may
-///    write: a title buffer copy, a fill of upload memory, a texture's
-///    memory, any step that runs code of ours on title memory
-///    ([`late_blocked`]);
-/// 3. the next submission refreshes a range of a host copy that a flight's
-///    shaders may write, and the title wrote a page of it since it was last
-///    copied ([`stale_under_flights`]): the refresh leaves such a range
-///    alone until the flight's writes are back, as it always did within a
-///    submission;
-/// 4. a queue stands at a wait for a memory value that no flight's
-///    bottom-of-pipe write is known to satisfy, at an address a flight may
-///    write ([`late_met`]);
-/// 5. the title blocks on a fence without an event;
-/// 6. the card has run every flight (a thread of ours waits for that:
-///    [`late_helper`]), or the flights hold [`late_most`] host lists.
-///
-/// What the title is told (bottom-of-pipe writes, fence values) is told
-/// when the card has really run the work, later than before and never
-/// earlier; a fence signalled on a queue while flights are in the air is
-/// set behind them. A wait for a memory value that a flight's
-/// bottom-of-pipe write satisfies counts as met: the waiting part goes to
-/// the card behind that flight, which is the order the wait asks for.
-///
-/// What it assumes beyond today: memory the title rewrites between two of
-/// its submissions, without waiting for the first, may be seen by the
-/// first's shaders (as on the console, where the card reads title memory
-/// when it runs, not when the list is submitted).
+/// What the title is told (bottom-of-pipe writes, fence values) is told when
+/// the card has really run the work, later than before and never earlier; a
+/// fence signalled while flights are in the air is set behind them. It
+/// assumes memory the title rewrites between two of its submissions without
+/// waiting for the first may be seen by the first's shaders (as on the
+/// console).
 pub(crate) fn late() -> bool {
     late_stage() > 0
 }
@@ -5542,24 +5620,15 @@ fn late_stage() -> u8 {
 }
 
 /// Stage 2 of [`late`] (`LVINUX_LATE_WAIT=2`): point 3 of its list is no
-/// longer a point. Where the title wrote a page that lies in a range a
-/// flight's shaders may write, the bytes the title changed are found (the
-/// page as it is now against what the copy held when the flight was
-/// prepared) and put into the copy, and only those: what the flight's
-/// shaders write beside them stays (`Shadow::merge_under_writes`). The
-/// flights are settled for it only where that cannot be done: memory that
-/// is not write-watched, or a copy in the card's memory with more changed
-/// runs than a submission should send up one by one.
-///
-/// In run 92 (stage 1) this point settled the flights five times a frame
-/// of twelve, each time with the card's work still to wait for: 172 ms a
-/// frame of waiting were left of 200.
-///
-/// What differs from settling first: a byte both the title and a flight's
-/// shader wrote is the title's if the shader wrote it first, the shader's
-/// if it wrote it afterwards; settled first it was always the shader's.
-/// The title writing a byte a shader of its own is writing is a race on
-/// the console too.
+/// longer one, the refresh of a range whose page the title wrote. Where the
+/// title wrote such a page, the bytes it changed are found (the page now
+/// against what the copy held when the flight was prepared) and only those
+/// put into the copy, what the shaders write beside them staying
+/// (`Shadow::merge_under_writes`); flights are settled for it only where that
+/// cannot be done (memory not write-watched, or a card copy with too many
+/// changed runs to send up one by one). In run 92 (stage 1) this point
+/// settled the flights five times a frame of twelve, each with the card's
+/// work still to wait for: 172 ms a frame of waiting were left of 200.
 fn late_exact() -> bool {
     late_stage() > 1
 }
@@ -5583,24 +5652,18 @@ pub(crate) fn late_free_present() -> bool {
     late_stage() > 2
 }
 
-/// The sweep of [`late_free_present`] goes on with flights in the air (on
-/// by default; `LVINUX_SWEEP_AHEAD=0` asks for the settle every second
-/// and a half, a moment with nothing in the air for it).
-///
-/// That settle stood the submitting thread until the card had run all it
-/// was given. In the title's heavy scene (2026-12-01, RT at native
-/// 2560x1440) it was 589.4 of a 629.5 ms preparing and 507.2 ms of the
-/// after-sending, and put 1.2-5.9 s frames between 206 ms ones; with the
-/// sweep ahead the same scene kept "the heaps' records and what is swept"
-/// under 5.4 ms (max 62.5) and "waiting for flights" at a p99 of 0.5 ms.
-/// Without the switch the frame/card ratio was 1.17 against 1.16 with it
-/// on the light shots: no cost, the shots merely differed.
-///
-/// Why it holds: each part of the sweep lets go only of what no list holds
-/// (a list in the air keeps what it names until it is settled and reset)
-/// and drops it by [`retire`], which waits for the submissions running.
-/// With `LVINUX_UPCOPY_CHECK=1` the settle stays (the sweep-ahead branch
-/// is skipped): its look needs the card at rest.
+/// The sweep of [`late_free_present`] goes on with flights in the air (on by
+/// default; `LVINUX_SWEEP_AHEAD=0` asks for the settle every second and a
+/// half, a moment with nothing in the air for it). That settle stood the
+/// submitting thread until the card had run all it was given: in the title's
+/// heavy scene (2026-12-01, RT at native 2560x1440) 589.4 of a 629.5 ms
+/// preparing and 507.2 ms of the after-sending, with 1.2-5.9 s frames
+/// between 206 ms ones; ahead, the same scene kept "the heaps' records and
+/// what is swept" under 5.4 ms (max 62.5) and "waiting for flights" at a p99
+/// of 0.5 ms, the frame/card ratio 1.17 against 1.16 (no cost). Each part
+/// lets go only of what no list holds, by [`retire`], which waits for the
+/// submissions running; `LVINUX_UPCOPY_CHECK=1` keeps the settle, its look
+/// needing the card at rest.
 fn sweep_ahead() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| !std::env::var_os("LVINUX_SWEEP_AHEAD").is_some_and(|v| v == "0"))
@@ -5610,34 +5673,18 @@ fn sweep_ahead() -> bool {
 /// [`late`] on at stage 3 unless `LVINUX_LATE_WAIT` says another stage,
 /// and is off with it, in the timing run and with kept snapshots).
 ///
-/// With [`late`] alone every settle does three things on the thread that
-/// holds the submission lock: it waits for everything in the air, copies
-/// back with the card standing, and only then goes on preparing. The frame
-/// stays a relay: the card works about 242 ms of it and one thread
-/// prepares, waits and copies back for about 220.
-///
-/// With the switch a thread of its own ([`relay_worker`]) lands flights as
-/// soon as the card has run them, in the order they were sent and without
-/// the submission lock: it fetches and merges what their shaders wrote to
-/// copies in the card's memory, compares and merges the other copies,
-/// frees the flights' ranges, and then does their read-backs, their
-/// bottom-of-pipe writes and the fence signals behind them, in the line's
-/// order. The submitting thread meanwhile prepares and sends the next
-/// submissions. [`Host::settle`] no longer settles anything: it waits until
-/// that thread has landed everything in the air, at the same points as
-/// before (the list in [`late`]), so whoever can observe title memory, a
-/// fence or a present still does so only after the flights before it are
-/// merged.
-///
-/// What makes that safe is in `crate::shadow::relay` (ranges counted per
-/// flight; a merge that never stores into memory the card may be writing;
-/// sends to card copies numbered) and here: flights land in the order of
-/// [`LINE`] by one thread, so a later flight's results never reach title
-/// memory before an earlier flight's; the compare on the card stores the
-/// hash it made, so each flight's compare flags exactly what changed since
-/// the compare before it, however late the pieces are fetched; the fetch
-/// goes to the queue under [`QUEUE_ORDER`], which says which sends of
-/// title bytes the card had received when it ran.
+/// With [`late`] alone every settle waits for everything in the air and
+/// copies back with the card standing, on the thread that holds the
+/// submission lock: the card works about 242 ms of a frame and one thread
+/// prepares, waits and copies back for about 220. With the switch a thread
+/// of its own ([`relay_worker`]) lands flights as the card runs them, in
+/// [`LINE`]'s order and without that lock - fetch and merge of what their
+/// shaders wrote to copies in the card's memory, compares, ranges freed,
+/// read-backs, bottom-of-pipe writes, fence signals - and [`Host::settle`]
+/// only waits for that thread to have landed everything in the air, at the
+/// points in [`late`]. Safe because one thread lands in line order, the
+/// compare stores the hash it made, and fetches go to the queue under
+/// [`QUEUE_ORDER`] (`crate::shadow::relay` has the rest).
 pub(crate) fn relay() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| late_stage() > 0 && crate::shadow::relay())
@@ -5661,18 +5708,14 @@ fn relay_exact() -> bool {
 /// card's copy queue (`LVINUX_RELAY_COPY=1`) and not over the queue that
 /// draws.
 ///
-/// On the drawing queue a fetch runs behind whatever was sent meanwhile,
-/// and with the relay that is most of a frame: the thread that lands flights
-/// stood 48 ms of a 120 ms frame waiting for seven fetches of 94 MB in all,
-/// a few milliseconds of copying, and everything that waits for a landing
-/// (the title's fences, reads of memory flights may write) waited with it.
-///
-/// What changes: the fetch runs when its flights are done and beside later
-/// submissions, so of the sends of title bytes it is only known to have run
-/// behind those its own flights ran behind (`CardPlan::sent_as`). Bytes sent
-/// later are left out of the merge (`Shadow::card_merge_relay`): they are
-/// the title's, newer than what the flights wrote. A later flight's bytes
-/// may be in what is fetched, as before.
+/// On the drawing queue a fetch runs behind whatever was sent meanwhile -
+/// most of a frame with the relay: the landing thread stood 48 ms of a 120 ms
+/// frame for seven fetches of 94 MB in all. On its own queue a fetch runs
+/// when its flights are done and beside later submissions, so of the sends of
+/// title bytes it is only known to have run behind those its own flights ran
+/// behind (`CardPlan::sent_as`); bytes sent later are left out of the merge
+/// (`Shadow::card_merge_relay`), being the title's, newer than what the
+/// flights wrote.
 fn relay_copy() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LVINUX_RELAY_COPY").is_some_and(|v| v == "1"))
@@ -5978,39 +6021,22 @@ struct Sent {
 /// Whether the descriptor slots a published submission's steps on the card
 /// fill ([`card_steps::Slots`]) are written by [`sender`], not by the line's
 /// thread (opt-in with `LVINUX_OFF_LINE=1`, and only with [`split_send`];
-/// unset: written on the line's thread, exactly as before; `LVINUX_AB` can
-/// switch it in diagnostics builds).
+/// unset: on the line's thread as before; `LVINUX_AB` can switch it in
+/// diagnostics builds).
 ///
 /// Ported from Biskwit/LVInux-reloaded (commit 821867c, "perf(host): the
 /// card steps' slots and list closes off the line", GPL-3.0-or-later), where
-/// it is on by default with the split. Only its slots half is here: its
-/// other half closed host lists when they are reset instead of when one is
-/// taken for a title's list, and this tree already leaves those lists open
-/// for the title's next reset (`HostList::leave_open`). Its diagnostics
-/// count of slot records (`LVINUX_SLOT_ORDER_COUNT`) is left out too.
+/// it is on by default with the split (only the slots half is ported).
 ///
 /// Why: there the line's thread was 37 of a 39 ms frame (split-now-tl-3),
 /// 1.9 ms of it these slots (11,000 a frame, 7 ms on all threads), while the
 /// sender was idle 30 ms; frames came out about 1.7 ms shorter
 /// (split-now-off2-1..3, i9-12900K + RTX 4090).
 ///
-/// The slots, published: the sender writes them after the submission's
-/// heaps' records and before its lists go to the queue, in the order
-/// submissions were published, as the slots that wait for textures.
-/// - Nothing of the preparing reads host heap slots (what a draw reads
-///   through a table it made itself, when recorded), so the next
-///   submission's preparing does not wait for them.
-/// - Records the title copied before the submission are made first, and
-///   the slot after them, as the card's fill comes after them on the
-///   console. (Before, the line's thread wrote the slot first and the
-///   records' round after it.) In Biskwit's cell, no slot such a step fills
-///   had its title record changed at all (counted, split-now-cnt-1): the
-///   order changed nothing there.
-/// - The title writes such a slot again only once the submission ran (its
-///   fence), so no later record of its is written over.
-/// - A slot two submissions fill is written in their order: both by the
-///   sender, or the later one by the line's thread once every published
-///   one was sent ([`wait_sent`]).
+/// The sender writes the slots after the submission's heaps' records and
+/// before its lists go to the queue, in publication order; nothing of the
+/// preparing reads host heap slots, and a slot two submissions fill is
+/// written in their order ([`wait_sent`]).
 pub(crate) fn off_line() -> bool {
     crate::asked_for!("LVINUX_OFF_LINE") && split_send()
 }
@@ -6021,65 +6047,40 @@ pub(crate) fn off_line() -> bool {
 /// next submission while [`sender`] sends this one. Only with the relay's
 /// second stage, its fetches on the copy queue and the sends taken at
 /// preparing (`relay_exact`, `relay_copy` = `LVINUX_RELAY_COPY=1`,
-/// `send::own`); without any of those the switch does nothing. The copy
-/// queue must really be there ([`Host::relay_copying`]): if the card gave
-/// none, the fetches go to the drawing queue, and one of those takes every
+/// `send::own`), and the copy queue must really be there
+/// ([`Host::relay_copying`]): without one, a drawing-queue fetch takes every
 /// flight in the line as given to the queue already (`line().target`,
 /// [`QUEUE_ORDER`]), which a published one is not until it is sent.
 ///
 /// Ported from Biskwit/LVInux-reloaded (commit d5bd9d8, "perf(host): prepare
 /// a submission while one is sent", GPL-3.0-or-later), where it is on by
-/// default; here it is off until measured on more machines. It was also
-/// carried, off by default, in Keel62155/LVInuxUnified.
+/// default; here it is off until measured on more machines.
 ///
 /// One thread did both, 45 of a 47 ms frame (timeline split-tl-1), some 7 ms
-/// of it after the submission was prepared: the lists that send to copies
-/// in the card's memory and the compare, the wait for the heaps' records,
-/// the slots that wait for textures, the lists' sending. Nothing of the next
-/// submission's preparing needs those.
+/// of it after the submission was prepared (sends to copies in the card's
+/// memory, the compare, the heaps' records, slots waiting for textures, the
+/// lists' sending), none of which the next preparing needs.
 ///
-/// The line's thread prepares as before, takes what goes up to copies in the
-/// card's memory (`card_take`, numbered in the queue's order) and puts the
-/// placed copies' bytes into their references. Then it *publishes* the
-/// submission under the submission lock: its fence value, and its flight,
+/// The line's thread prepares, takes what goes up to copies in the card's
+/// memory (`card_take`, numbered in the queue's order) and puts the placed
+/// copies' bytes into their references, then *publishes* the submission
+/// under the submission lock: its fence value, and its flight,
 /// bottom-of-pipe writes and declared ranges in [`LINE`]; the rest goes to
-/// [`SENDS`]. The sender takes them in that order, records what was taken
+/// [`SENDS`]. The sender takes them in order, records what was taken
 /// (`card_record`), gives the flight its compare plan, waits for the heaps'
-/// records, sends the lists and signals the fence value.
+/// records, sends the lists and signals the fence value. A published one is
+/// in the air, so a wait for what flights write sees it and ends when the
+/// relay lands it; not done yet are the queue, the compare plan, slots
+/// waiting for textures and (with [`off_line`]) its steps' slots and the
+/// fills they left ([`card_steps::put_off`], [`beside`]), which the sender
+/// makes before the lists it sends ([`Host::send_published`]).
 ///
-/// What the next submission's preparing may assume of a published one:
-/// - It is in the air. Whatever asks what flights write (the line's ranges,
-///   the copies done on the card, bottom-of-pipe writes, `writes_pending`)
-///   sees it, so the next one waits for it to land where it would have, or
-///   has the card read behind it. Such a wait ends: the relay lands it once
-///   the card reached its fence, and the sender needs nothing the waiter
-///   holds (below).
-/// - Its CPU work is done: title memory its steps wrote, its declared ranges
-///   and snapshots, its bytes for copies in the card's memory (taken, so the
-///   next one's refreshes of those CPU sides do not reach it), its placed
-///   copies' references.
-/// - Not done: nothing of it is on the queue, its compare plan is not made
-///   (only [`Host::relay_land`] reads it, once the card ran it), its slots
-///   that wait for textures are not made, nor (with [`off_line`]) the slots
-///   its steps on the card fill, nor the fills its steps left to the
-///   submission ([`card_steps::put_off`], [`beside`]): the sender makes
-///   those before the lists it sends ([`Host::send_published`]).
-///
-/// Order: no submission of ours goes to the queue ahead of a published one.
-/// Every other one (waited for, the present's copy) first waits, under the
-/// submission lock, until every one published was sent ([`wait_sent`]), and
-/// gets a higher fence value. The relay's fetches go to the copy queue and
-/// know their order from their plans' numbers, not from the drawing queue.
-///
-/// Locks: the sender never takes the submission lock nor waits for the
-/// line's thread, only for landings of flights it sent (`card_results_low`)
-/// and for the heaps' records' thread. So a holder of the submission lock
-/// may wait for published flights to land (a title's thread at a blocking
-/// fence wait, a submission that is waited for, the line's thread).
-///
-/// A published submission is sent or the host fails: the sender alone takes
-/// from [`SENDS`] and does every one; a failed send or signal, a lost card or
-/// a panic on it is [`fail`], as on the one thread before.
+/// Order: no submission of ours goes to the queue ahead of a published one;
+/// every other one waits, under the submission lock, until every one
+/// published was sent ([`wait_sent`]). The sender never takes that lock nor
+/// waits for the line's thread, so its holder may wait for published flights
+/// to land; a failed send, a lost card or a panic on it is [`fail`], as
+/// before.
 fn split_send() -> bool {
     // With `LVINUX_AB` naming it (diagnostics builds) it goes on and off
     // while the title runs; a submission sent here first waits for those
@@ -6376,6 +6377,12 @@ struct Handoff {
     number: u64,
     fence: u64,
     lists: Vec<Option<ID3D12CommandList>>,
+    /// The type of each list in `lists` (`HostList::compute`), whether it
+    /// recorded graphics work a compute list cannot hold, and where the plan
+    /// put the submission ([`two_queues::Placed`]).
+    types: Vec<bool>,
+    graphics: Vec<bool>,
+    placed: Option<two_queues::Placed>,
     /// Where each run's lists begin in `lists`, and the runs at which
     /// another part begins.
     firsts: Vec<usize>,
@@ -6728,16 +6735,14 @@ fn late_blocked(runs: &[&HostList]) -> Option<usize> {
 /// bytes a frame, at a new place each time, waited for every flight's
 /// copy-back, some 30 ms of a 130 ms frame (run blame1: 38 of the 40 waits
 /// named). The title writes those bytes just before the draw that reads
-/// them, which takes the block's guard off ([`crate::watch::written_since_taken`]).
+/// them, which takes the block's guard off
+/// ([`crate::watch::written_since_taken`]); or no shader's write went into
+/// that page in the last 600 frames ([`crate::watch::landed_lately`]), the
+/// first alone leaving two thirds of the wait.
 ///
-/// Or no shader's write went into that page in the last 600 frames
-/// ([`crate::watch::landed_lately`]): the first alone left two thirds of
-/// the wait, for constants at the end of a 64 KiB page that the title wrote
-/// before the page was taken.
-///
-/// What can go wrong: a constant a flight's shader really writes, in a
-/// block that the title (or an earlier flight's copy-back) also wrote, or
-/// for the first time, is read as it was before that flight.
+/// What can go wrong: a constant a flight's shader really writes, in a block
+/// the title (or an earlier flight's copy-back) also wrote, is read as it was
+/// before that flight.
 fn fill_is_titles(src: usize, len: usize) -> bool {
     const SMALL: usize = 64 << 10;
     static ON: OnceLock<bool> = OnceLock::new();
@@ -7246,6 +7251,20 @@ const fn skippable_after_steps_by(has_barrier: bool, query_work: bool) -> bool {
 /// `timing` is the diagnostics-only per-list GPU timing.
 const fn may_skip_by(is_title: bool, skippable: bool, timing: bool) -> bool {
     is_title && skippable && !timing
+}
+
+/// What a run's deferred depth-plane pass adds to its submission, as
+/// `(types, graphics)` entries: the pass's list is a **direct** list
+/// (`HostList::record_plane_passes` records it with `Host::make_prelude`, a
+/// `D3D12_COMMAND_LIST_TYPE_DIRECT` list), and it is legal work there.
+///
+/// Not merely routed there: what a list may record is fixed by its type —
+/// its allocator's — at creation, and D3D12 refuses `record_plane_pass`'s
+/// `DrawInstanced`, render target, viewports and graphics root signature in
+/// a `COMPUTE` list however the router sends it ([`crate::host::two_queues`]).
+/// Pure, so the build pins it (`skippable_after_steps_by`'s reason).
+const fn pass_list_entry() -> (bool, bool) {
+    (false, false)
 }
 
 /// Whether an untouched list may be left out besides: a title list (never a
@@ -8148,6 +8167,34 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     blamed(why, us);
 }
 
+/// A fence value a submission's first list must come behind before it reads
+/// the upload memory a fill writes: beside the submission ([`beside`]), put
+/// off to the card's turn ([`card_steps::put_off`]), or the heap's feed
+/// ([`heapfeed::Run::send`]).
+///
+/// The direct queue's wait is put by whoever makes the fills; a compute list
+/// at the front has no direct list ahead of it, so [`Host::send_routed`] puts
+/// the same wait on the compute queue too ([`two_queues::fills_wait_compute`]).
+struct PendingWait {
+    fence: ID3D12Fence,
+    value: u64,
+}
+
+impl PendingWait {
+    fn new(fence: ID3D12Fence, value: u64) -> Self {
+        Self { fence, value }
+    }
+
+    /// Puts the wait on `queue`, ahead of the lists that may read what the
+    /// thread it waits for fills.
+    fn wait_on(&self, queue: &ID3D12CommandQueue) {
+        // SAFETY: our fence and queue.
+        if let Err(e) = unsafe { queue.Wait(&self.fence, self.value) } {
+            fail(format_args!("a submission could not wait for its deferred fills ({e})"));
+        }
+    }
+}
+
 /// Fills of upload memory that wait only for flights, made beside the
 /// submission (`LVINUX_TEAM_FAST=1`; off by default, and only with
 /// [`relay_exact`] and [`relay_copy`]).
@@ -8305,17 +8352,27 @@ mod beside {
     }
 
     /// Hands the fills of `steps` to the thread and puts the wait for them
-    /// on `queue`, ahead of the submission.
-    pub(super) fn send(device: &ID3D12Device, queue: &ID3D12CommandQueue, runs: &[&HostList], steps: &[(usize, usize)]) {
-        send_fills(device, queue, fills(runs, steps));
+    /// on `queue`, ahead of the submission. Returns the wait for a caller
+    /// that also sends lists on the compute queue (`Host::send_routed`).
+    pub(super) fn send(
+        device: &ID3D12Device,
+        queue: &ID3D12CommandQueue,
+        runs: &[&HostList],
+        steps: &[(usize, usize)],
+    ) -> Option<PendingWait> {
+        send_fills(device, queue, fills(runs, steps))
     }
 
     /// [`send`] of fills already read off the lists (a published submission's
-    /// [`Handoff`]).
-    pub(super) fn send_fills(device: &ID3D12Device, queue: &ID3D12CommandQueue, fills: Vec<(usize, usize, usize)>) {
-        let Some(beside) = get(device) else {
-            return;
-        };
+    /// [`Handoff`]). The direct queue's wait is put here; the returned
+    /// handle is for `Host::send_routed` to put it on the compute queue too
+    /// when the submission's first group is there.
+    pub(super) fn send_fills(
+        device: &ID3D12Device,
+        queue: &ID3D12CommandQueue,
+        fills: Vec<(usize, usize, usize)>,
+    ) -> Option<PendingWait> {
+        let beside = get(device)?;
         let value = beside.sent.fetch_add(1, Ordering::Relaxed) + 1;
         let jobs = beside.jobs.lock().unwrap_or_else(|e| e.into_inner());
         if jobs.send(Job { fills, value }).is_err() {
@@ -8326,6 +8383,7 @@ mod beside {
         if let Err(e) = unsafe { queue.Wait(&beside.fence, value) } {
             fail(format_args!("a submission could not wait for its fills made beside ({e})"));
         }
+        Some(PendingWait::new(beside.fence.clone(), value))
     }
 }
 
@@ -8944,22 +9002,15 @@ mod late_tests {
 /// in its list becomes one step with it (`LVINUX_JOIN_COPIES=1`; off by
 /// default).
 ///
-/// Each copy is done at submission through the kernel, which reports a
-/// page that is not there instead of faulting (`copy_mapped`), tells the
-/// write watch and the guards, and ends the refreshes gathered so far: a
-/// call into the kernel for some 480 bytes, 14,042 times a frame in run 86
-/// (6.8 MB; "moves 19 ms" with the refreshes' own reads). How many of them
-/// continue the one before is counted either way and said on its own line
-/// with the frame rate; the switch is worth that many kernel calls.
-///
-/// Joined, the same bytes move: [`continues`] joins only copies whose
-/// ranges, taken together, do not overlap, and nothing is recorded between
-/// two steps that follow each other. At submission, adjacent copies may also
-/// join across lists, but a list with prelude uploads flushes them first so
-/// its texture refresh keeps the original read order. What differs: a page
-/// that is not mapped now fails the joined copy as a whole (it then goes page
-/// by page, zeros for what cannot be read, as a single copy does), where
-/// before only the copy that held it did.
+/// Each copy is done at submission through the kernel, which reports a page
+/// that is not there instead of faulting (`copy_mapped`), tells the write
+/// watch and the guards, and ends the refreshes gathered so far: a call for
+/// some 480 bytes, 14,042 times a frame in run 86 (6.8 MB; "moves 19 ms"
+/// with the refreshes' own reads). [`continues`] joins only copies whose
+/// ranges do not overlap with nothing recorded between them, so the same
+/// bytes move in fewer calls; a page that is not mapped then fails the
+/// joined copy as a whole (it goes page by page, zeros for what cannot be
+/// read, as a single copy does).
 fn join_copies() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LVINUX_JOIN_COPIES").is_some_and(|v| v == "1"))
@@ -9225,12 +9276,39 @@ impl Host {
     }
 
     /// A new list, open for recording.
+    /// A direct host list (`new_list_for(false)`).
     pub(crate) fn new_list(&self) -> windows::core::Result<HostList> {
+        self.new_list_for(false)
+    }
+
+    /// Whether a list the title asks to be a compute list is made one: the
+    /// real queue is on and the device made it ([`Host::new_list_for`]);
+    /// `crate::list` asks the same of the pool.
+    pub(crate) fn compute_lists(&self) -> bool {
+        two_queues::real() && self.compute.is_some()
+    }
+
+    /// A host list of the type `compute` names, when the host has a compute
+    /// queue; without one it is made a direct list (a compute list runs only
+    /// on a compute queue, `D3D12_COMMAND_LIST_TYPE`), counted and said once.
+    pub(crate) fn new_list_for(&self, compute: bool) -> windows::core::Result<HostList> {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         let before = private_bytes();
-        let list = self.make_list();
+        let asked = compute;
+        let compute = compute && self.compute.is_some();
+        if asked && !compute && two_queues::real() {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::warn!(
+                    "the title's compute lists are made direct lists: this host has no compute queue \
+                     (LVINUX_ASYNC_QUEUE=compute); everything runs on the direct queue"
+                )
+            });
+            two_queues::lacking_queue();
+        }
+        let list = self.make_list(compute);
         LISTS[0].fetch_add(1, Ordering::Relaxed);
         // (May shrink while a list is made, on another thread's account:
         // added as it is, the sum is what counts.)
@@ -9272,18 +9350,15 @@ impl Host {
         }
     }
 
-    fn make_list(&self) -> windows::core::Result<HostList> {
+    fn make_list(&self, compute: bool) -> windows::core::Result<HostList> {
+        // (A list's type is its allocator's: `CreateCommandList` takes the
+        // allocator's type, and D3D12 runs a list only on a queue of its own
+        // type.)
+        let kind = allocator_kind(compute);
         // SAFETY: plain object creation.
         unsafe {
-            let allocator: ID3D12CommandAllocator = self
-                .device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-            let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(
-                0,
-                D3D12_COMMAND_LIST_TYPE_DIRECT,
-                &allocator,
-                None,
-            )?;
+            let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(kind)?;
+            let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(0, kind, &allocator, None)?;
             let prelude = Mutex::new(None);
             if !lazy_prelude() {
                 *prelude.lock().unwrap_or_else(|e| e.into_inner()) = self.make_prelude().map(|p| (p, now_ms()));
@@ -9317,6 +9392,8 @@ impl Host {
                 allocator: Mutex::new((allocator, now_ms())),
                 list7: list.cast::<ID3D12GraphicsCommandList7>().ok(),
                 list,
+                compute,
+                graphics: std::sync::atomic::AtomicBool::new(false),
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
                 shared_scratch: Mutex::new(Scratch::shared()),
@@ -9328,6 +9405,8 @@ impl Host {
                 has_barrier: std::sync::atomic::AtomicBool::new(false),
                 title: false,
                 prelude,
+                pass: Mutex::default(),
+                has_pass: std::sync::atomic::AtomicBool::new(false),
                 pipelines,
                 #[cfg(feature = "diagnostics")]
                 indirects,
@@ -9405,6 +9484,101 @@ impl Host {
         }
         drop(state);
         clock.sent.notify_one();
+    }
+
+    /// The queue a list of `engine` goes to (`None` compute: no compute
+    /// queue was made, so nothing is a compute list either).
+    fn engine_queue(&self, engine: two_queues::Engine) -> &ID3D12CommandQueue {
+        match engine {
+            two_queues::Engine::Compute => self.compute.as_ref().unwrap_or(&self.queue),
+            two_queues::Engine::Direct => &self.queue,
+        }
+    }
+
+    /// A submission's lists hand over from one queue to the other: `from`
+    /// signals the hand-over fence, `to` waits for it. A value of its own
+    /// each time, never the submission's (`Host::fence` keeps that one), so
+    /// one submission still completes at one value on the direct queue.
+    fn hand_over(&self, from: two_queues::Engine, to: two_queues::Engine) {
+        let Some((fence, next)) = &self.handoff else { return };
+        let value = next.fetch_add(1, Ordering::Relaxed) + 1;
+        // SAFETY: our queues and fence, both live; the lists are closed.
+        unsafe {
+            let _ = self.engine_queue(from).Signal(fence, value);
+            let _ = self.engine_queue(to).Wait(fence, value);
+        }
+        two_queues::handed_over();
+    }
+
+    /// Sends `lists[from..to]` for each `(from, to)` of `calls`, on the
+    /// queue each list's type names (`types`, one per list): the plan's
+    /// `wait` goes before the first list, each change of queue hands over on
+    /// `handoff`, and `signal` is signalled on the direct queue behind the
+    /// last list — after a hand-over to it when the last list is on the
+    /// compute queue, so the value means the whole submission. `awaits`: the
+    /// deferred fills, their direct waits already placed; a compute list at
+    /// the front has no direct list ahead, so they are waited for here too
+    /// (`two_queues::fills_wait_compute`).
+    fn send_routed(
+        &self,
+        lists: &[Option<ID3D12CommandList>],
+        route: &two_queues::Route,
+        calls: &[(usize, usize)],
+        wait: Option<(u64, two_queues::Why)>,
+        signal: Option<u64>,
+        awaits: &[PendingWait],
+    ) -> windows::core::Result<()> {
+        let mut current: Option<two_queues::Engine> = None;
+        let mut waited = false;
+        let fills_on_compute = two_queues::fills_wait_compute(route, calls);
+        for &(from, to) in calls {
+            for (engine, at, end) in route.within(from, to) {
+                if current.is_none() && fills_on_compute {
+                    // The fills were waited for on the direct queue; the
+                    // compute queue's first list has no direct list ahead of
+                    // it, so it waits here (`crate::host::PendingWait`).
+                    for fill in awaits {
+                        fill.wait_on(self.engine_queue(engine));
+                    }
+                }
+                if let Some((value, _)) = wait
+                    && !waited
+                {
+                    // SAFETY: our fence; the queue is live.
+                    unsafe {
+                        let _ = self.engine_queue(engine).Wait(&self.fence, value);
+                    }
+                    waited = true;
+                }
+                if let Some(prev) = current
+                    && prev != engine
+                {
+                    self.hand_over(prev, engine);
+                }
+                before_send(self.engine_queue(engine));
+                // SAFETY: closed lists; the queues are ours.
+                unsafe {
+                    self.engine_queue(engine).ExecuteCommandLists(&lists[at..end]);
+                }
+                current = Some(engine);
+            }
+        }
+        if let Some((value, _)) = wait
+            && !waited
+        {
+            // Nothing to run: the submission still comes behind the value,
+            // and its own signal must not go before it.
+            // SAFETY: our fence and queue.
+            unsafe {
+                let _ = self.queue.Wait(&self.fence, value);
+            }
+        }
+        let Some(value) = signal else { return Ok(()) };
+        if current == Some(two_queues::Engine::Compute) {
+            self.hand_over(two_queues::Engine::Compute, two_queues::Engine::Direct);
+        }
+        // SAFETY: our fence and queue.
+        unsafe { self.queue.Signal(&self.fence, value) }
     }
 
     /// Whether the host has what copies in the card's memory need (three
@@ -11278,6 +11452,8 @@ impl Host {
         let card = h.take.take().and_then(|take| self.card_record(take, None, h.flown));
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             h.lists.push(Some(check));
+            h.types.push(false);
+            h.graphics.push(false);
         }
         // The plan goes with its flight before the card can reach it.
         if let Some(card) = card {
@@ -11307,21 +11483,33 @@ impl Host {
         }
         split.part(15);
         stage.next("sending: the lists");
-        // When it runs on the card, for the timeline.
+        // When it runs on the card, for the timeline. With a compute list in
+        // the submission the two stamp lists are left out (`Host::submit`
+        // says why), and so are the span's.
         #[cfg(feature = "diagnostics")]
-        let stamp = stamps::take();
+        let stamp = stamps::take().filter(|_| !h.types.contains(&true));
         #[cfg(feature = "diagnostics")]
         if let Some((ahead, behind)) = stamp.and_then(stamps::lists) {
             h.lists.insert(0, Some(ahead));
+            h.types.insert(0, false);
+            h.graphics.insert(0, false);
             h.lists.push(Some(behind));
+            h.types.push(false);
+            h.graphics.push(false);
             h.firsts.iter_mut().for_each(|first| *first += 1);
         }
         #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
         #[cfg(feature = "diagnostics")]
-        if let Some([front, behind]) = self.span_lists(h.fence) {
+        if !h.types.contains(&true)
+            && let Some([front, behind]) = self.span_lists(h.fence)
+        {
             h.lists.insert(0, Some(front));
+            h.types.insert(0, false);
+            h.graphics.insert(0, false);
             h.lists.push(Some(behind));
+            h.types.push(false);
+            h.graphics.push(false);
             h.firsts.iter_mut().for_each(|first| *first += 1);
         }
         let mut cuts: Vec<usize> = h.parts.iter().filter_map(|&n| h.firsts.get(n).copied()).collect();
@@ -11332,28 +11520,37 @@ impl Host {
         // The fills `submit` took out of the deferred list, which
         // `run_deferred` skipped: learned pages done when the card gets here
         // ([`card_steps::put_off`]) and those made beside the submission
-        // ([`beside`]). Their waits go on the queue before the lists, here:
-        // every submission before this one — whose signal is the `put_off`
-        // card value — was sent already (published ones by this thread,
-        // others under the submission lock before this one was published),
-        // so the wait cannot stall the card before the signal it waits for.
-        if !h.put_off.is_empty() {
+        // ([`beside`]). Their waits go on the direct queue before the lists:
+        // every submission before this one (whose signal is the `put_off`
+        // card value) was sent already, so the wait cannot stall the card
+        // before the signal it waits for. A compute list at the front has no
+        // direct list ahead; `send_routed` puts the same waits there.
+        let put_off_wait = if h.put_off.is_empty() {
+            None
+        } else {
             let fills = std::mem::take(&mut h.put_off);
-            if let Some((fence, value)) = card_steps::put_off::send(&self.device, &self.fence, h.fence - 1, fills) {
+            let wait = card_steps::put_off::send(&self.device, &self.fence, h.fence - 1, fills);
+            if let Some((fence, value)) = &wait {
                 // SAFETY: a live fence its thread always signals.
-                let _ = unsafe { self.queue.Wait(&fence, value) };
+                let _ = unsafe { self.queue.Wait(fence, *value) };
             }
-        }
-        if !h.put_beside.is_empty() {
-            beside::send_fills(&self.device, &self.queue, std::mem::take(&mut h.put_beside));
-        }
+            wait.map(|(fence, value)| PendingWait::new(fence, value))
+        };
+        let fill_wait = if h.put_beside.is_empty() {
+            None
+        } else {
+            beside::send_fills(&self.device, &self.queue, std::mem::take(&mut h.put_beside))
+        };
         // `LVINUX_PARTS_ONE_CALL`: a wait for everything before at each place
         // a part begins, and the whole submission in one call (or, if a
         // barrier list cannot be made, one call per part as before).
         let inside = barriers_at(h.lists.len(), &cuts);
         PART_CALLS[CALLS_CUTS].fetch_add(inside.len() as u64, Ordering::Relaxed);
         let mut pooled = Vec::new();
-        let lists = if !inside.is_empty() && parts_in_one_call(self) {
+        // One call for the whole submission inserts barrier lists of the
+        // layer's (direct) between the title's: with a compute list among
+        // them the calls stay as they are, so each list keeps its queue.
+        let lists = if !inside.is_empty() && parts_in_one_call(self) && !h.types.contains(&true) {
             self.parts_in_one(h.lists, &inside, &mut pooled)
         } else {
             Err(h.lists)
@@ -11363,15 +11560,44 @@ impl Host {
         // drawing queue waits for them before its lists
         // (`LVINUX_HEAP_FEED=1`).
         #[cfg(feature = "diagnostics")]
-        if let Some(run) = h.feed.take() {
-            run.send(&self.queue);
+        let feed_wait = h.feed.take().and_then(|run| run.send(&self.queue));
+        // What a compute list at the front must come behind.
+        let mut awaits: Vec<PendingWait> = Vec::new();
+        if let Some(wait) = put_off_wait {
+            awaits.push(wait);
         }
+        if let Some(wait) = fill_wait {
+            awaits.push(wait);
+        }
+        #[cfg(feature = "diagnostics")]
+        if let Some(wait) = feed_wait {
+            awaits.push(wait);
+        }
+        // The route is computed for both shapes: even a submission with no
+        // compute list of the title's may wait on work the compute queue
+        // has and the card has not finished (`Host::place`).
+        let routed = two_queues::real() && self.compute.is_some();
+        let route = two_queues::route(
+            h.placed.unwrap_or_else(two_queues::Placed::direct),
+            &h.types,
+            &h.graphics,
+            self.compute.is_some(),
+            routed,
+        );
+        two_queues::sent(&route);
         // SAFETY: closed lists; the fence is ours, and its value was given
         // under the submission lock, in the order of this thread's sends.
-        let signalled = unsafe {
-            match &lists {
-                Ok(one) => {
-                    PART_CALLS[CALLS_BEHIND].fetch_add(inside.len() as u64, Ordering::Relaxed);
+        let signalled = match &lists {
+            Ok(one) => {
+                PART_CALLS[CALLS_BEHIND].fetch_add(inside.len() as u64, Ordering::Relaxed);
+                // (No compute list among these: `parts_in_one` is not used
+                // when one is.)
+                // SAFETY: closed lists; the fence is ours.
+                unsafe {
+                    // The wait that shape cannot carry in `send_routed`.
+                    if let Some((value, _)) = route.wait {
+                        let _ = self.queue.Wait(&self.fence, value);
+                    }
                     for (from, to) in queue_calls(one.len(), &[], true) {
                         PART_CALLS[CALLS_MADE].fetch_add(1, Ordering::Relaxed);
                         // Every list may be left out (`LVINUX_EMPTY_SUBMIT`):
@@ -11381,17 +11607,16 @@ impl Host {
                             self.queue.ExecuteCommandLists(&one[from..to]);
                         }
                     }
-                }
-                Err(lists) => {
-                    for (from, to) in queue_calls(lists.len(), &cuts, false) {
-                        PART_CALLS[CALLS_MADE].fetch_add(1, Ordering::Relaxed);
-                        if from < to {
-                            self.queue.ExecuteCommandLists(&lists[from..to]);
-                        }
-                    }
+                    self.queue.Signal(&self.fence, h.fence)
                 }
             }
-            self.queue.Signal(&self.fence, h.fence)
+            Err(lists) => {
+                let calls = queue_calls(lists.len(), &cuts, false);
+                for _ in &calls {
+                    PART_CALLS[CALLS_MADE].fetch_add(1, Ordering::Relaxed);
+                }
+                self.send_routed(lists, &route, &calls, route.wait, Some(h.fence), &awaits)
+            }
         };
         barriers_sent(pooled, h.fence);
         awake::sent(&self.device);
@@ -11861,6 +12086,14 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::Submissions, 1);
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
+        // The type of each list in `lists`: a compute list when the list is
+        // one (`HostList::compute`). Kept beside every insertion into
+        // `lists`, so the send can put each list on the queue D3D12 runs it
+        // on (`Host::send_routed`). Beside it, whether the list recorded
+        // graphics work a compute list cannot hold (`HostList::graphics_recorded`):
+        // such a list goes direct, whichever type it was made.
+        let mut types: Vec<bool> = Vec::with_capacity(2 * runs.len());
+        let mut graphics: Vec<bool> = Vec::with_capacity(2 * runs.len());
         // Where each run's lists start in `lists`.
         let mut firsts = Vec::with_capacity(runs.len());
         let split = Split::begin();
@@ -11953,6 +12186,11 @@ impl Host {
             // (None unless `LVINUX_PRELUDE_UPLOADS=1`.)
             let uploads = list.prelude_uploads(&mut batch);
             let plan = list.prepare_prelude(uploads, this_submission);
+            // A compute-typed list's deferred depth-plane passes: recorded
+            // here, once `prepare_prelude` has moved each texture's real
+            // state to what the list leaves, into a direct list of its own
+            // ([`HostList::record_plane_passes`]).
+            list.record_plane_passes();
             let untouched = empty_watch && plan.is_none() && list.untouched();
             let skip = untouched && empty_submit() && empty_submit_may_skip(list);
             if untouched {
@@ -11981,8 +12219,21 @@ impl Host {
                 && let Some(prelude) = prelude
             {
                 lists.push(Some(prelude));
+                types.push(false);
+                graphics.push(false);
             }
             lists.push(list.list.cast().ok());
+            types.push(list.compute);
+            graphics.push(list.graphics_recorded());
+            // The direct list a compute-typed run's deferred depth-plane
+            // passes were recorded into: inside the run's lists, sent just
+            // behind its own ([`pass_list_entry`]).
+            if let Some(pass) = list.pass_list() {
+                let (compute, graphics_work) = pass_list_entry();
+                lists.push(Some(pass));
+                types.push(compute);
+                graphics.push(graphics_work);
+            }
         }
         batch.fill();
         next("submit: the last refreshes");
@@ -12060,11 +12311,41 @@ impl Host {
         if let Some(own) = take.as_ref().and_then(|t| t.own.as_ref()) {
             own.copied();
         }
-        if let Some(probe) = probe {
+        // With the real queue the submission's value is given here, under
+        // the lock, before the plan is told where the submission goes: the
+        // plan's waits name host fence values, and every send path signals
+        // this one on the direct queue (behind the compute lists, if any).
+        let routed = two_queues::real() && self.compute.is_some();
+        if routed {
+            *submitted += 1;
+        }
+        let placed = if let Some(probe) = probe {
             let finished = FINISHED.load(Ordering::Acquire);
             let carded = card.is_some() || take.is_some();
-            two_queues::place(probe, this_submission, carded, own.is_some(), runs.len(), finished);
-        }
+            let routed = routed.then(|| {
+                // A compute list that recorded graphics work goes direct
+                // (`two_queues::route` decides the same for the send).
+                let engine = |i: usize| {
+                    if types.get(i).copied().unwrap_or(false) && !graphics.get(i).copied().unwrap_or(false) {
+                        two_queues::Engine::Compute
+                    } else {
+                        two_queues::Engine::Direct
+                    }
+                };
+                let first = engine(0);
+                // The compare behind the lists is a direct list, and the
+                // last one: the value is signalled after it.
+                let last = if carded {
+                    two_queues::Engine::Direct
+                } else {
+                    engine(types.len().saturating_sub(1))
+                };
+                (first, last, *submitted)
+            });
+            Some(two_queues::place(probe, this_submission, carded, own.is_some(), runs.len(), finished, routed))
+        } else {
+            None
+        };
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
         for (shadow, at, bytes) in batch.placed.drain(..) {
@@ -12072,12 +12353,17 @@ impl Host {
         }
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
+            types.push(false);
+            graphics.push(false);
         }
         split.part(4);
         if publish {
             // Its fence value now, under the lock: what is sent later, by
-            // any thread, signals a higher one.
-            *submitted += 1;
+            // any thread, signals a higher one. (With the real queue it was
+            // given above, before the plan.)
+            if !routed {
+                *submitted += 1;
+            }
             // What the card will copy out of a staging buffer: a later CPU write of one
             // waits for this value ([`StagingCopied`]).
             note_staging_copies(runs, *submitted);
@@ -12099,6 +12385,9 @@ impl Host {
                 number: this_submission,
                 fence: *submitted,
                 lists,
+                types,
+                graphics,
+                placed,
                 firsts,
                 parts,
                 take,
@@ -12136,23 +12425,37 @@ impl Host {
         split.part(15);
         let prepared = std::time::Instant::now();
         next("submit: sending");
-        // When it runs on the card, for the timeline.
+        // When it runs on the card, for the timeline. With a compute list in
+        // the submission the two stamp lists are left out: the one behind
+        // would be direct after compute work, which the plan does not order.
         #[cfg(feature = "diagnostics")]
-        let stamp = stamps::take();
+        let stamp = stamps::take().filter(|_| !types.contains(&true));
         #[cfg(feature = "diagnostics")]
         if let Some((ahead, behind)) = stamp.and_then(stamps::lists) {
             lists.insert(0, Some(ahead));
+            types.insert(0, false);
+            graphics.insert(0, false);
             lists.push(Some(behind));
+            types.push(false);
+            graphics.push(false);
             firsts.iter_mut().for_each(|first| *first += 1);
         }
         #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
         if late {
-            *submitted += 1;
+            if !routed {
+                *submitted += 1;
+            }
             #[cfg(feature = "diagnostics")]
-            if let Some([front, behind]) = self.span_lists(*submitted) {
+            if !types.contains(&true)
+                && let Some([front, behind]) = self.span_lists(*submitted)
+            {
                 lists.insert(0, Some(front));
+                types.insert(0, false);
+                graphics.insert(0, false);
                 lists.push(Some(behind));
+                types.push(false);
+                graphics.push(false);
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
             let mut cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
@@ -12162,35 +12465,55 @@ impl Host {
             cuts.dedup();
             // Fills on learned pages, done when the card gets here
             // ([`card_steps::put_off`]).
-            if let Some(fills) = own.as_ref().map(|own| own.put_off()).filter(|fills| !fills.is_empty())
-                && let Some((fence, value)) = card_steps::put_off::send(&self.device, &self.fence, *submitted - 1, fills)
-            {
+            let put_off_wait = own
+                .as_ref()
+                .map(|own| own.put_off())
+                .filter(|fills| !fills.is_empty())
+                .and_then(|fills| card_steps::put_off::send(&self.device, &self.fence, *submitted - 1, fills));
+            if let Some((fence, value)) = &put_off_wait {
                 // SAFETY: a live fence its thread always signals.
-                let _ = unsafe { self.queue.Wait(&fence, value) };
+                let _ = unsafe { self.queue.Wait(fence, *value) };
             }
-            if !put_beside.is_empty() {
-                beside::send(&self.device, &self.queue, runs, &put_beside);
-            }
+            let fill_wait = if put_beside.is_empty() {
+                None
+            } else {
+                beside::send(&self.device, &self.queue, runs, &put_beside)
+            };
             // The heap's feed run: its copies go up before the lists that
             // may read them (`LVINUX_HEAP_FEED=1`).
             #[cfg(feature = "diagnostics")]
-            if let Some(run) = feed_run.take() {
-                run.send(&self.queue);
+            let feed_wait = feed_run.take().and_then(|run| run.send(&self.queue));
+            #[cfg(not(feature = "diagnostics"))]
+            let feed_wait: Option<PendingWait> = None;
+            // What a compute list at the front must come behind.
+            let mut awaits: Vec<PendingWait> = Vec::new();
+            if let Some((fence, value)) = put_off_wait {
+                awaits.push(PendingWait::new(fence, value));
             }
-            // SAFETY: closed lists; the fence is ours.
-            let signalled = unsafe {
-                let mut from = 0;
-                for to in cuts.into_iter().chain([lists.len()]) {
-                    before_send(&self.queue);
-                    // Nothing to run when every list is left out; the signal
-                    // below still goes.
-                    if from < to {
-                        self.queue.ExecuteCommandLists(&lists[from..to]);
-                    }
-                    from = to;
-                }
-                self.queue.Signal(&self.fence, *submitted)
-            };
+            if let Some(wait) = fill_wait {
+                awaits.push(wait);
+            }
+            if let Some(wait) = feed_wait {
+                awaits.push(wait);
+            }
+            // Each list on the queue its type names; the value goes behind
+            // the last, on the direct queue. Nothing to run when every list
+            // is left out; the signal still goes.
+            let mut calls = Vec::with_capacity(cuts.len() + 1);
+            let mut from = 0;
+            for to in cuts.into_iter().chain([lists.len()]) {
+                calls.push((from, to));
+                from = to;
+            }
+            let route = two_queues::route(
+                placed.unwrap_or_else(two_queues::Placed::direct),
+                &types,
+                &graphics,
+                self.compute.is_some(),
+                routed,
+            );
+            two_queues::sent(&route);
+            let signalled = self.send_routed(&lists, &route, &calls, route.wait, Some(*submitted), &awaits);
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
@@ -12242,9 +12565,54 @@ impl Host {
         // The heap's feed run: its copies go up before the groups' lists
         // (`LVINUX_HEAP_FEED=1`).
         #[cfg(feature = "diagnostics")]
-        if let Some(run) = feed_run.take() {
-            run.send(&self.queue);
-        }
+        let feed_wait = feed_run.take().and_then(|run| run.send(&self.queue));
+        #[cfg(not(feature = "diagnostics"))]
+        let feed_wait: Option<PendingWait> = None;
+        if routed {
+            // The real second queue: one value for the submission (given
+            // above, before the plan), every list on the queue its type
+            // names, and one wait at the end for the whole of it.
+            let route = two_queues::route(
+                placed.unwrap_or_else(two_queues::Placed::direct),
+                &types,
+                &graphics,
+                self.compute.is_some(),
+                routed,
+            );
+            two_queues::sent(&route);
+            let started = std::time::Instant::now();
+            let awaits: Vec<PendingWait> = feed_wait.into_iter().collect();
+            if let Err(e) = self.send_routed(&lists, &route, &[(0, lists.len())], route.wait, Some(*submitted), &awaits) {
+                fail(format_args!("host submission could not be followed by a fence signal ({e})"));
+            }
+            self.card_sent();
+            #[cfg(feature = "diagnostics")]
+            crate::timeline::sent(sending, *submitted, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
+            working(false);
+            {
+                #[cfg(feature = "diagnostics")]
+                let _card = crate::timeline::card_wait(Some(*submitted));
+                // SAFETY: our fence and event; the value was signalled by
+                // `send_routed` above.
+                unsafe {
+                    wait_host_fence(&self.fence, *submitted, self.event, "host submission");
+                }
+            }
+            stood(started);
+            working(true);
+            // Timing is read after the one wait: every list of the
+            // submission has run by then, whichever queue it ran on.
+            #[cfg(feature = "diagnostics")]
+            if self::timing() {
+                // SAFETY: a plain query.
+                let frequency = unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1);
+                for run in runs {
+                    for (ms, op) in run.slowest(frequency, usize::MAX) {
+                        crate::copystat::command_took(&op, ms);
+                    }
+                }
+            }
+        } else {
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
             let started = std::time::Instant::now();
@@ -12294,6 +12662,7 @@ impl Host {
                 }
             }
             let _ = (i, started);
+        }
         }
         let _ = &firsts;
         // Each group was waited for above, so none can still be in the air; noted anyway so
@@ -12953,23 +13322,39 @@ impl HostList {
         scratch.chunks = spare_what_fits(chunks);
     }
 
-    /// Its prelude to [`PRELUDES`] (or gone, past [`PRELUDES_KEPT`]). Only
-    /// after the list's last submission finished.
+    /// Its prelude and pass lists to [`PRELUDES`] (or gone, past
+    /// [`PRELUDES_KEPT`]). Only after the list's last submission finished.
     pub(crate) fn give_prelude(&self) {
         if !prelude_pool() {
             return;
         }
-        let Some(prelude) = self.prelude.lock().unwrap_or_else(|e| e.into_inner()).take() else {
-            return;
-        };
-        let mut kept = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
-        if kept.len() < PRELUDES_KEPT {
-            kept.push(prelude);
-        } else {
-            drop(kept);
-            drop(prelude);
-            PRELUDES_ALIVE.fetch_sub(1, Ordering::Relaxed);
+        for held in [&self.prelude, &self.pass] {
+            let Some(prelude) = held.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+                continue;
+            };
+            let mut kept = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
+            if kept.len() < PRELUDES_KEPT {
+                kept.push(prelude);
+            } else {
+                drop(kept);
+                drop(prelude);
+                PRELUDES_ALIVE.fetch_sub(1, Ordering::Relaxed);
+            }
         }
+    }
+
+    /// The direct list a compute-typed list's deferred depth-plane passes
+    /// were recorded into ([`HostList::record_plane_passes`]), when there is
+    /// one: sent just behind the list itself ([`Host::submit`]).
+    fn pass_list(&self) -> Option<ID3D12CommandList> {
+        if !self.has_pass.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.pass
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|((_, list), _)| list.cast().ok())
     }
 
     /// Returns this list's read-back buffers straight to the pool. Call only
@@ -13024,6 +13409,8 @@ impl HostList {
         self.has_prelude_uploads.store(false, Ordering::Relaxed);
         self.has_twins.store(false, Ordering::Relaxed);
         self.has_barrier.store(false, Ordering::Relaxed);
+        self.graphics.store(false, Ordering::Relaxed);
+        self.has_pass.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -13085,7 +13472,7 @@ impl HostList {
             // skornuta, skornuta/lvinux-memory-stack 57fb136, GPL-3.0.)
             let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
             let (allocator, made) = &mut *allocator;
-            let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[0]);
+            let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[0], allocator_kind(self.compute));
             // SAFETY: the list is not executing; a fresh allocator is new
             // and empty.
             if !fresh && let Err(e) = unsafe { allocator.Reset() } {
@@ -13212,6 +13599,34 @@ impl HostList {
             || !self.states.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
+    /// A graphics-only command or a state no compute list may name was
+    /// recorded into this list: it cannot run on the compute queue
+    /// ([`crate::host::two_queues`]).
+    pub(crate) fn mark_graphics(&self) {
+        self.graphics.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether such a command or state went into this list since it was
+    /// made or reset; read when its submission is routed.
+    pub(crate) fn graphics_recorded(&self) -> bool {
+        self.graphics.load(Ordering::Relaxed)
+    }
+
+    /// The state this list may record for `wanted`: on a compute list only
+    /// its compute-legal part ([`crate::host::two_queues::compute_state`]);
+    /// [`None`] when it has none — the list is marked, and the caller keeps
+    /// `wanted`, legal on the direct queue it is sent on.
+    pub(crate) fn legal_on_list(&self, wanted: u32) -> Option<u32> {
+        if !self.compute {
+            return Some(wanted);
+        }
+        let legal = crate::host::two_queues::compute_state(wanted);
+        if legal.is_none() {
+            self.mark_graphics();
+        }
+        legal
+    }
+
     /// Moves a title texture's host copy to `wanted` (a host state) in this
     /// list: the host texture and the state it leaves, if that is a change.
     /// The list's first use of a texture records nothing: its prelude brings
@@ -13227,6 +13642,10 @@ impl HostList {
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
         let aliased = copy.aliased_rt.is_some().then(|| copy.clone());
         let wanted = legal_for(copy.flags(), wanted);
+        // A compute list may name only what it can run; a state with no
+        // compute-legal part marks the list and stays as it is for the
+        // direct queue it is then sent on.
+        let wanted = self.legal_on_list(wanted).unwrap_or(wanted);
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let out = match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
@@ -13267,6 +13686,10 @@ impl HostList {
     /// host copy (colour twins) and for the copies between the two.
     fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
         let wanted = legal_for(copy.flags(), wanted);
+        // As in `HostList::transition`: a compute list records what it may
+        // name; a state with no compute-legal part marks the list, and the
+        // requested state is kept for the direct queue it is sent on.
+        let wanted = self.legal_on_list(wanted).unwrap_or(wanted);
         self.changed_something();
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
@@ -13383,16 +13806,101 @@ impl HostList {
     fn pass_plane(
         &self,
         depth: &std::sync::Arc<crate::resource::HostTexture>,
-        twin: &crate::resource::Twin,
+        twin: &std::sync::Arc<crate::resource::Twin>,
     ) {
         const UNORDERED_ACCESS: u32 = 0x8;
         const DEPTH_WRITE: u32 = 0x10;
         const PIXEL_SHADER_RESOURCE: u32 = 0x80;
         let Some(plane) = &twin.plane else { return };
+        if self.compute {
+            // The pass draws a fullscreen triangle with the depth texture as
+            // its target and the plane as its source. What a list may record
+            // is fixed by its type — its allocator's — not by the queue it is
+            // sent on: routed direct, a compute list still refuses the draw
+            // and those states (`crate::host::two_queues`). So the pass is
+            // recorded into a direct list of its own at submission and sent
+            // just behind this one ([`HostList::record_plane_passes`]); here
+            // the list leaves the plane in unordered access, where that pass
+            // takes it, and `twins_to_depth` leaves the depth texture a
+            // shader resource.
+            self.settle(plane, UNORDERED_ACCESS);
+            self.deferred().plane_passes.push((depth.clone(), twin.clone()));
+            return;
+        }
         self.settle(depth, DEPTH_WRITE);
         self.settle(plane, PIXEL_SHADER_RESOURCE);
         record_plane_pass(&self.list, &depth.texture, &plane.texture, &twin.plane_views);
         self.settle(plane, UNORDERED_ACCESS);
+    }
+
+    /// Records the depth-plane passes a compute-typed list deferred
+    /// ([`HostList::pass_plane`]) into a direct list of its own, closed for
+    /// [`HostList::pass_list`] to send just behind the list. Called at
+    /// submission, after [`HostList::prepare_prelude`] has moved each
+    /// texture's real state to what the list leaves: the pass takes each
+    /// side from there — whatever the list's last commands made of it, a
+    /// depth target's write or a copy's destination included — draws, and
+    /// leaves it as it found it, so the states the submission's later lists
+    /// are compared against stay what the list's own steps recorded.
+    fn record_plane_passes(&self) {
+        const DEPTH_WRITE: u32 = 0x10;
+        const PIXEL_SHADER_RESOURCE: u32 = 0x80;
+        let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
+        let passes = std::mem::take(&mut self.deferred().plane_passes);
+        if passes.is_empty() {
+            return;
+        }
+        let mut held = self.pass.lock().unwrap_or_else(|e| e.into_inner());
+        if held.is_none() {
+            let kept = if prelude_pool() { PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).pop() } else { None };
+            *held = kept.or_else(|| host().and_then(|h| h.make_prelude()).map(|p| (p, now_ms())));
+        }
+        let Some(((allocator, list), made)) = held.as_mut() else {
+            fail(format_args!("no host list for a depth plane's pass"));
+        };
+        // (A pass list is a direct list: `Host::make_prelude`.)
+        let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[1], allocator_kind(false));
+        let (allocator, list) = (&*allocator, &*list);
+        // SAFETY: the pass list is not executing (every submission is waited
+        // for) and the textures are live; a fresh allocator is new and empty.
+        let recorded = unsafe {
+            (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| {
+                list.Reset(allocator, None)?;
+                for (depth, twin) in &passes {
+                    let Some(plane) = &twin.plane else { continue };
+                    let (of_depth, of_plane) = (
+                        depth.state.load(Ordering::Relaxed),
+                        plane.state.load(Ordering::Relaxed),
+                    );
+                    let mut up = Vec::with_capacity(2);
+                    if of_depth != DEPTH_WRITE {
+                        up.push(transition(&depth.texture, host_state(of_depth), host_state(DEPTH_WRITE)));
+                    }
+                    if of_plane != PIXEL_SHADER_RESOURCE {
+                        up.push(transition(&plane.texture, host_state(of_plane), host_state(PIXEL_SHADER_RESOURCE)));
+                    }
+                    if !up.is_empty() {
+                        crate::barstat::rb(list, &up);
+                    }
+                    record_plane_pass(list, &depth.texture, &plane.texture, &twin.plane_views);
+                    let mut down = Vec::with_capacity(2);
+                    if of_plane != PIXEL_SHADER_RESOURCE {
+                        down.push(transition(&plane.texture, host_state(PIXEL_SHADER_RESOURCE), host_state(of_plane)));
+                    }
+                    if of_depth != DEPTH_WRITE {
+                        down.push(transition(&depth.texture, host_state(DEPTH_WRITE), host_state(of_depth)));
+                    }
+                    if !down.is_empty() {
+                        crate::barstat::rb(list, &down);
+                    }
+                }
+                list.Close()
+            })
+        };
+        if let Err(e) = recorded {
+            fail(format_args!("a depth plane's pass list did not record ({e})"));
+        }
+        self.has_pass.store(true, Ordering::Relaxed);
     }
 
     /// Records the copy of a depth texture into its colour twin (`colour`)
@@ -13407,6 +13915,12 @@ impl HostList {
         const UNORDERED_ACCESS: u32 = 0x8;
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
+        if self.compute {
+            // The copy itself is a copy, but it is the depth twin's pass,
+            // written for the direct queue's draws: a compute list that
+            // touches a twin goes direct (`crate::host::two_queues`).
+            self.mark_graphics();
+        }
         let (from, to) = if colour {
             (depth, &twin.colour)
         } else {
@@ -13679,7 +14193,8 @@ impl HostList {
         // (`LVINUX_ALLOCATOR_TRIM=1`: an old allocator is taken anew here,
         // before the prelude records again; memory stack by skornuta,
         // skornuta/lvinux-memory-stack 57fb136, GPL-3.0.)
-        let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[1]);
+        // (A prelude is always a direct list: `Host::make_prelude`.)
+        let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[1], allocator_kind(false));
         let (allocator, list) = (&*allocator, &*list);
         // SAFETY: the prelude is not executing (every submission is waited
         // for); the textures are live. A fresh allocator is new and empty.
@@ -13798,7 +14313,8 @@ impl HostList {
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
                 && deferred.backs.is_empty()
-                && deferred.texture_backs.is_empty())
+                && deferred.texture_backs.is_empty()
+                && deferred.plane_passes.is_empty())
             {
                 return false;
             }
@@ -16744,18 +17260,14 @@ impl Host {
     /// A buffer of `size` bytes the card writes and we read (a read back),
     /// in the state copies into it need. One made before is given again when
     /// nobody else holds it: every holder keeps its buffer until the list
-    /// that copies into it has run (`defer_read_back`, `texback::Back`), so
-    /// a buffer only the pool holds is not in use. A capture showed about two
-    /// CreateCommittedResource calls a frame here.
-    /// Behind `LVINUX_READ_BACK_POOL=1`; off, a new buffer each time, as
-    /// before.
+    /// that copies into it has run (`defer_read_back`, `texback::Back`). A
+    /// capture showed about two CreateCommittedResource calls a frame here.
+    /// Behind `LVINUX_READ_BACK_POOL=1`; off, a new buffer each time.
     ///
-    /// Buffers up to 16 MiB were kept, 32 at most, never let go: in an
-    /// open world run 12 a frame were still made against 6 given
-    /// again, and the textures-read-back step of the lists' close was slow
-    /// for it. Now buffers up to
-    /// `LARGEST` are kept, up to `KEPT_BYTES` in all, and one nobody holds
-    /// makes room for a new size when the pool is full.
+    /// Buffers up to `LARGEST` are kept, up to `KEPT_BYTES` in all, and one
+    /// nobody holds makes room for a new size when the pool is full (up to
+    /// 16 MiB were kept, 32 at most, never let go: in an open world run 12 a
+    /// frame were still made against 6 given again).
     pub(crate) fn read_back_buffer(&self, size: u64) -> Option<ID3D12Resource> {
         /// Buffers up to this size are kept: up to 16 MiB rounded up to a
         /// power of two from 64 KiB, larger ones to a multiple of 8 MiB.
@@ -17102,14 +17614,9 @@ pub(crate) fn hdr_paper() -> Option<f32> {
 /// refusal must not be answered as enabled on a later query, because the
 /// host presents SDR then (`hdr::apply`'s refusal paths).
 ///
-/// A refusal is not replaced by a later "applied" on the same chain: once
-/// this chain refused the HDR10 pairing, the title is not told HDR is on
-/// until the chain is made again. `hdr::apply` no longer records a space a
-/// `SetColorSpace1` refused, but the answer must not rest on that: a chain
-/// that refused once is not believed again. The asks themselves are still
-/// retried every present. A chain made again is a new question:
-/// [`forget_hdr10`] runs when a [`Presenter`] is made and after
-/// `ResizeBuffers`.
+/// A refusal is not replaced by a later "applied" on the same chain, and the
+/// asks are still retried every present; a chain made again (a new
+/// [`Presenter`], `ResizeBuffers`) is a new question ([`forget_hdr10`]).
 static HDR10_ASK: AtomicU8 = AtomicU8::new(HDR10_UNKNOWN);
 const HDR10_UNKNOWN: u8 = 0;
 const HDR10_APPLIED: u8 = 1;
@@ -17182,24 +17689,25 @@ mod hdr_ask_tests {
 
 /// The swap chain's `Present` on a thread of its own.
 ///
-/// What was found (RTX 5090, native 4K, 2026-11-28): the NVIDIA driver lets `Present` return
-/// when the card has run the frame, not before. It sleeps in the call (1 to 10 ms, 7 ms on
-/// average with DLAA, 1.5 ms with DLSS Quality where the card has half the work), and the
-/// thread that prepares the submissions, which is what the frame waits for, stood still for as
-/// long: a frame was that thread's work plus the card's tail, and the card had nothing to run
-/// while the next frame's first submission was prepared. No setting of the driver's changes it
-/// (maximum pre-rendered frames 0, 1 or 3 in the profile), nor the swap chain's buffers (3),
-/// nor presents that may not tear, nor a window that covers the screen.
+/// What was found (RTX 5090, native 4K, 2026-11-28): the NVIDIA driver lets
+/// `Present` return when the card has run the frame, not before. It sleeps in
+/// the call (1 to 10 ms, 7 ms on average with DLAA, 1.5 ms with DLSS Quality
+/// where the card has half the work), and the thread that prepares the
+/// submissions stood still for as long: a frame was that thread's work plus
+/// the card's tail. No driver setting changes it (pre-rendered frames 0, 1 or
+/// 3; three buffers; presents that may not tear; a full-screen window).
 ///
-/// - `LVINUX_PRESENT_ASIDE=1`: the call alone is handed to the thread. No gain: the driver
-///   keeps its lock while it sleeps, and the preparing thread waits at its next call into it.
-/// - `LVINUX_PRESENT_QUEUE=1`: the swap chain is made on a queue of its own. The frame is
-///   drawn into a stand-in texture on the main queue; the thread has its queue wait (on the
-///   card: `ID3D12CommandQueue::Wait`) for that, copies the stand-in to the back buffer and
-///   presents. What the driver waits for is then that queue's.
+/// - `LVINUX_PRESENT_ASIDE=1`: the call alone is handed to the thread. No
+///   gain: the driver keeps its lock while it sleeps, and the preparing
+///   thread waits at its next call into it.
+/// - `LVINUX_PRESENT_QUEUE=1`: the swap chain is made on a queue of its own:
+///   the frame is drawn into a stand-in texture on the main queue, and the
+///   thread's queue waits (on the card) for that, copies the stand-in to the
+///   back buffer and presents. What the driver waits for is then that
+///   queue's.
 ///
-/// Either way the preparing thread waits for the present handed over last to have returned
-/// before it hands over the next (or changes the swap chain).
+/// Either way the preparing thread waits for the present handed over last to
+/// have returned before it hands over the next (or changes the swap chain).
 mod present_aside {
     use std::sync::{Condvar, Mutex, OnceLock};
 
@@ -17298,29 +17806,30 @@ mod present_aside {
         }
     }
 
-    /// `LVINUX_PACE=<n>`: every frame of the scene is shown for `n` refreshes of the display,
-    /// on the thread that presents; `LVINUX_PACE=auto`: for as few refreshes as the frames
+    /// `LVINUX_PACE=<n>`: every frame of the scene is shown for `n` refreshes
+    /// of the display; `LVINUX_PACE=auto`: for as few refreshes as the frames
     /// keep up with (0 or unset: each as soon as it is there).
     ///
-    /// Frames come out of the card at uneven times (an RTX 5090, 3840x2160: every 28.2 ms at
-    /// the median, 24.3 at the fifth percentile, 34.8 at the ninety-fifth), and a display
-    /// without variable refresh shows each for as many refreshes as that happens to take: at
-    /// 240 Hz five to nine of them, which reads as judder. With a pace the thread waits for
-    /// the card to have drawn the frame, then presents it right after the refresh `n` after
-    /// the one of the present before, with no tearing; a frame that is late is presented at
-    /// once and the count goes on from it. At 240 Hz 8 is 30 frames a second, 7 is 34.3 and
-    /// 6 is 40. The thread that submits waits for the present before (as without a pace), so
-    /// the title is held to that rate. Measured there, 100 s of the opening: with 8, 94 % of
-    /// the frames stayed for exactly 8 refreshes (33.1 to 33.7 ms from the fifth to the
-    /// ninety-fifth percentile); with 7, which the card does not quite keep up with, 69 %.
+    /// Frames come out of the card at uneven times (an RTX 5090, 3840x2160:
+    /// every 28.2 ms at the median, 24.3 at the fifth percentile, 34.8 at the
+    /// ninety-fifth), and a display without variable refresh shows each for
+    /// as many refreshes as that happens to take: at 240 Hz five to nine,
+    /// which reads as judder. With a pace the thread waits for the card to
+    /// have drawn the frame, then presents it right after the refresh `n`
+    /// after the one of the present before, with no tearing; a late frame is
+    /// presented at once and the count goes on from it (at 240 Hz 8 is 30
+    /// frames a second, 7 is 34.3, 6 is 40). Measured there, 100 s of the
+    /// opening: with 8, 94 % of the frames stayed for exactly 8 refreshes
+    /// (33.1 to 33.7 ms from the fifth to the ninety-fifth percentile); with
+    /// 7, which the card does not quite keep up with, 69 %.
     ///
-    /// `auto` starts at the count nearest 30 frames a second and looks every 192 frames: more
-    /// than a quarter of them late, one refresh more (the stutters at a change of scene are
-    /// fewer than that); now and then it tries one refresh fewer, keeps it if no more than a
-    /// sixth of the frames are late, and otherwise goes back and waits twice as long before
-    /// the next try. There (100 s of the opening each): 7 refreshes at DLSS Quality, 85 % of
-    /// the frames on the screen for exactly 7. Frames of fewer than 200 draws (menus,
-    /// loading) are not paced.
+    /// `auto` starts at the count nearest 30 frames a second and looks every
+    /// 192 frames: more than a quarter late means one refresh more (stutters
+    /// at a change of scene are fewer than that); now and then it tries one
+    /// fewer, keeps it if no more than a sixth of the frames are late, and
+    /// otherwise goes back and waits twice as long before the next try.
+    /// There (100 s of the opening each): 7 refreshes at DLSS Quality, 85 %
+    /// of the frames on the screen for exactly 7.
     fn pace_asked() -> i32 {
         static PACE: OnceLock<i32> = OnceLock::new();
         *PACE.get_or_init(|| match std::env::var("LVINUX_PACE").as_deref().map(str::trim) {
@@ -19464,23 +19973,18 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
 }
 
 impl Host {
-    /// The card's memory as the system accounts it to this process, in
-    /// bytes: the budget and the use of the card's own memory, then of the
-    /// PC's memory shared with the card (where the system moves what does
-    /// not fit on the card).
     /// How long between sweeps made behind flights ([`late_free_present`]).
     /// Each settles everything in the air first, and that frame took 36 to
-    /// 82 ms instead of ~31 on an RTX 5070 Ti: at every 1.5 s, the 0.7
-    /// frames a second over 50 ms that made the prison stutter; without
-    /// sweeps, none. So while memory is not pressed they come every
+    /// 82 ms instead of ~31 on an RTX 5070 Ti: at every 1.5 s, the 0.7 frames
+    /// a second over 50 ms that made the prison stutter; without sweeps,
+    /// none. So while memory is not pressed they come every
     /// `LVINUX_SWEEP_EVERY_MS` (15,000 by default; 1,500 as before), and
     /// every 1.5 s while it is: the PC's memory under the residency
-    /// thresholds ([`crate::residency::pressured`]) or the card's use (less
-    /// the texture pool's free part) at the line textures are made up to
-    /// ([`crate::resource::room_line`]): textures are held back for room
-    /// then, and the sweep is what lets idle ones go (at 97% of the budget
-    /// instead, ~150,000 slots were held back a 5 s line for a minute of the
-    /// cutscene). Looked at twice a second.
+    /// thresholds ([`crate::residency::pressured`]) or the card's use at the
+    /// line textures are made up to ([`crate::resource::room_line`]) -
+    /// textures are held back for room then, and the sweep is what lets idle
+    /// ones go (at 97% of the budget, ~150,000 slots were held back a 5 s
+    /// line for a minute of the cutscene). Looked at twice a second.
     fn sweep_every_ms(&self) -> u64 {
         const PRESSED_MS: u64 = 1500;
         static EVERY: OnceLock<u64> = OnceLock::new();
@@ -21678,6 +22182,30 @@ mod refresh_tests {
             sum_ms / measured,
             best_ms,
             clean_sum_ms / measured,
+        );
+    }
+}
+
+#[cfg(test)]
+mod pass_list_tests {
+    //! A compute-typed list's deferred depth-plane pass: recorded into a
+    //! direct list of its own (`HostList::record_plane_passes`), never into
+    //! the compute list it was deferred from — D3D12 fixes what a list may
+    //! record by its type (its allocator's), not by the queue it runs on.
+
+    use super::pass_list_entry;
+
+    /// The pass's entry in the submission's `types` and `graphics` is a
+    /// direct list, legal on the direct queue. Sabotage: make
+    /// `pass_list_entry` return `(true, false)` (or `(false, true)`) — the
+    /// pass list would be typed compute (or its legal work denied), and this
+    /// goes red.
+    #[test]
+    fn a_deferred_plane_pass_lands_in_a_direct_typed_list() {
+        assert_eq!(
+            pass_list_entry(),
+            (false, false),
+            "the pass records DrawInstanced and its targets: a compute list refuses them"
         );
     }
 }

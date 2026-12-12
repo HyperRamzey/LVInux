@@ -501,8 +501,11 @@ impl Run {
     /// the list on `drawing` itself, before the submission's lists, and
     /// retires its rooms and the list on a fence behind that run. Called
     /// right before the submission's `ExecuteCommandLists`, with nothing
-    /// sent to `drawing` in between.
-    pub(super) fn send(self, drawing: &ID3D12CommandQueue) {
+    /// sent to `drawing` in between. Returns the fence value the run lands
+    /// at: the `drawing` wait put here does not order a submission whose
+    /// first group is a compute list, so `Host::send_routed` repeats it
+    /// there.
+    pub(super) fn send(self, drawing: &ID3D12CommandQueue) -> Option<PendingWait> {
         let mut guard = feed_lock();
         let Some(feed) = guard.as_mut() else {
             fail(format_args!("the heap's feed: a run of copies with no feed (LVINUX_HEAP_FEED)"));
@@ -567,6 +570,12 @@ impl Run {
             let done = completed(feed);
             feed.free.retain(|kept| kept.after > done);
         }
+        let (fence, value) = if on_drawing {
+            (feed.drawn.clone(), after)
+        } else {
+            (feed.copied.clone(), after)
+        };
+        Some(PendingWait::new(fence, value))
     }
 }
 

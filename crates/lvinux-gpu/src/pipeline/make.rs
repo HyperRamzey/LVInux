@@ -21,16 +21,111 @@
 //! its end (run textures-d2, the first after a new translation; Belobug
 //! 18e57db8 found the same).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
+
+/// The making of one pipeline: the host pipeline once made and the lock that
+/// lets one build at a time. Every pending pipeline with the same key (the
+/// same shader stages and hashes and graphics state, the key `known.rs` books
+/// and `known-pipelines.bin` holds) shares one of these while it is alive
+/// (`LVINUX_COMPILE_DEDUP`): a second creation of a pipeline already being
+/// made waits on this lock and reuses the result instead of starting a second
+/// compile of the same description.
+struct Made {
+    made: OnceLock<Option<HostPipeline>>,
+    /// One build at a time: a build the memory guard put off leaves `made`
+    /// unset (so it is made again), which `OnceLock::get_or_init` alone cannot
+    /// do.
+    building: Mutex<()>,
+}
+
+// SAFETY: as [`Pending`]: D3D12 objects are free-threaded.
+unsafe impl Send for Made {}
+// SAFETY: as above.
+unsafe impl Sync for Made {}
+
+impl Made {
+    fn new() -> Arc<Made> {
+        Arc::new(Made { made: OnceLock::new(), building: Mutex::new(()) })
+    }
+
+    /// The host pipeline if it has been made (`Some(None)`: refused).
+    fn get(&self) -> Option<&Option<HostPipeline>> {
+        self.made.get()
+    }
+}
+
+/// Whether a creation of a pipeline whose key is already being made shares
+/// that build: on unless `LVINUX_COMPILE_DEDUP=0`, read once.
+///
+/// The title creates the same pipeline again and again: it described 84,000
+/// while drawing with some 2,000 (`pipeline/known.rs`), and every duplicate
+/// compile took a worker from the pipelines the first frames wanted. The
+/// fork measured 441 duplicate starts over a 22,882-pipeline world load
+/// before its dedup and 4 after (`origin/engine/v1`
+/// `crates/bogdy-gpu/src/pipeline/make.rs:2255-2274`, larp #4434); this tree had no
+/// equivalent before [`Made`]/[`made_for`].
+fn compile_dedup() -> bool {
+    let on = crate::toggled!("LVINUX_COMPILE_DEDUP");
+    static SAID: std::sync::Once = std::sync::Once::new();
+    if on {
+        SAID.call_once(|| {
+            tracing::info!("one host pipeline build per pipeline key, shared by every creation of it (LVINUX_COMPILE_DEDUP=0: one each)");
+        });
+    }
+    on
+}
+
+/// The [`Made`] of every pipeline key with a creation alive, by key (on with
+/// `LVINUX_COMPILE_DEDUP`): a second creation of the same pipeline finds the
+/// build in flight, or its result, and reuses it. Weak, so a key the title
+/// creates once leaves nothing behind.
+static MADE_BY_KEY: Mutex<Option<HashMap<String, Weak<Made>>>> = Mutex::new(None);
+
+/// Entries after which [`MADE_BY_KEY`] is swept of keys no creation is alive
+/// for; only at powers of two, so the sweep is amortised over the inserts.
+const MADE_SWEEP: usize = 1 << 14;
+
+/// The one [`Made`] for `key`, shared by every creation of the pipeline with
+/// that key while it is alive; a fresh one when `dedup` is off or the
+/// pipeline has no shaders (an empty description names nothing: those must
+/// not share one refusal).
+fn made_for(key: &str, shaders: usize, dedup: bool) -> Arc<Made> {
+    if !dedup || shaders == 0 {
+        return Made::new();
+    }
+    let mut map = MADE_BY_KEY.lock().unwrap_or_else(|e| e.into_inner());
+    let map = map.get_or_insert_with(HashMap::new);
+    if let Some(made) = map.get(key).and_then(Weak::upgrade) {
+        return made;
+    }
+    if sweep_due(map.len()) {
+        sweep_dead(map);
+    }
+    let made = Made::new();
+    map.insert(key.to_owned(), Arc::downgrade(&made));
+    made
+}
+
+/// Whether the sweep of [`MADE_BY_KEY`]'s dead entries runs at this many
+/// entries: at powers of two from [`MADE_SWEEP`] on, so the sweep is
+/// amortised over the inserts.
+fn sweep_due(len: usize) -> bool {
+    len >= MADE_SWEEP && len.is_power_of_two()
+}
+
+/// Drops the keys no creation is alive for from [`MADE_BY_KEY`].
+fn sweep_dead(map: &mut HashMap<String, Weak<Made>>) {
+    map.retain(|_, made| made.strong_count() > 0);
+}
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
@@ -44,7 +139,6 @@ pub(crate) struct Pending {
     /// A compute one taken by a worker from [`Queue::early`] or
     /// [`Queue::slow`] while [`compute_kept`] is on.
     was_early_compute: AtomicBool,
-    made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     key: String,
@@ -69,10 +163,9 @@ pub(crate) struct Pending {
     /// draws are waiting for it this moment ([`boost`]).
     maker: AtomicU64,
     waiters: AtomicU32,
-    /// One build at a time: a build the memory guard put off leaves `made`
-    /// unset (so it is made again), which `OnceLock::get_or_init` alone cannot
-    /// do.
-    building: Mutex<()>,
+    /// The host pipeline once made, shared with every pending pipeline with
+    /// its key ([`Made`], `LVINUX_COMPILE_DEDUP`).
+    made: Arc<Made>,
     /// Until when (`crate::host::now_ms`) a compile put off for the PC's low
     /// memory is not tried again.
     retry_at: AtomicU64,
@@ -344,12 +437,26 @@ impl Pending {
         graphics: Option<Box<GraphicsState>>,
         dead_rt: DeadRtPolicy,
     ) -> Pending {
+        Self::new_parts(shaders, graphics, dead_rt, compile_dedup())
+    }
+
+    /// [`Pending::new_with`] with the compile dedup given, so a test picks
+    /// either side without the process environment (`LVINUX_COMPILE_DEDUP`);
+    /// the key is computed here, before [`made_for`] looks it up.
+    fn new_parts(
+        shaders: Vec<Arc<Shader>>,
+        graphics: Option<Box<GraphicsState>>,
+        dead_rt: DeadRtPolicy,
+        dedup: bool,
+    ) -> Pending {
         let mut key = blake3::Hasher::new();
         for s in &shaders {
             key.update(s.stage.as_bytes());
             key.update(s.hash.as_bytes());
         }
         key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
+        let key = key.finalize().to_hex()[..32].to_owned();
+        let made = made_for(&key, shaders.len(), dedup);
         let scene_input = scene_input(&shaders);
         let screen = (graphics.as_ref().is_some_and(|g| g.screen_pass())
             && shaders.iter().all(|s| s.stage != "mesh"))
@@ -379,12 +486,11 @@ impl Pending {
             screen_dropped: AtomicU64::new(u64::MAX),
             dropped_draws: AtomicU64::new(0),
             ran_out: AtomicBool::new(false),
-            made: OnceLock::new(),
-            key: key.finalize().to_hex()[..32].to_owned(),
+            made,
+            key,
             used: AtomicBool::new(false),
             maker: AtomicU64::new(0),
             waiters: AtomicU32::new(0),
-            building: Mutex::new(()),
             retry_at: AtomicU64::new(0),
             driver_oom: AtomicBool::new(false),
         }
@@ -417,7 +523,9 @@ impl Pending {
 
     fn make_with(&self, build: impl FnOnce(&mut bool) -> Option<HostPipeline>) {
         {
-            let _one = self.building.lock().unwrap_or_else(|e| e.into_inner());
+            // The lock is the shared [`Made`]'s: a second creation of the same
+            // pipeline waits here for the first build and reuses its result.
+            let _one = self.made.building.lock().unwrap_or_else(|e| e.into_inner());
             if self.made.get().is_none() && self.retry_blocked() {
                 // A queued worker or synchronous caller may arrive after another
                 // has deferred this same object. Release the queue entry as well.
@@ -441,7 +549,7 @@ impl Pending {
                         (None, false)
                     }
                 };
-                if !settle(&self.made, built, deferred) && self.made.get().is_none() {
+                if !settle(&self.made.made, built, deferred) && self.made.get().is_none() {
                     self.defer(driver_oom);
                 }
             }
@@ -692,6 +800,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     // on the next launch, even if this run never got to use it.
     if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
         super::library::note_used(&p.key);
+        retain(p);
     }
     if p.made.get().is_none() {
         let frame = crate::frame::current();
@@ -768,6 +877,7 @@ pub(crate) fn made_or_start(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
         super::library::note_used(&p.key);
+        retain(p);
     }
     match p.made.get() {
         Some(made) => made.as_ref(),
@@ -920,6 +1030,17 @@ fn prefetch_on() -> bool {
 /// title created them first: one for each key, kept for the run.
 static PREFETCHED: Mutex<Option<std::collections::HashMap<String, Arc<Pending>>>> = Mutex::new(None);
 
+/// Keeps a prewarmed variant alive after its queue entry is made: the
+/// worker's `Arc` was otherwise the last strong one, so the [`Pending`] and
+/// its [`Made`] died and [`MADE_BY_KEY`] kept only a dead `Weak`. A masked
+/// draw after the book's window ([`book_active`]) then opened a fresh `Made`
+/// and compiled the variant again — the pop `LVINUX_QUAD_PREWARM` exists to
+/// remove — while only the driver's blob was saved by the library.
+fn hold_prewarmed(p: &Arc<Pending>) {
+    let mut map = PREFETCHED.lock().unwrap_or_else(|e| e.into_inner());
+    map.get_or_insert_with(HashMap::new).entry(p.key.clone()).or_insert_with(|| p.clone());
+}
+
 /// The pending pipeline for a title pipeline just described: the one made
 /// ready for its key if there is one (it may be made already), else `p`.
 ///
@@ -928,45 +1049,67 @@ static PREFETCHED: Mutex<Option<std::collections::HashMap<String, Arc<Pending>>>
 /// library then, at 0.2 s each while the title's threads run, 150 were still
 /// queued at that frame and the world came in at 3 to 15 fps for 30 to 45 s
 /// (RTX 3060). Started from the book at the title's first pipeline, they
-/// are loaded during the logos and the menu.
+/// are loaded during the logos and the menu. The map is also where a
+/// pipeline first used while the early book is active is kept
+/// (`LVINUX_KEEP_WORLD_PSOS`, [`retain`]): a recreation of it gets the one
+/// already made instead of making it again.
 pub(crate) fn adopt(p: Pending) -> Arc<Pending> {
+    let mut map = PREFETCHED.lock().unwrap_or_else(|e| e.into_inner());
+    let map = map.get_or_insert_with(HashMap::new);
+    if let Some(kept) = map.get(&p.key) {
+        return kept.clone();
+    }
     if !prefetch_on() || !super::library::wanted_early(&p.key) {
         return Arc::new(p);
     }
-    let mut map = PREFETCHED.lock().unwrap_or_else(|e| e.into_inner());
-    map.get_or_insert_default().entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone()
+    map.entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone()
 }
 
-/// At the title's first pipeline: the early list's pipelines are described
-/// from the book and started (once, on a thread of their own).
+/// At the title's first pipeline: the early book's window opens
+/// ([`book_active`]), and the early list's pipelines are described from the
+/// book and started (once, on a thread of their own).
 fn prefetch() {
     static ONCE: std::sync::Once = std::sync::Once::new();
-    if !prefetch_on() {
-        return;
-    }
     ONCE.call_once(|| {
+        EARLY_BOOK.store(true, Ordering::Relaxed);
+        if !prefetch_on() {
+            return;
+        }
         let Some(dir) = super::library::folder() else { return };
-        let _ = std::thread::Builder::new().name("lvinux-pipeline-prefetch".into()).spawn(move || {
+        let spawned = std::thread::Builder::new().name("lvinux-pipeline-prefetch".into()).spawn(move || {
             let began = Instant::now();
             let wanted = super::library::early_keys();
             let recipes = super::known::recipes(&dir, &wanted);
             let described = recipes.len();
             let mut started = 0;
-            for (shaders, graphics) in recipes {
-                let p = adopt(Pending::new(shaders, graphics));
+            let mut variants = 0;
+            for (shaders, graphics) in &recipes {
+                let p = adopt(Pending::new(shaders.clone(), graphics.clone()));
                 if p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED && p.made.get().is_none() {
                     started += 1;
                 }
                 early_start(&p);
+                if let Some((shaders, graphics)) = quad_variant_on(&p) {
+                    let masked = Arc::new(Pending::new(shaders, graphics));
+                    if prewarm_start(&masked) {
+                        // The queue's `Arc` dies with the entry once it is made.
+                        hold_prewarmed(&masked);
+                        variants += 1;
+                    }
+                }
             }
             tracing::info!(
                 wanted = wanted.len(),
                 described,
                 started,
+                quad_mask_variants = variants,
                 ms = began.elapsed().as_millis() as u64,
                 "the early list's pipelines started from the book (LVINUX_PIPELINE_PREFETCH=0: not)"
             );
         });
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "no thread to start the early list's pipelines");
+        }
     });
 }
 
@@ -988,6 +1131,184 @@ fn early_start(p: &Arc<Pending>) {
         start(p, if p.scene_input { REQUESTED } else { EARLY });
     }
 }
+
+/// Whether the early book's window is open: the title's load, from its first
+/// pipeline creation (the book starts, [`prefetch`]) to the first frame of
+/// the world. `crate::world_since` is that frame (500 draws or more, the
+/// same line `LVINUX_CAPTURE_WORLD` uses); the fork ended its window when
+/// its render phases were built (`PHASES_DONE`, `origin/engine/v1`
+/// `crates/bogdy-gpu/src/pipeline/make.rs:1690`). `LVINUX_QUAD_PREWARM` and
+/// `LVINUX_KEEP_WORLD_PSOS` act while it is open.
+fn book_active() -> bool {
+    EARLY_BOOK.load(Ordering::Relaxed) && crate::world_since().is_none()
+}
+
+/// Opened at the title's first pipeline creation ([`prefetch`]).
+static EARLY_BOOK: AtomicBool = AtomicBool::new(false);
+
+/// Whether a pipeline with this graphics state can take the console's quad
+/// sample mask: depth-tested, depth format 20, triangles, one sample (larp
+/// PR #970; `origin/engine/v1` `crates/bogdy-gpu/src/pipeline/host.rs:161`). Every
+/// quad mask variant seen in a catalog was of such a pipeline.
+fn takes_quad_mask(g: &GraphicsState) -> bool {
+    g.depth.DepthEnable.as_bool() && g.depth_format.0 == 20 && g.topology.0 == 3 && g.samples.Count == 1
+}
+
+/// `LVINUX_QUAD_PREWARM=1`: the quad mask variant of every pipeline the
+/// title creates while the early book is active (and of every pipeline the
+/// book names, [`prefetch`]) is made ahead of its first masked draw.
+///
+/// The title's dithered fade-ins draw under the console's quad sample mask
+/// through a variant of the pixel program ([`super::host_pipeline_masked`]);
+/// made on first use, a variant was compiled in world 3 to 6 s each and the
+/// object was drawn whole meanwhile, a pop instead of a fade (larp PR #970).
+/// Off by default: it costs the load the compiles and the blobs of variants
+/// the run may never draw with.
+fn quad_prewarm() -> bool {
+    let on = crate::asked_for!("LVINUX_QUAD_PREWARM");
+    static SAID: std::sync::Once = std::sync::Once::new();
+    if on {
+        SAID.call_once(|| {
+            tracing::info!(
+                "quad mask variants of depth-tested triangle pipelines are made with their pipelines (LVINUX_QUAD_PREWARM)"
+            );
+        });
+    }
+    on
+}
+
+/// What the quad mask variant of a pipeline with `shaders` and `graphics` is
+/// made from: our variant's description ([`super::host_pipeline_masked`],
+/// unchanged: the pixel stage's masked twin in its place, the same graphics
+/// state), or `None` when there is no pixel stage or the pipeline cannot
+/// take the mask ([`takes_quad_mask`]).
+fn quad_variant(
+    shaders: &[Arc<Shader>],
+    graphics: Option<&GraphicsState>,
+) -> Option<(Vec<Arc<Shader>>, Option<Box<GraphicsState>>)> {
+    let g = graphics?;
+    if !takes_quad_mask(g) {
+        return None;
+    }
+    let ps = shaders.iter().position(|s| s.stage == "pixel")?;
+    let mut variant = shaders.to_vec();
+    variant[ps] = variant[ps].masked();
+    Some((variant, Some(Box::new(g.clone()))))
+}
+
+/// [`quad_variant`] while `LVINUX_QUAD_PREWARM=1` and the early book is
+/// active ([`book_active`]): the pipelines of the title's load, not those of
+/// the world's play.
+pub(crate) fn quad_variant_on(p: &Pending) -> Option<(Vec<Arc<Shader>>, Option<Box<GraphicsState>>)> {
+    quad_variant_on_with(p, quad_prewarm() && book_active())
+}
+
+/// [`quad_variant_on`] with the switch and the book given, so a test picks
+/// either side without the process environment. A base pipeline left out on
+/// purpose never gets a variant: its masked twin's hash (`{hash}-mask`)
+/// matches no leave-out list, so the variant would compile and a sample-mask
+/// draw would use the pipeline the run excluded.
+fn quad_variant_on_with(
+    p: &Pending,
+    on: bool,
+) -> Option<(Vec<Arc<Shader>>, Option<Box<GraphicsState>>)> {
+    if on && p.left_out.is_none() {
+        quad_variant(&p.shaders, p.graphics.as_deref())
+    } else {
+        None
+    }
+}
+
+/// Queues a quad mask variant described ahead of its use ([`quad_variant`]),
+/// or made with its pipeline (`super::hand_out`); whether it was new to the
+/// queue.
+pub(crate) fn prewarm_start(p: &Arc<Pending>) -> bool {
+    if p.left_out.is_some() || p.shaders.is_empty() || p.made.get().is_some() {
+        return false;
+    }
+    let new = p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED;
+    if new {
+        let n = QUAD_PREWARMED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::info!(queued = n, "quad mask variants queued ahead of their first masked draw (LVINUX_QUAD_PREWARM)");
+        }
+    }
+    start(p, EARLY);
+    new
+}
+
+/// Quad mask variants queued ahead of use.
+static QUAD_PREWARMED: AtomicU64 = AtomicU64::new(0);
+
+/// `LVINUX_KEEP_WORLD_PSOS=1`: a host pipeline first used while the early
+/// book is active is kept in [`PREFETCHED`] for the run, so the world's
+/// frames do not make it again at their draws once the title releases and
+/// recreates it (the fork's `Pending::world`, larp PR #967). Off by default:
+/// it keeps the load's pipelines, and their blobs' memory, for the run.
+fn keep_world_psos() -> bool {
+    let on = crate::asked_for!("LVINUX_KEEP_WORLD_PSOS");
+    static SAID: std::sync::Once = std::sync::Once::new();
+    if on {
+        SAID.call_once(|| {
+            tracing::info!("host pipelines first used while the early book is active are kept for the run (LVINUX_KEEP_WORLD_PSOS)");
+        });
+    }
+    on
+}
+
+/// Whether `p`, first used while the early book is active (`book`) with
+/// `LVINUX_KEEP_WORLD_PSOS` on (`keep`), is kept: a graphics pipeline of the
+/// load, not a compute program (the fork kept `!computes()` ones only; the
+/// long ray-tracing computes are made when their dispatches ask).
+fn world_kept(p: &Pending, keep: bool, book: bool) -> bool {
+    keep && book && p.left_out.is_none() && !p.compute() && !p.shaders.is_empty()
+}
+
+/// Keeps `p` in [`PREFETCHED`] if [`world_kept`] says so; whether it was
+/// newly kept.
+fn retain_with(p: &Arc<Pending>, keep: bool, book: bool) -> bool {
+    if !world_kept(p, keep, book) {
+        return false;
+    }
+    let mut map = PREFETCHED.lock().unwrap_or_else(|e| e.into_inner());
+    let map = map.get_or_insert_with(HashMap::new);
+    if map.contains_key(&p.key) {
+        return false;
+    }
+    map.insert(p.key.clone(), p.clone());
+    let n = WORLD_KEPT.fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::info!(kept = n, "host pipelines of the load kept for the run (LVINUX_KEEP_WORLD_PSOS)");
+    }
+    true
+}
+
+/// The switches [`retain`] consults. In a test the thread's choice wins, so
+/// the wiring is pinned without the process environment (the switches are
+/// read once per process).
+fn retain_switches() -> (bool, bool) {
+    #[cfg(test)]
+    if let Some(choice) = TEST_RETAIN_SWITCHES.with(std::cell::Cell::get) {
+        return choice;
+    }
+    (keep_world_psos(), book_active())
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// What [`retain_switches`] answers on this thread; `None`: the switches.
+    static TEST_RETAIN_SWITCHES: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+/// [`retain_with`] over the switches: a pipeline first used while the early
+/// book is active is kept for the run (larp PR #967).
+fn retain(p: &Arc<Pending>) {
+    let (keep, book) = retain_switches();
+    retain_with(p, keep, book);
+}
+
+/// Host pipelines of the load kept by [`retain_with`].
+static WORLD_KEPT: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the frame's budget is one for all threads together: a thread
 /// that waits takes what is left of it and gives back what it did not
@@ -3024,5 +3345,319 @@ mod tests {
             default_off,
         );
         assert_eq!(rt_skin_default.left_out, None);
+    }
+
+    /// Two creations of one pipeline (the title describes the same one again
+    /// while the first is being made) share one build: the second waits for
+    /// the first and gets its result, and neither is lost
+    /// (`LVINUX_COMPILE_DEDUP`).
+    #[test]
+    fn a_second_creation_of_a_pipeline_being_made_shares_the_one_build() {
+        let shaders = || vec![a_shader("vertex", "0123456789abcde1"), a_shader("pixel", "0123456789abcde2")];
+        let a = Arc::new(Pending::new_parts(shaders(), None, DeadRtPolicy::current(), true));
+        let b = Arc::new(Pending::new_parts(shaders(), None, DeadRtPolicy::current(), true));
+        assert!(Arc::ptr_eq(&a.made, &b.made), "one Made for the key while both creations are alive");
+        let builds = AtomicUsize::new(0);
+        {
+            let builds = &builds;
+            std::thread::scope(|threads| {
+                let (in_build, building) = std::sync::mpsc::channel::<()>();
+                let (release, may_finish) = std::sync::mpsc::channel::<()>();
+                let a = Arc::clone(&a);
+                let first = threads.spawn(move || {
+                    a.make_with(|_| {
+                        builds.fetch_add(1, Ordering::Relaxed);
+                        let _ = in_build.send(());
+                        let _ = may_finish.recv_timeout(Duration::from_secs(10));
+                        None
+                    });
+                });
+                building.recv_timeout(Duration::from_secs(10)).expect("the first build starts");
+                let b = Arc::clone(&b);
+                let second = threads.spawn(move || {
+                    b.make_with(|_| {
+                        builds.fetch_add(1, Ordering::Relaxed);
+                        None
+                    });
+                });
+                // Give the second creation a window to start a duplicate while
+                // the first is still making the pipeline (bounded; nothing may
+                // sleep here). Under the dedup it is blocked on the shared
+                // build lock, so the count stays 1.
+                let deadline = Instant::now() + Duration::from_millis(250);
+                while builds.load(Ordering::Relaxed) == 1 && Instant::now() < deadline {
+                    std::thread::yield_now();
+                }
+                let duplicate = builds.load(Ordering::Relaxed) > 1;
+                let _ = release.send(());
+                first.join().expect("the first build finishes");
+                second.join().expect("the second creation returns");
+                assert!(!duplicate, "a duplicate build started while the first was making the pipeline");
+            });
+        }
+        assert_eq!(builds.load(Ordering::Relaxed), 1, "one build for both creations");
+        assert!(matches!(a.made.get(), Some(None)), "the first creation has its result");
+        assert!(matches!(b.made.get(), Some(None)), "and so does the second");
+    }
+
+    /// A first build the memory guard put off is not recorded; the second
+    /// creation of the same pipeline gets its own compile, as it would have
+    /// without the dedup (no lost pipeline; `LVINUX_COMPILE_DEDUP`).
+    #[test]
+    fn a_deferred_first_build_leaves_the_second_creation_its_own_compile() {
+        let shaders = || vec![a_shader("vertex", "0123456789abcde3"), a_shader("pixel", "0123456789abcde4")];
+        let a = Arc::new(Pending::new_parts(shaders(), None, DeadRtPolicy::current(), true));
+        let b = Arc::new(Pending::new_parts(shaders(), None, DeadRtPolicy::current(), true));
+        assert!(Arc::ptr_eq(&a.made, &b.made), "one Made for the key");
+        a.make_with(|_| {
+            crate::memguard::refuse_compile("a test", crate::memguard::Verdict::Commit, None);
+            None
+        });
+        assert!(a.made.get().is_none(), "a compile the guard put off is not recorded");
+        assert!(a.retry_waits(), "the first creation pauses before trying again");
+        assert!(!crate::memguard::deferred(), "the thread's flag is taken");
+        let mut ran = false;
+        b.make_with(|_| {
+            ran = true;
+            None
+        });
+        assert!(ran, "the second creation gets its own compile, not the first's deferral");
+        assert!(matches!(b.made.get(), Some(None)), "and its result is kept");
+    }
+
+    /// `LVINUX_COMPILE_DEDUP=0`: every creation builds its own. An empty
+    /// description names nothing and is never shared, so stream-created
+    /// empty pipelines (and tests) cannot share one refusal.
+    #[test]
+    fn the_dedup_switch_off_gives_each_creation_its_own_build() {
+        let shaders = || vec![a_shader("vertex", "0123456789abcde5"), a_shader("pixel", "0123456789abcde6")];
+        let off = || Pending::new_parts(shaders(), None, DeadRtPolicy::current(), false);
+        let (a, b) = (off(), off());
+        assert!(!Arc::ptr_eq(&a.made, &b.made), "off: one build each");
+        let on = || Pending::new_parts(shaders(), None, DeadRtPolicy::current(), true);
+        let (c, d) = (on(), on());
+        assert!(Arc::ptr_eq(&c.made, &d.made), "on: one build for the key");
+        let (e, f) = (
+            Pending::new_parts(Vec::new(), None, DeadRtPolicy::current(), true),
+            Pending::new_parts(Vec::new(), None, DeadRtPolicy::current(), true),
+        );
+        assert!(!Arc::ptr_eq(&e.made, &f.made), "an empty description is never shared");
+    }
+
+    /// A pipeline takes the console's quad sample mask when it is
+    /// depth-tested with depth format 20, triangles, one sample (the fork's
+    /// `GraphicsState::takes_quad_mask`, `origin/engine/v1`
+    /// `crates/bogdy-gpu/src/pipeline/host.rs:161`; larp PR #970).
+    #[test]
+    fn the_quad_mask_predicate_takes_depth_tested_single_sample_triangles() {
+        let eligible = || {
+            use windows::Win32::Graphics::Direct3D12::D3D12_PRIMITIVE_TOPOLOGY_TYPE;
+            GraphicsState {
+                depth_format: DXGI_FORMAT(20),
+                topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE(3),
+                ..GraphicsState::default()
+            }
+        };
+        assert!(takes_quad_mask(&eligible()));
+        assert!(!takes_quad_mask(&GraphicsState::default()), "topology undefined and no depth format");
+        let mut g = eligible();
+        g.depth.DepthEnable = false.into();
+        assert!(!takes_quad_mask(&g), "depth test off");
+        let mut g = eligible();
+        g.depth_format = DXGI_FORMAT(40);
+        assert!(!takes_quad_mask(&g), "another depth format");
+        g.depth_format = DXGI_FORMAT(0);
+        assert!(!takes_quad_mask(&g), "no depth format");
+        for topology in [0, 1, 2, 4] {
+            let mut g = eligible();
+            g.topology.0 = topology;
+            assert!(!takes_quad_mask(&g), "topology type {topology}");
+        }
+        for count in [2, 4, 8] {
+            let mut g = eligible();
+            g.samples.Count = count;
+            assert!(!takes_quad_mask(&g), "{count} samples");
+        }
+    }
+
+    /// The quad mask variants a book of recipes prewarms: one per
+    /// depth-tested triangle pipeline with a pixel stage, its pixel shader
+    /// our masked twin; none for another graphics state, a compute program or
+    /// a pipeline without a pixel stage; and none with the switch off
+    /// (`LVINUX_QUAD_PREWARM`, `quad_variant_on_with`).
+    #[test]
+    fn quad_prewarm_takes_the_book_s_depth_tested_triangles() {
+        let eligible = || {
+            use windows::Win32::Graphics::Direct3D12::D3D12_PRIMITIVE_TOPOLOGY_TYPE;
+            GraphicsState {
+                depth_format: DXGI_FORMAT(20),
+                topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE(3),
+                ..GraphicsState::default()
+            }
+        };
+        let recipe = |vs: &'static str, ps: &'static str, g: Option<GraphicsState>| {
+            (vec![a_shader("vertex", vs), a_shader("pixel", ps)], g.map(Box::new))
+        };
+        let book = [
+            recipe("0123456789abcde7", "0123456789abcde8", Some(eligible())),
+            recipe("0123456789abcde9", "0123456789abcdea", Some(GraphicsState::default())),
+            (vec![a_shader("compute", "0123456789abcdef")], Some(Box::new(eligible()))),
+            (vec![a_shader("vertex", "0123456789abcdf0")], Some(Box::new(eligible()))),
+        ];
+        let variants: Vec<_> = book.iter().filter_map(|(s, g)| quad_variant(s, g.as_deref())).collect();
+        assert_eq!(variants.len(), 1, "only the depth-tested triangle pipeline with a pixel stage");
+        let (shaders, graphics) = &variants[0];
+        assert_eq!(shaders.len(), 2);
+        assert_eq!(shaders[1].hash, "0123456789abcde8-mask", "the pixel stage's masked twin, our variant");
+        assert!(graphics.is_some(), "the same graphics state");
+        let first = Pending::new(book[0].0.clone(), book[0].1.clone());
+        assert!(quad_variant_on_with(&first, true).is_some());
+        assert!(quad_variant_on_with(&first, false).is_none(), "switch off");
+        let default = Pending::new(book[1].0.clone(), book[1].1.clone());
+        assert!(quad_variant_on_with(&default, true).is_none(), "the default state cannot take the mask");
+    }
+
+    /// A graphics pipeline first used while the early book is active is kept
+    /// in the book's map with `LVINUX_KEEP_WORLD_PSOS`; the next creation with
+    /// its key gets that one, made, instead of making it again. Compute
+    /// programs, pipelines left out and a closed window keep nothing.
+    #[test]
+    fn world_psos_used_while_the_book_is_active_are_kept() {
+        let graphics = || {
+            use windows::Win32::Graphics::Direct3D12::D3D12_PRIMITIVE_TOPOLOGY_TYPE;
+            Some(Box::new(GraphicsState {
+                depth_format: DXGI_FORMAT(20),
+                topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE(3),
+                ..GraphicsState::default()
+            }))
+        };
+        let shaders = || vec![a_shader("vertex", "0123456789abcdf1"), a_shader("pixel", "0123456789abcdf2")];
+        let p = Arc::new(Pending::new(shaders(), graphics()));
+        assert!(world_kept(&p, true, true), "a graphics pipeline of the load, with the switch on");
+        assert!(!world_kept(&p, false, true), "LVINUX_KEEP_WORLD_PSOS off");
+        assert!(!world_kept(&p, true, false), "the window closed: the world has begun");
+        let compute = Pending::new(vec![a_shader("compute", "0123456789abcdf3")], None);
+        assert!(!world_kept(&compute, true, true), "compute programs are made when their dispatches ask");
+        let mut left = Pending::new(shaders(), graphics());
+        left.left_out = Some("left out");
+        assert!(!world_kept(&left, true, true), "left out on purpose");
+        assert!(!world_kept(&Pending::new(Vec::new(), None), true, true), "an empty description names nothing");
+
+        assert!(retain_with(&p, true, true), "kept");
+        assert!(!retain_with(&p, true, true), "already kept");
+        let again = adopt(Pending::new(shaders(), graphics()));
+        assert!(Arc::ptr_eq(&again, &p), "the recreation gets the kept one, not a new build");
+        let other = Arc::new(Pending::new(vec![a_shader("vertex", "0123456789abcdf4")], graphics()));
+        assert!(!retain_with(&other, false, true), "nothing is kept with the switch off");
+    }
+
+    /// A prewarmed book variant stays alive once the queue has made it and
+    /// dropped its own `Arc`: a creation after the book's window (the world)
+    /// upgrades the same [`Made`] and reuses its result, no second build.
+    #[test]
+    fn a_held_quad_variant_is_reused_after_its_queue_entry_is_gone() {
+        let state = || {
+            use windows::Win32::Graphics::Direct3D12::D3D12_PRIMITIVE_TOPOLOGY_TYPE;
+            Some(Box::new(GraphicsState {
+                depth_format: DXGI_FORMAT(20),
+                topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE(3),
+                ..GraphicsState::default()
+            }))
+        };
+        let variant = || {
+            let shaders = vec![a_shader("vertex", "0123456789abce01"), a_shader("pixel", "0123456789abce02")];
+            quad_variant(&shaders, state().as_deref()).expect("a depth-tested triangle pipeline with a pixel stage")
+        };
+        let (shaders, graphics) = variant();
+        let masked = Arc::new(Pending::new(shaders, graphics));
+        let made = Arc::downgrade(&masked.made);
+        let builds = AtomicUsize::new(0);
+        // The prewarm worker's build (refused here: the test has no host).
+        masked.make_with(|_| {
+            builds.fetch_add(1, Ordering::Relaxed);
+            None
+        });
+        hold_prewarmed(&masked);
+        drop(masked);
+        let held = made.upgrade().expect("the held variant keeps its Made alive");
+        let (shaders, graphics) = variant();
+        let again = Arc::new(Pending::new(shaders, graphics));
+        assert!(Arc::ptr_eq(&again.made, &held), "the recipe's masked key upgrades the kept Made");
+        again.make_with(|_| {
+            builds.fetch_add(1, Ordering::Relaxed);
+            None
+        });
+        assert_eq!(builds.load(Ordering::Relaxed), 1, "no new build after the world frame");
+    }
+
+    /// A base pipeline left out on purpose gets no quad mask variant: the
+    /// variant's own hash (`{hash}-mask`) matches no leave-out list, so it
+    /// would compile and a sample-mask draw would use the excluded pipeline.
+    #[test]
+    fn a_left_out_base_pipeline_gets_no_quad_mask_variant() {
+        let state = || {
+            use windows::Win32::Graphics::Direct3D12::D3D12_PRIMITIVE_TOPOLOGY_TYPE;
+            Some(Box::new(GraphicsState {
+                depth_format: DXGI_FORMAT(20),
+                topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE(3),
+                ..GraphicsState::default()
+            }))
+        };
+        let shaders = || vec![a_shader("vertex", "0123456789abce11"), a_shader("pixel", "0123456789abce12")];
+        let mut base = Pending::new(shaders(), state());
+        base.left_out = Some("left out for the test");
+        assert!(quad_variant_on_with(&base, true).is_none(), "a base left out is not given a variant");
+        let base = Pending::new(shaders(), state());
+        assert!(quad_variant_on_with(&base, true).is_some(), "an eligible base still is");
+        assert!(quad_variant_on_with(&base, false).is_none(), "and the switch still gates it");
+    }
+
+    /// The weak-key sweep runs only at powers of two from `MADE_SWEEP`, and
+    /// drops only the keys no creation is alive for.
+    #[test]
+    fn the_made_sweep_keeps_live_keys_and_drops_dead_ones_only_at_a_power_of_two() {
+        assert!(!sweep_due(MADE_SWEEP - 1));
+        assert!(sweep_due(MADE_SWEEP), "the sweep is due at {MADE_SWEEP} entries");
+        assert!(!sweep_due(MADE_SWEEP + 1), "not between powers of two");
+        assert!(sweep_due(MADE_SWEEP * 2));
+        let live = made_for("sweep-test-live", 1, true);
+        let dead = made_for("sweep-test-dead", 1, true);
+        let mut map = HashMap::new();
+        map.insert("live".to_owned(), Arc::downgrade(&live));
+        map.insert("dead".to_owned(), Arc::downgrade(&dead));
+        drop(dead);
+        sweep_dead(&mut map);
+        assert!(map.contains_key("live"), "a key with a creation alive is kept");
+        assert!(!map.contains_key("dead"), "a key no creation is alive for is swept");
+    }
+
+    /// [`retain`] consults `LVINUX_KEEP_WORLD_PSOS` and [`book_active`]: a
+    /// pipeline is kept only with both on, and a recreation of its key gets
+    /// the kept one back from [`adopt`].
+    #[test]
+    fn retain_consults_the_world_switches() {
+        let state = || {
+            use windows::Win32::Graphics::Direct3D12::D3D12_PRIMITIVE_TOPOLOGY_TYPE;
+            Some(Box::new(GraphicsState {
+                depth_format: DXGI_FORMAT(20),
+                topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE(3),
+                ..GraphicsState::default()
+            }))
+        };
+        let shaders = || vec![a_shader("vertex", "0123456789abce21"), a_shader("pixel", "0123456789abce22")];
+        let adopt_same = || adopt(Pending::new(shaders(), state()));
+        let p = Arc::new(Pending::new(shaders(), state()));
+        super::TEST_RETAIN_SWITCHES.with(|c| c.set(Some((false, true))));
+        retain(&p);
+        assert!(!Arc::ptr_eq(&adopt_same(), &p), "keep off: not kept");
+        let p = Arc::new(Pending::new(shaders(), state()));
+        super::TEST_RETAIN_SWITCHES.with(|c| c.set(Some((true, false))));
+        retain(&p);
+        assert!(!Arc::ptr_eq(&adopt_same(), &p), "window closed: not kept");
+        let p = Arc::new(Pending::new(shaders(), state()));
+        super::TEST_RETAIN_SWITCHES.with(|c| c.set(Some((true, true))));
+        retain(&p);
+        assert!(Arc::ptr_eq(&adopt_same(), &p), "both on: kept for the recreation");
+        super::TEST_RETAIN_SWITCHES.with(|c| c.set(None));
     }
 }
